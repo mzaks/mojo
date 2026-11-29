@@ -185,3 +185,21 @@ def bad_displaced_may_be_none(
     displaced^.deinit_with(dispose_entry)  # nothing, when `k` was new
     d^.deinit_with(dispose)
     return disposed[0]  # `d` may have been empty
+
+
+# Takes a function and never calls it where the verifier can see: what a
+# library function does that hands its argument to a kernel launch.
+def keeps[F: ImplicitlyCopyable & def(Int) -> None](func: F):
+    pass
+
+
+# A closure handed to a function whose body does not call it is verified on
+# its own, where nothing is known of the argument.
+def bad_handed_not_called(xs: List[Int]) -> Int:
+    var t = 0
+
+    def f(i: Int) {mut t, imm}:
+        t += xs[i]
+
+    keeps(f)
+    return t

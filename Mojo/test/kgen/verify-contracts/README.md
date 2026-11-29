@@ -925,8 +925,10 @@ The output must be exactly the `bad_*` functions (and `Bad*` structs).
   The library body's own obligations are not this function's, and are
   not reported; the closure's are, and a closure that cannot be walked
   (nested too deeply) is reported as not proven. One passed to a function
-  without a body (a launch, an epilogue parameter) is verified on its
-  own (`higher_order.mojo`).
+  without a body (a launch, an epilogue parameter), or to one whose body
+  the walk finds no call of it in (the body hands it on to a launch:
+  `elementwise(f, shape, ctx)`), is verified on its own, with nothing
+  known of its captures or arguments (`higher_order.mojo`).
   A closure with parameters of its own (`f[4]()`) is walked with that
   call's values; a kernel it launches is verified for them (`launch[4]()`
   launching `kernel[rows]` gives the instantiation `kernel[4]`).

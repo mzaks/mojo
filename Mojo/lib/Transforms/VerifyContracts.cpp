@@ -329,6 +329,15 @@ bool mutableCapture(StringRef param) {
   return param.contains("!lit.origin<true>");
 }
 
+/// The local closures a walk handed to a function without reaching a call
+/// of them in its body (the body passes them on where the walk does not
+/// follow: a kernel launch, a body nested too deeply): shared by the runs,
+/// which verify these closures on their own afterwards.
+struct UnreachedClosures {
+  std::mutex mutex;
+  DenseSet<Operation *> closures;
+};
+
 /// Whether `callee` takes its argument `index` as a function to call (a
 /// parameter of the closure trait, `func: Some[def(Int)]` or `F:
 /// def(var T)`): a local closure passed there is handed to be called, not
@@ -2771,6 +2780,9 @@ public:
 
   /// The resource limit of each query, if not the solver's.
   unsigned queryRlimit = 0;
+  /// Where to note the local closures a callee was handed and never called
+  /// (see `UnreachedClosures`).
+  UnreachedClosures *unreached = nullptr;
   /// Whether integer divisors that may be 0 are obligations.
   bool checkDivision = false;
   /// `check-conversions`: 1 reports integer conversions to a narrower type
@@ -2997,6 +3009,8 @@ private:
   /// While a closure's body is walked at a call: where its returns and
   /// raises leave it.
   SmallVector<SmallVector<State> *> closureExits;
+  /// How often each local closure's body was walked at a call.
+  DenseMap<Operation *, unsigned> closureWalks;
   /// A reference argument of a body walked inline, for the origins the
   /// body's calls name (`self` of `Optional.deinit_with`, walked at its
   /// call): the root of the caller's place bound to it; or, with none, an
@@ -10678,6 +10692,8 @@ private:
       trusted = 0;
     bool done = inlineBody(call, member, frame, state);
     trusted = savedTrusted;
+    if (LIT::StructDeclOp closure = closureStructOf(member); closure && done)
+      ++closureWalks[closure.getOperation()];
     return done;
   }
 
@@ -10799,15 +10815,27 @@ private:
     if (std::optional<CalleeName> name = calleeName(call.getCallee());
         name && modelledHigherOrder(*name))
       return false;
-    bool handed = false;
+    // The closures handed, with how often each was walked so far.
+    SmallVector<std::pair<Operation *, unsigned>, 2> handed;
     for (auto [index, operand] : llvm::enumerate(call.getOperands()))
       if (LIT::StructType closure = closureTypeOfValue(operand))
-        if (closureParam(callee, index) &&
-            userClosure(dyn_cast_or_null<LIT::StructDeclOp>(
-                symbols.lookupSymbolIn(module, closure.getSymbol()))))
-          handed = true;
-    if (!handed)
+        if (auto decl = dyn_cast_or_null<LIT::StructDeclOp>(
+                symbols.lookupSymbolIn(module, closure.getSymbol()));
+            closureParam(callee, index) && userClosure(decl))
+          handed.push_back(
+              {decl.getOperation(), closureWalks.lookup(decl.getOperation())});
+    if (handed.empty())
       return false;
+    // One the body's walk never calls is verified on its own.
+    llvm::scope_exit note([&] {
+      if (!unreached)
+        return;
+      for (auto [closure, walks] : handed)
+        if (closureWalks.lookup(closure) == walks) {
+          std::lock_guard<std::mutex> lock(unreached->mutex);
+          unreached->closures.insert(closure);
+        }
+    });
     if (closureExits.size() >= maxInlineDepth) {
       Obligation ob{state.pc, "false", call.getLoc(), call.getLoc(),
                     displayName(callee)};
@@ -16975,6 +17003,10 @@ struct VerifyContractsPass
     // clauses against them (`refines`).
     struct Job {
       LIT::FnOp fn, refines;
+      /// A member of a local closure that is only called, or handed to
+      /// functions to call: verified on its own only if a walk of such a
+      /// function does not reach a call of it (`UnreachedClosures`).
+      bool deferred = false;
     };
     SmallVector<Job> fns;
     // Functions from the file, and from imported packages when asked.
@@ -16990,8 +17022,9 @@ struct VerifyContractsPass
     // obligations beyond. It escapes where anything but a call of a
     // closure's members (its own, or another closure's that captures it
     // and is walked the same way), or the bookkeeping of its variable, has
-    // a value of its type.
-    DenseSet<Operation *> escaping;
+    // a value of its type. One handed to a function to call (`handed`) is
+    // walked where that function's body calls it, when the walk gets there.
+    DenseSet<Operation *> escaping, handed;
     {
       SymbolTableCollection symbols;
       ModuleOp module = getOperation();
@@ -17012,6 +17045,9 @@ struct VerifyContractsPass
                 LIT::OwnershipMarkInitializedOp, LIT::OwnershipMarkConsumedOp,
                 LIT::OwnershipMarkDestroyedOp>(op))
           return;
+        // Debug info names a variable; it does not use its value.
+        if (op->getName().getStringRef().starts_with("debuginfo."))
+          return;
         Operation *owner = op->getParentOfType<LIT::StructDeclOp>();
         if (auto call = dyn_cast<LIT::CallOp>(op))
           if (auto symbol = FuncSymbolGenerator::dynCast(call.getCallee()))
@@ -17024,9 +17060,9 @@ struct VerifyContractsPass
               if (closureStructOf(callee))
                 return;
               for (auto [index, operand] : llvm::enumerate(call.getOperands()))
-                if (Operation *closure = closureOf(operand.getType());
-                    closure && !closureParam(callee, index))
-                  escaping.insert(closure);
+                if (Operation *closure = closureOf(operand.getType()))
+                  (closureParam(callee, index) ? handed : escaping)
+                      .insert(closure);
               return;
             }
         for (Value operand : op->getOperands())
@@ -17035,23 +17071,29 @@ struct VerifyContractsPass
             escaping.insert(closure);
       });
     }
-    auto calledOnly = [&](LIT::FnOp fn) {
-      LIT::StructDeclOp closure = closureStructOf(fn);
-      if (!closure)
-        return false;
-      if (!escaping.count(closure))
-        return true;
+    // The members of a closure with no obligations of their own.
+    auto closureGlue = [](LIT::FnOp fn) {
       std::optional<StringRef> name = fn.getSymName();
       return name && (name->starts_with("__call__$trait") ||
                       name->starts_with("__init__(") ||
                       name->starts_with("__deinit__("));
     };
+    auto calledOnly = [&](LIT::FnOp fn) {
+      LIT::StructDeclOp closure = closureStructOf(fn);
+      if (!closure)
+        return false;
+      return !escaping.count(closure) || closureGlue(fn);
+    };
     getOperation().walk([&](LIT::FnOp fn) {
       // A function split for its checks is verified as its copy with the
       // body.
       if (selected(fn) && !isRequiredTraitMethod(fn) && !isDefaultWrapper(fn) &&
-          !fn->hasAttr(kCheckedWrapperAttrName) && !calledOnly(fn))
-        fns.push_back({fn, {}});
+          !fn->hasAttr(kCheckedWrapperAttrName)) {
+        if (!calledOnly(fn))
+          fns.push_back({fn, {}});
+        else if (handed.count(closureStructOf(fn)) && !closureGlue(fn))
+          fns.push_back({fn, {}, /*deferred=*/true});
+      }
     });
     ModuleOp module = getOperation();
     TraitImpls impls;
@@ -17545,15 +17587,15 @@ struct VerifyContractsPass
              !genericFirst.count(fns[i].fn);
     };
     HeapEffects heapEffects;
+    UnreachedClosures unreached;
     llvm::DefaultThreadPool pool(llvm::hardware_concurrency());
-    for (size_t i = 0; i < fns.size(); ++i) {
-      if (launched(i) && !genericLaunched)
-        continue;
+    auto run = [&](size_t i) {
       pool.async([&, i] {
         SymbolTableCollection symbols;
         std::string name = "f" + std::to_string(i);
         FunctionEncoder enc(fns[i].fn, module, symbols, solver, name, impls,
                             fns[i].refines);
+        enc.unreached = &unreached;
         enc.checkDivision = checkDivision;
         enc.checkConversions = checkConversions == "narrowing" ? 1
                                : checkConversions == "all"     ? 2
@@ -17564,7 +17606,10 @@ struct VerifyContractsPass
           enc.queryRlimit = genericRlimit;
         verify(enc, results[i], name);
       });
-    }
+    };
+    for (size_t i = 0; i < fns.size(); ++i)
+      if (!fns[i].deferred && !(launched(i) && !genericLaunched))
+        run(i);
     pool.wait();
     // The instantiations of the launched kernels: all of them, or with
     // `generic-launched`, those whose generic proof left obligations open.
@@ -17577,7 +17622,8 @@ struct VerifyContractsPass
     std::vector<InstanceJob> instanceJobs;
     for (size_t i = 0; i < fns.size(); ++i) {
       auto it = fns[i].refines ? instances.end() : instances.find(fns[i].fn);
-      if (it == instances.end() || genericFirst.count(fns[i].fn) ||
+      if (it == instances.end() || fns[i].deferred ||
+          genericFirst.count(fns[i].fn) ||
           (genericLaunched && llvm::all_of(results[i].answers, [](Answer a) {
              return a == Answer::Proven;
            })))
@@ -17599,6 +17645,7 @@ struct VerifyContractsPass
                                                                : 0;
         enc.typeInvariants = typeInvariants;
         enc.heapEffects = &heapEffects;
+        enc.unreached = &unreached;
         enc.bindInstance(instances.find(fns[job.job].fn.getOperation())
                              ->second[job.instance]
                              .chain);
@@ -17607,6 +17654,19 @@ struct VerifyContractsPass
         verify(enc, job.result, name);
       });
     pool.wait();
+    // The closures those walks handed on and did not reach, and those
+    // these in turn hand on.
+    for (bool again = true; again;) {
+      again = false;
+      for (size_t i = 0; i < fns.size(); ++i)
+        if (fns[i].deferred &&
+            unreached.closures.count(closureStructOf(fns[i].fn))) {
+          fns[i].deferred = false;
+          again = true;
+          run(i);
+        }
+      pool.wait();
+    }
     for (InstanceJob &job : instanceJobs)
       if (job.opaque && !quiet) {
         LIT::FnOp kernel = fns[job.job].fn;
