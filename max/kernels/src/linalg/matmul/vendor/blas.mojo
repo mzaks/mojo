@@ -645,7 +645,13 @@ def _cublas_matmul[
     transpose_b: Bool = False,
     alpha: Float32 = 1.0,
     beta: Float32 = 0.0,
-) raises:
+) raises
+    requires (
+        Int(c.dim[0]()) < 2147483648
+        and Int(c.dim[1]()) < 2147483648
+        and Int(a.dim[0]()) < 2147483648
+        and Int(a.dim[1]()) < 2147483648
+    ):
     comptime assert a_type == b_type and (
         a_type == .float32 or a_type.is_half_float()
     ), (
@@ -840,7 +846,13 @@ def _rocblas_matmul[
     transpose_b: Bool = False,
     alpha: Float32 = 1.0,
     beta: Float32 = 0.0,
-) raises:
+) raises
+    requires (
+        Int(c.dim[0]()) < 2147483648
+        and Int(c.dim[1]()) < 2147483648
+        and Int(a.dim[0]()) < 2147483648
+        and Int(a.dim[1]()) < 2147483648
+    ):
     comptime assert a_type == b_type and (
         a_type == .float32 or a_type.is_half_float()
     ), (

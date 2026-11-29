@@ -434,7 +434,13 @@ def enqueue_matmul_kernel_naive[
     epilogue_fn: EpilogueFnType,
     compute_fn: ComputeFnType,
     ctx: DeviceContext,
-) raises:
+) raises
+    requires (
+        Int(c.dim[0]()) < 2147483648
+        and Int(c.dim[1]()) < 2147483648
+        and Int(a.dim[0]()) < 2147483648
+        and Int(a.dim[1]()) < 2147483648
+    ):
     """Enqueues `matmul_kernel_naive`, storing through `epilogue_fn` when
     `has_epilogue_fn` is set, or storing `compute_fn` of each output when
     `has_compute_fn` is set.
@@ -898,7 +904,13 @@ def _matmul_gpu_impl[
     epilogue_fn: EpilogueFnType,
     compute_fn: ComputeFnType,
     ctx: DeviceContext,
-) raises:
+) raises
+    requires (
+        Int(c.dim[0]()) < 2147483648
+        and Int(c.dim[1]()) < 2147483648
+        and Int(a.dim[0]()) < 2147483648
+        and Int(a.dim[1]()) < 2147483648
+    ):
     comptime assert not row_invariant or not (
         has_epilogue_fn or has_compute_fn
     ), "row_invariant covers the plain matmul only"

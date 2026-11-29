@@ -3424,7 +3424,15 @@ def _enqueue_gemv_kernel_vector[
     grid_dim: Int,
     block_dim: Int,
     ctx: DeviceContext,
-) raises:
+) raises
+    requires (
+        0 <= m
+        and m < 2147483648
+        and 0 <= n
+        and n < 2147483648
+        and 0 <= k
+        and k < 2147483648
+    ):
     """Enqueues `gemv_kernel_vector`, or its multirow variant when
     `rows_per_warp > 1`, with no epilogue, the value epilogue, or the value
     compute epilogue.
