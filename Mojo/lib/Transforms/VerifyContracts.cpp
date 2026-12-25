@@ -669,6 +669,9 @@ struct SolverConfig {
   /// then taken to hold where the language says it does), else "all",
   /// "bounds" or "none".
   std::string checkedClauses;
+  /// In a build: the structs whose invariants a proof may assume (see
+  /// `mayAssumeInvariant`).
+  llvm::StringSet<> trustedInvariants;
   /// The scripts already run, or running, in this run of the pass.
   std::shared_ptr<struct ScriptMemo> memo = {};
 };
@@ -2450,6 +2453,8 @@ public:
           if (index >= checked.size() || !checked[index])
             continue;
         }
+        if (!mayAssumeInvariant(req.getInvariant()))
+          continue;
         if (MaybeTerm cond = instantiate(req.getBody(), req.getArgs(), state,
                                          {}, {}, nullptr, /*assumed=*/true)) {
           if (refines)
@@ -7754,7 +7759,8 @@ private:
                               const llvm::DenseSet<Value> &written) {
     for (Operation &op : fn.getFunctionBody().front()) {
       auto req = dyn_cast<RequiresOp>(&op);
-      if (!req || !req.getInvariant())
+      if (!req || !req.getInvariant() ||
+          !mayAssumeInvariant(req.getInvariant()))
         continue;
       bool changed = false, safe = true;
       for (Value arg : req.getArgs()) {
@@ -9043,6 +9049,15 @@ private:
     for (auto [i, result] : llvm::enumerate(op->getResults()))
       values[result] = i < terms.size() ? terms[i]
                                         : declare(sortOf(result.getType()));
+  }
+
+  /// Whether a clause that is the invariant of struct `invariant` (none: an
+  /// ordinary clause) may be assumed. In a build, only one of the standard
+  /// library: code outside a struct can write its fields, which nothing
+  /// checks, so a proof that removes a check must not rest on it.
+  bool mayAssumeInvariant(std::optional<StringRef> invariant) const {
+    return !invariant || solver.checkedClauses.empty() ||
+           solver.trustedInvariants.contains(*invariant);
   }
 
   /// The function's own postcondition, where it returns.
@@ -11944,6 +11959,9 @@ private:
   void assumeEnsures(LIT::CallOp call, LIT::FnOp callee, State &before,
                      State &state) {
     SmallVector<EnsuresOp> clauses = postconditionClauses(callee);
+    llvm::erase_if(clauses, [&](EnsuresOp ensures) {
+      return !mayAssumeInvariant(ensures.getInvariant());
+    });
     if (clauses.empty())
       return;
     assumedCallees.insert(callee.getOperation());
@@ -16975,6 +16993,18 @@ struct VerifyContractsPass
       solver.nonlinearRlimit = nonlinearRlimit;
     solver.exactRetry = intRetry && exactRetry;
     solver.checkedClauses = checked;
+    if (!checked.empty()) {
+      // By name, as the clauses give it: not one a struct outside the
+      // standard library has too.
+      llvm::StringSet<> others;
+      getOperation().walk([&](LIT::StructDeclOp decl) {
+        StringRef name = decl.getSymName();
+        (packageOf(decl) == "std" ? solver.trustedInvariants : others)
+            .insert(name);
+      });
+      for (const auto &other : others)
+        solver.trustedInvariants.erase(other.getKey());
+    }
     solver.caseSplit = caseSplit;
     solver.invariantRetry = invariantRetry;
     solver.liveSolver = liveSolver;
@@ -17900,6 +17930,10 @@ struct VerifyContractsPass
         for (auto [ob, answer] :
              llvm::zip(result.obligations, result.answers)) {
           if (answer == Answer::Proven)
+            continue;
+          // Of an invariant that no proof here assumes, nothing follows.
+          if (!ob.invariant.empty() &&
+              !solver.trustedInvariants.contains(ob.invariant))
             continue;
           if (ob.postcondition)
             postconditionsProven[i] = false;

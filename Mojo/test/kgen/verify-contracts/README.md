@@ -1117,6 +1117,10 @@ taking every clause to hold where the language says it does):
   verified in the same run with all its postconditions proven, by proofs
   that hold up in the same way.
 
+- The invariant of a struct outside the standard library is not assumed:
+  code outside the struct can write its fields (`c.at = 70000`), which
+  nothing checks.
+
 Limits: the last two rules are per function, not per proof, so one such
 call costs the function all its removals. The postconditions and invariants
 of the standard library are trusted, not checked. A function from another
