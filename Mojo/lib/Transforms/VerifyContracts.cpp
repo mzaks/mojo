@@ -832,6 +832,10 @@ private:
     if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0)
       return false;
     ::fcntl(sv[0], F_SETFD, FD_CLOEXEC);
+    // Not blocking: a `send` that waited for room for the whole script
+    // would stop reading, and the process, once its answers fill the other
+    // direction, stops reading the script (see `exchange`).
+    ::fcntl(sv[0], F_SETFL, ::fcntl(sv[0], F_GETFL) | O_NONBLOCK);
 #ifdef SO_NOSIGPIPE
     int one = 1;
     ::setsockopt(sv[0], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
@@ -895,9 +899,10 @@ private:
       if (ready > 0) {
         if (poll.revents & POLLIN) {
           ssize_t n = ::read(fd, buffer, sizeof buffer);
-          if (n <= 0)
+          if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR))
             return false;
-          output.append(buffer, n);
+          if (n > 0)
+            output.append(buffer, n);
         } else if (poll.revents & (POLLHUP | POLLERR | POLLNVAL)) {
           return false;
         }
