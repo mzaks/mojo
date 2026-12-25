@@ -20,6 +20,18 @@ from std.testing import (
 )
 
 
+struct Handle(Movable):
+    # A move constructor written out: with one in the module, `Movable`'s
+    # declaration is looked up where a generic function moves a `T`.
+    var id: Int
+
+    def __init__(out self, id: Int):
+        self.id = id
+
+    def __init__(out self, *, deinit move: Self):
+        self.id = move.id
+
+
 # --- must be PROVEN ---
 def ok_after_assert_equal(xs: List[Int]) raises -> Int:
     assert_equal(len(xs), 3)  # past it, `len(xs)` is 3
@@ -68,3 +80,12 @@ def bad_weaker_assert(xs: List[Int], i: Int) raises -> Int:
 def bad_assert_other(xs: List[Int], ys: List[Int]) raises -> Int:
     assert_equal(len(ys), 3)  # about another list
     return xs[2]
+
+
+def bad_after_pops(xs: List[Int], n: Int) raises -> Int:
+    var list = List[Int]()
+    for i in range(6):
+        list.append(i)
+    for i in range(3, 6):
+        assert_equal(i, list.pop(3))  # another element in each iteration
+    return xs[n]

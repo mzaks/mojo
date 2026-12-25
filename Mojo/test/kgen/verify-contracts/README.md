@@ -227,6 +227,10 @@ The output must be exactly the `bad_*` functions (and `Bad*` structs).
   references is unknown after it (`bad_after_mut_call`), and memory passed by
   immutable reference is kept (`ok_after_imm_call`). Its results are unknown.
   A move (`var p = q^`) keeps the value and its fields (`ok_deque_moved`).
+  Not where a move constructor is written out, in the struct, in one of its
+  fields or in the element type of an `Array` or a tuple: it may give
+  another value (`keep_counting_move`). Those of the standard library are
+  assumed to keep it.
   A callee whose body stores only to some fields of a `mut` argument, or
   passes it on to callees that do, changes only those fields; one that
   writes only through pointers it took from the argument (a lookup in a
@@ -1154,6 +1158,7 @@ not decided at once is kept.
 
 Limits:
 
+- A condition that nothing reaches is left as it is, and not reported.
 - A condition is decided only if every walk of it agrees, so not one that
   differs between the iterations of an unrolled `comptime for`.
 - Nothing is decided in the body of a `for` over a short constant range that
@@ -1161,6 +1166,14 @@ Limits:
   out the test that ends the loop.
 - Nothing is dropped in a function with code the verifier does not follow,
   nor in closures and kernels verified only where they are called or launched.
+- A call is taken to write the local variables that the types of its
+  arguments name, whichever way it reaches them (a struct with a `Pointer` to
+  a list, whose destructor appends to it), and for an `AnyOrigin` those whose
+  address was taken. A write through a pointer cast to an untracked origin
+  (`unsafe_origin_cast[MutUnsafeUntrackedOrigin]`) is not seen. The iterators
+  of the standard library's collections and the assertions of `std.testing`
+  are taken to write nothing they are given, unless a type outside the
+  standard library has its own copy, move or destructor there.
 - A test kept as a second line of defence against a wrong contract is
   redundant by the contract, and is dropped with the others.
 

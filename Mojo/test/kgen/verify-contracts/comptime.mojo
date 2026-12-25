@@ -13,6 +13,7 @@
 # Generic code for `verify-contracts`: each function is verified once, for
 # every value of its parameters; see README.md.
 
+from std.itertools import product
 from std.sys import simd_width_of, size_of
 
 
@@ -197,6 +198,15 @@ def bad_comptime_for_unguarded(xs: List[Int]) -> Int:
         comptime n = rebind[Int](sizes[k])
         s += xs[n]  # `xs` may be short
     return s
+
+
+def bad_product_count(xs: List[Int]) -> Int:
+    var n = 0
+    comptime for _, _ in product(range(2), range(2)):
+        n += 1  # four times, not twice
+    if len(xs) == 1:
+        return xs[n - 2]
+    return 0
 
 
 def bad_dtype_branch[dt: DType](xs: List[Int], i: Int) -> Int:

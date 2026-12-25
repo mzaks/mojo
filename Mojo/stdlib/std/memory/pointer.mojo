@@ -1249,8 +1249,10 @@ struct Pointer[
     @inline(.nodebug)
     @stable(since="1.3")
     def unsafe_offset(self, offset: Int, /) -> Self __accesses(none Self.origin)
-        ensures index(offset) < 0 or result._extent() == self._extent() - index(
-            offset
+        ensures (
+            index(offset) < 0
+            or index(offset) > self._extent()
+            or result._extent() == self._extent() - index(offset)
         ):
         """Returns a pointer `offset` elements of `T` away from this one.
 
@@ -1298,8 +1300,10 @@ struct Pointer[
     def unsafe_offset[
         I: Indexer
     ](self, offset: I, /) -> Self __accesses(none Self.origin)
-        ensures index(offset) < 0 or result._extent() == self._extent() - index(
-            offset
+        ensures (
+            index(offset) < 0
+            or index(offset) > self._extent()
+            or result._extent() == self._extent() - index(offset)
         ):
         """Returns a pointer `offset` elements of `T` away from this one.
 

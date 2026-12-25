@@ -168,6 +168,13 @@ def bad_offset(n: Int, i: Int) -> Int:
     return 0
 
 
+def bad_after_offset_past_end(xs: List[Int], i: Int) -> Int:
+    var p = unsafe_alloc[Int](3)
+    var q = p.unsafe_offset(10)  # past the end: no extent is known
+    print(Int(q))
+    return xs[i]
+
+
 def bad_backwards(n: Int) -> Int:
     var p = unsafe_alloc[Int](n)
     if n > 2:

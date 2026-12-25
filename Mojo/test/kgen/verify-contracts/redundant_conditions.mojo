@@ -13,6 +13,8 @@
 # Conditions for `verify-contracts` with `redundant-conditions=report`: what
 # is known where an `if` is reached decides it, or does not; see README.md.
 
+from std.utils import Variant
+
 
 # --- the condition marked REDUNDANT must be reported ---
 def red_precondition(i: Int, n: Int) -> Int requires i < n:
@@ -115,9 +117,119 @@ def keep_constant(n: Int) -> Int:
     return i
 
 
+struct Recorder[origin: MutOrigin](Movable):
+    """Appends to a list it holds a pointer to, also when it is destroyed."""
+
+    var log: Pointer[List[Int], Self.origin]
+
+    def __init__(out self, log: Pointer[List[Int], Self.origin]):
+        self.log = log
+
+    def record(self):
+        self.log[].append(1)
+
+    def __deinit__(deinit self):
+        self.log[].append(2)
+
+
+def keep_written_by_method() -> Int:
+    var log = List[Int]()
+    var r = Recorder(Pointer(to=log))
+    r.record()  # writes `log`, which only the type of `r` names
+    if len(log) == 0:
+        return -1
+    return len(log)
+
+
+def keep_written_by_destructor() -> Int:
+    var log = List[Int]()
+    var r = Recorder(Pointer(to=log))
+    _ = r^
+    if len(log) == 0:
+        return -1
+    return len(log)
+
+
+def add_through(log: Pointer[List[Int], MutAnyOrigin]):
+    log[].append(1)
+
+
+def keep_written_through_any_origin() -> Int:
+    var log = List[Int]()
+    add_through(Pointer(to=log))
+    if len(log) == 0:
+        return -1
+    return len(log)
+
+
+struct Moves(Movable):
+    """Counts how often it is moved: a move gives another value."""
+
+    var count: Int
+
+    def __init__(out self):
+        self.count = 0
+
+    def __init__(out self, *, deinit move: Self):
+        self.count = move.count + 1
+
+
+def keep_counting_move() -> Int:
+    var a = Moves()
+    if a.count != 0:
+        return 0
+    var b = a^
+    if b.count == 0:
+        return -1
+    return b.count
+
+
+struct Counted[origin: MutOrigin](Movable):
+    """Counts its moves in a variable it holds a pointer to."""
+
+    var moves: Pointer[Int, Self.origin]
+
+    @no_inline
+    def __init__(out self, moves: Pointer[Int, Self.origin]):
+        self.moves = moves
+
+    def __init__(out self, *, deinit move: Self):
+        self.moves = move.moves
+        self.moves[] += 1
+
+
+def keep_moved_into_optional() -> Int:
+    var moves = 0
+    var counted = Counted(Pointer(to=moves))
+    moves = 0
+    var held = Optional(counted^)  # known to the pass, but for the move
+    if moves == 0:
+        return -1
+    _ = held^
+    return moves
+
+
+def keep_closure_called_by_library() -> Int:
+    var calls = 0
+
+    def make() {mut calls} -> Int:
+        calls += 1
+        return 5
+
+    var v = Variant[Int, String](init_with=make)
+    var before = calls
+    v.set(init_with=make)
+    if calls == before:
+        return -1
+    return calls
+
+
 def main():
     var xs: List[Int] = [1, 2, 3]
     print(red_precondition(1, 2), red_implied(1, 2, 3), red_elif(1, 2))
     print(red_postcondition(1, 2), red_checked_before(xs, 1), red_loop(xs))
     print(keep_unrelated(1, 2), keep_changed(1, 2), red_no_wrap(1, 2))
     print(keep_overflow(1), keep_sometimes(xs), keep_constant(3))
+    print(keep_written_by_method(), keep_written_by_destructor())
+    print(keep_written_through_any_origin(), keep_counting_move())
+    print(keep_moved_into_optional(), keep_closure_called_by_library())

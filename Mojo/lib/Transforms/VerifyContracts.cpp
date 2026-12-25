@@ -6092,6 +6092,78 @@ private:
     return false;
   }
 
+  /// Whether moving a value of `type` may give another value: a struct
+  /// whose move constructor is written out (one that counts its moves), or
+  /// one that holds such a type, in a field or among its parameters (the
+  /// elements of an `Array`). Assumption: those of the standard library
+  /// and of `layout` keep the value, but for what their elements' moves do;
+  /// the collections on the heap move their pointer only.
+  bool changedByMove(Type type) {
+    return hasWrittenOut(type, {"__init__(move:"}, /*onHeap=*/false);
+  }
+
+  /// Whether copying, moving or destroying a value of `type` may run code
+  /// from outside the standard library.
+  bool runsOwnCode(Type type) {
+    return hasWrittenOut(type,
+                         {"__init__(move:", "__init__(copy:", "__deinit__("},
+                         /*onHeap=*/true);
+  }
+
+  /// Whether the struct `type`, or one it holds, has one of `methods`
+  /// written out: not synthesized, nor the standard library's or
+  /// `layout`'s. With `onHeap`, also one of the elements of a collection
+  /// that keeps them behind a pointer.
+  bool hasWrittenOut(Type type, ArrayRef<StringRef> methods, bool onHeap,
+                     unsigned depth = 0) {
+    auto st = type ? structTypeOf(type) : LIT::StructType();
+    if (!st)
+      return false; // A builtin, or a parameter, whose value is opaque.
+    auto decl = dyn_cast_or_null<LIT::StructDeclOp>(
+        symbols.lookupSymbolIn(module, st.getSymbol()));
+    if (!decl || decl.isRegisterPassableTrivial())
+      return false;
+    if (depth >= 6)
+      return true;
+    std::string name = printed(st);
+    StringRef path(name);
+    bool library = path.consume_front("!lit.struct<@std::@");
+    // What these refer to is not theirs.
+    if (path.starts_with("memory::@pointer::@Pointer<") ||
+        path.starts_with("collections::@span::@Span<"))
+      return false;
+    if (!onHeap)
+      for (const char *heap :
+           {"collections::@list::@List<", "collections::@deque::@Deque<",
+            "collections::@dict::@Dict<", "collections::@set::@Set<",
+            "collections::@linked_list::@LinkedList<",
+            "memory::@owned_pointer::@OwnedPointer<",
+            "memory::@arc_pointer::@ArcPointer<"})
+        if (path.starts_with(heap))
+          return false;
+    // (A tuple's are in a list.)
+    bool has = false;
+    for (TypedAttr param : st.getParamValues())
+      unwrapValue(resolveParam(param)).walk([&](LIT::StructType inner) {
+        has = has || hasWrittenOut(inner, methods, onHeap, depth + 1);
+        return has ? WalkResult::interrupt() : WalkResult::skip();
+      });
+    if (has)
+      return true;
+    if (library || path.starts_with("!lit.struct<@layout::"))
+      return false;
+    for (auto fn : decl.getBody()->getOps<LIT::FnOp>())
+      if (std::optional<StringRef> method = fn.getSymName();
+          method && !fn.isSynthetic() &&
+          llvm::any_of(methods,
+                       [&](StringRef m) { return method->starts_with(m); }))
+        return true;
+    for (auto field : decl.getBody()->getOps<LIT::StructFieldOp>())
+      if (hasWrittenOut(field.getType(), methods, onHeap, depth + 1))
+        return true;
+    return false;
+  }
+
   /// The type parameter `index` of a struct type (`T` of `Pointer`, at 2;
   /// of `Allocation`, at 0), if it resolves to a type.
   Type typeParamOf(Type type, unsigned index) {
@@ -6519,7 +6591,11 @@ private:
       std::string r = term(result, state);
       std::string pointer = fieldOf(r, "/_alloc/_ptr", handle);
       std::string n = fieldOf(term(ops[0], state), "/_length", i64);
-      facts.push_back("(= " + extentOf(pointer) + " " + n + ")");
+      // (More elements than an extent counts have no size: no more memory
+      // could be allocated.)
+      facts.push_back("(or (bvsgt " + n + " " +
+                      bvConst((int64_t(1) << 62) - 1, 64) + ") (= " +
+                      extentOf(pointer) + " " + n + "))");
       fieldValues[{r, "/_layout/_length"}] = n;
       allocated(pointer, false);
       return;
@@ -7629,8 +7705,11 @@ private:
         // Passed on whole to a callee that writes only some of its fields
         // (`self._find_ref(key)` in `Dict.__getitem__`, which writes none):
         // those fields. A callee being analyzed (a recursion) or unknown
-        // writes it whole.
-        if (inner && path.empty() && depthOfWrites < 8) {
+        // writes it whole, and so does a call through a trait (`T`'s move
+        // constructor filling the result of `List.pop`): its body is the
+        // implementation's, not that of the declaration looked up here.
+        if (inner && path.empty() && depthOfWrites < 8 &&
+            !isa<GetWitnessAttr>(inner.getCallee())) {
           ++depthOfWrites;
           const std::set<std::string> *sub =
               writtenFields(lookup(inner), index, inner.getNumOperands());
@@ -7829,6 +7908,104 @@ private:
     return placeOf(access.getOperands()[0]);
   }
 
+  /// What `call` may write through the pointers its operands hold, which
+  /// the call names only in their types (a struct with a `Pointer` to a
+  /// local list, whose method or destructor appends to it): the origins of
+  /// those pointers, printed, and for an operand that is a pointer or a
+  /// span itself, the type it points to. Also the immutable ones, which
+  /// `unsafe_mut_cast` writes through: not those of a pack of arguments,
+  /// nor those of an argument this function only reads, which are taken to
+  /// be read only as an `imm` argument is. Nothing for a call that writes
+  /// no memory behind a pointer.
+  ///
+  /// `reached` are the variables a pointer of an `AnyOrigin` among them may
+  /// refer to: those whose address is let out. For a pointer, a span or a
+  /// tensor, whose elements' type is known, not a scalar of another type (a
+  /// loop's counter, for a tensor of floats), nor a tensor, which holds none
+  /// of its elements.
+  SmallVector<std::pair<std::string, Type>>
+  originsBehind(LIT::CallOp call, SmallVectorImpl<Value> &reached) {
+    SmallVector<std::pair<std::string, Type>> behind;
+    // The iterator of a collection of the standard library reads what it
+    // iterates over, and advances only itself; an assertion of
+    // `std.testing` reads its operands (assumptions).
+    if (std::optional<CalleeName> name = calleeName(call.getCallee());
+        name &&
+        ((StringRef(name->path).starts_with("std::collections::") &&
+          StringRef(name->path).contains("::__next__(")) ||
+         StringRef(name->path)
+             .starts_with("std::testing::testing::assert_")) &&
+        llvm::none_of(call.getOperands(), [&](Value operand) {
+          auto ref = dyn_cast<LIT::RefType>(operand.getType());
+          return runsOwnCode(ref ? ref.getElementType() : operand.getType());
+        }))
+      return behind;
+    for (Value operand : call.getOperands()) {
+      Type type = operand.getType();
+      if (auto ref = dyn_cast<LIT::RefType>(type))
+        type = ref.getElementType();
+      Type pointee;
+      if (isPointerType(type))
+        pointee = typeParamOf(type, 2);
+      else if (StringRef(printed(type))
+                   .starts_with(
+                       "!lit.struct<@std::@collections::@span::@Span<"))
+        pointee = typeParamOf(type, 0);
+      constexpr StringLiteral tensor =
+          "!lit.struct<@layout::@tile_tensor::@TileTensor<";
+      std::string elements =
+          StringRef(printed(type)).starts_with(tensor)
+              ? printed(cast<LIT::StructType>(type).getParamValues()[0])
+              : "";
+      bool pack = StringRef(printed(type))
+                      .starts_with("!lit.struct<@std::@builtin::@variadics::");
+      type.walk<mlir::WalkOrder::PreOrder>([&](Attribute attr) {
+        auto typed = dyn_cast<TypedAttr>(attr);
+        if (!typed || !isa<LIT::OriginType>(typed.getType()))
+          return WalkResult::advance();
+        std::string origin = printed(typed);
+        // One that names nothing of this function (a parameter's, that of
+        // the static constants, one bound in a function type) reaches no
+        // variable of it.
+        bool immutable = StringRef(origin).ends_with(": !lit.origin<false>");
+        std::optional<SmallVector<Value>> named = rootsNamedBy(origin);
+        if (!named && !pack && StringRef(origin).starts_with("#lit.any.origin"))
+          for (Value root : roots) {
+            Type held = placeType(Loc{root, ""});
+            if (privateLocal(root) || llvm::is_contained(reached, root))
+              continue;
+            std::string name = printed(held);
+            bool apart = false;
+            if (pointee || !elements.empty())
+              apart = StringRef(name).starts_with(tensor) ||
+                      (isScalar(held) && held != pointee &&
+                       (elements.empty() ||
+                        !StringRef(name).contains(elements)));
+            if (!apart)
+              reached.push_back(root);
+          }
+        bool reaches = named && !named->empty();
+        if (reaches && immutable)
+          reaches = !pack && !llvm::all_of(*named, [](Value root) {
+            auto ref = dyn_cast<LIT::RefType>(root.getType());
+            return isa<BlockArgument>(root) && ref &&
+                   ref.isMutableKnown(false);
+          });
+        if (reaches &&
+            llvm::none_of(behind, [&](const auto &b) {
+              return b.first == origin && b.second == pointee;
+            }))
+          behind.push_back({origin, pointee});
+        return WalkResult::skip();
+      });
+    }
+    if ((!behind.empty() || !reached.empty()) && !callWritesHeap(call)) {
+      behind.clear();
+      reached.clear();
+    }
+    return behind;
+  }
+
   /// The roots code may write; nullopt if it may write any of them.
   std::optional<llvm::DenseSet<Value>> writtenRoots(Operation *root) {
     llvm::DenseSet<Value> written;
@@ -7922,6 +8099,10 @@ private:
                 continue;
             addOrigin(origin);
           }
+          SmallVector<Value> reached;
+          for (const auto &[origin, pointee] : originsBehind(call, reached))
+            addOrigin(origin);
+          written.insert(reached.begin(), reached.end());
           // The captures a local closure handed to the callee writes.
           for (Value operand : call.getOperands())
             if (LIT::StructType closure = closureTypeOfValue(operand))
@@ -8088,13 +8269,29 @@ private:
   /// iteration's parameter values is unknown, so what is proven holds for
   /// every one of them.
   void walkComptimeFor(Operation *loop, State &state) {
-    // Over `range(end)`: each iteration's value is in `[0, end)`.
+    // Over `range(end)`: each iteration's value is in `[0, end)`. Over
+    // `reversed(range(end))` too, but in another order (`iterator` and
+    // `count` stay empty). Any other iterator made of one
+    // (`product(range(2), range(3))`) has values and a count of its own.
     Attribute decl = loop->getAttr("paramDecl");
     Attribute initial = loop->getAttr("initial");
     std::string iterator, count;
     if (decl && initial) {
       std::optional<std::string> end;
-      initial.walk([&](ParamOperatorAttr apply) {
+      // The functions applied, from the outermost, whose symbols are
+      // printed first.
+      std::string applied = printed(initial);
+      SmallVector<StringRef> functions;
+      StringRef(applied).split(functions, "#kgen.func.symbol<@std::@builtin::");
+      auto applies = [&](size_t i, StringRef name) {
+        return functions.size() > i && functions[i].starts_with(name) &&
+               !functions[i - 1].contains("#kgen.func.symbol<");
+      };
+      bool plain = applies(1, "@range::@_ZeroStartingRange::@\"__iter__");
+      bool backward = applies(1, "@range::@_StridedRange::@\"__iter__") &&
+                      applies(2, "@reversed::@\"reversed");
+      if (plain || backward)
+        initial.walk([&](ParamOperatorAttr apply) {
         ArrayRef<TypedAttr> ops = apply.getOperands();
         if (end || apply.getOpcode() != POC::Apply || ops.size() != 2)
           return;
@@ -8113,8 +8310,10 @@ private:
       std::string declText = printed(decl);
       if (end && nameRe.match(declText, &m)) {
         comptimeRangeEnds["#kgen.param.decl.ref<" + m[1].str() + ">"] = *end;
-        iterator = m[1].str();
-        count = *end;
+        if (plain) {
+          iterator = m[1].str();
+          count = *end;
+        }
       }
     }
     if (loop->getNumResults() || loop->getNumRegions() < 1 ||
@@ -11123,6 +11322,14 @@ private:
     bool done = inlineBody(call, callee, frame, state);
     --trusted;
     handedCaptures.truncate(outerCaptures);
+    // One the body's walk never came to a call of (it is behind memory the
+    // walk does not follow: a set's entries, a variant's storage) may have
+    // been called all the same.
+    for (auto [closure, walks] : handed)
+      if (closureWalks.lookup(closure) == walks) {
+        havocCaptures(call, state, confinedWrites(call));
+        break;
+      }
     // A body the walk cannot follow to a return (a `while case` loop,
     // `hlcf.match`, leaves no exit): its effects are any call's.
     if (done && before.alive && !state.alive) {
@@ -11613,6 +11820,41 @@ private:
   }
 
   void evalCall(LIT::CallOp call, State &state) {
+    effectsOf = nullptr;
+    evalCallAsModelled(call, state);
+    if (effectsOf == call.getOperation() || inContract || !state.alive)
+      return;
+    // What the pass knows of a function of the standard library
+    // (`Optional(x)`, `p.unsafe_deinit_pointee()`) leaves out what the
+    // values it moves, copies or destroys do then.
+    for (Value operand : call.getOperands()) {
+      Type type = operand.getType();
+      if (auto ref = dyn_cast<LIT::RefType>(type))
+        type = ref.getElementType();
+      if (isPointerType(type))
+        type = typeParamOf(type, 2);
+      if (runsOwnCode(type)) {
+        havocBehind(call, state, confinedWrites(call));
+        return;
+      }
+    }
+  }
+  /// The call whose effects `evalCallAsModelled` applied last as those of
+  /// any call, not by what the pass knows of the callee.
+  Operation *effectsOf = nullptr;
+
+  /// What `call` may write through the pointers its operands hold becomes
+  /// unknown (`originsBehind`).
+  void havocBehind(LIT::CallOp call, State &state, bool confined) {
+    SmallVector<Value> reached;
+    for (const auto &[origin, pointee] : originsBehind(call, reached))
+      havocOrigin(origin, state, confined, pointee);
+    for (Value root : reached)
+      if (!confined || !genericRoot(root))
+        havoc(Loc{root, ""}, state, placeType(Loc{root, ""}));
+  }
+
+  void evalCallAsModelled(LIT::CallOp call, State &state) {
     if (inlineClosure(call, state) || inlineClosureWitness(call, state))
       return;
     std::optional<CalleeName> name = calleeName(call.getCallee());
@@ -11766,6 +12008,8 @@ private:
       if (mutableOrigin(origin) &&
           !covered.count(origin.str()))
         havocOrigin(origin, state, confined, {}, via);
+    effectsOf = call;
+    havocBehind(call, state, confined);
     havocCaptures(call, state, confined);
     for (auto [index, operand] : llvm::enumerate(call.getOperands())) {
       auto ref = dyn_cast<LIT::RefType>(operand.getType());
@@ -12049,7 +12293,8 @@ private:
   }
 
   /// A move (`var p = q^`, the synthesized `__init__(move: q, p)`): the new
-  /// value is the old one, with its fields as they were before the call,
+  /// value is the old one (unless `changedByMove`), with its fields as
+  /// they were before the call,
   /// so what was known of it (a list's length and elements, a struct's
   /// fields and the invariant they keep) holds for the new one.
   void assumeMove(LIT::CallOp call, const CalleeName &name, State &before,
@@ -12060,6 +12305,10 @@ private:
     std::optional<Loc> src = placeOf(call.getOperands()[0]);
     std::optional<Loc> dst = placeOf(call.getOperands()[1]);
     if (!src || !dst || src->root == dst->root)
+      return;
+    if (changedByMove(
+            cast<LIT::RefType>(call.getOperands()[1].getType())
+                .getElementType()))
       return;
     // The whole value, so that its length is the same term.
     load(*src, before, placeType(*src));
@@ -12099,6 +12348,8 @@ private:
     for (auto [k, ref] : llvm::enumerate(it->second)) {
       std::optional<Loc> place = placeOf(ref);
       if (!place)
+        return;
+      if (changedByMove(placeType(*place)))
         return;
       std::string value = load(*place, before, placeType(*place));
       holds = "(and " + holds +
@@ -12208,6 +12459,16 @@ private:
     if (decls.size() == values.size())
       for (auto [decl, value] : llvm::zip(decls, values))
         frame.values[decl.getName()] = value;
+    // What the callee's body computes from its parameters is this binding's:
+    // `reflect[T].is_struct()` in `f[Int]` is not that in `f[Float32]`.
+    for (TypedAttr value : values) {
+      ParamFrame *scope = nullptr;
+      std::string text = printed(resolveParam(value, &scope));
+      if (StringRef(text).contains("param.decl.ref") ||
+          StringRef(text).contains("param.index.ref"))
+        text += "@" + scopeKey(scope, text);
+      frame.scope += "|" + text;
+    }
     return frame;
   }
 
@@ -18435,6 +18696,11 @@ struct VerifyContractsPass
       if (!reliable[i])
         continue;
       for (FunctionEncoder::DecidedCondition &c : result.conditions) {
+        // One that nothing reaches stays: dropping it saves nothing, and
+        // where what is known contradicts itself (a contract that is
+        // trusted and wrong) every condition looks like one.
+        if (c.unreachable)
+          continue;
         ++conditionsDecided;
         Operation *holder = c.ifOp;
         if (c.arm)
@@ -18443,7 +18709,7 @@ struct VerifyContractsPass
         OpOperand &cond = holder->getOpOperand(0);
         if (redundantConditions == "report") {
           // One written as a constant (`while True`) is meant to be.
-          if (!c.unreachable && !cond.get().getDefiningOp<ParamConstantOp>())
+          if (!cond.get().getDefiningOp<ParamConstantOp>())
             mlir::emitWarning(cond.get().getLoc())
                 << "this condition is always " << (c.value ? "true" : "false")
                 << " here";
