@@ -52,6 +52,7 @@ static void buildLowerLITPipeline(mlir::PassManager &pm,
   if (options.contractProver == CompilationOptions::kProverZ3) {
     VerifyContractsOptions verifyOptions;
     verifyOptions.dropProvenChecks = true;
+    verifyOptions.redundantConditions = "drop";
     verifyOptions.quiet = true;
     // Proofs rest only on clauses this build checks, or that are proven.
     verifyOptions.checkedClauses = "build";

@@ -212,6 +212,7 @@ defm contract_prover : CommandOption<["--", "-"], "contract-prover",
     "the calls proven to meet them run without the checks. `none` (the "
     "default) leaves that to the optimizer; `z3` verifies the contracts with "
     "the z3 solver, which must be installed, and takes longer to compile. "
+    "It also drops conditions in the code that the contracts decide. "
     "The option does not turn the checks on or off: `-D ASSERT` does."
   >>,
   MarshallingInfoChoice<CompilationOpts<"contractProver">, ["none", "z3"],

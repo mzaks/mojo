@@ -132,6 +132,15 @@ def VerifyContracts : Pass<"verify-contracts", "ModuleOp"> {
            "Experimental: point every direct call all preconditions of which "
            "are proven at a copy of the callee without their run-time "
            "checks.">,
+    Option<"redundantConditions", "redundant-conditions", "std::string",
+           /*default=*/"\"\"",
+           "Ask of each condition of an `if` in the verified functions "
+           "whether what is known there decides it: `report` warns of those "
+           "that are always true or always false, `drop` replaces them by "
+           "that constant">,
+    Option<"conditionRlimit", "condition-rlimit", "unsigned",
+           /*default=*/"200000",
+           "With redundant-conditions: z3 resource limit of each query">,
     Option<"checkedClauses", "checked-clauses", "std::string",
            /*default=*/"\"\"",
            "For a build: which contract clauses the build checks at run "

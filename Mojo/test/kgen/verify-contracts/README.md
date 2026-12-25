@@ -1127,6 +1127,43 @@ of the standard library are trusted, not checked. A function from another
 package that is not verified in the run (`packages=`) is not trusted, even
 when the build checks its postconditions.
 
+## Experimental: conditions that are always true or always false
+
+`redundant-conditions` asks of each condition of an `if` or `elif` in the
+verified functions (also the ones behind `while`, `and`, `or` and `x if c
+else y`) whether what is known where it is reached decides it:
+
+```mojo
+def implied(i: Int, j: Int, n: Int) -> Int requires i < j requires j < n:
+    if i >= n:  # always false here
+        return -1
+    return i
+```
+
+With `report` it is a warning, "this condition is always false here". With
+`drop` the condition is replaced by the constant. Only the choice goes: what
+computes the condition stays, and later passes remove it if it has no
+effect. `--contract-prover=z3` builds with `drop`, under the rules above for
+what a proof may rest on: by default `implied` keeps its test, since nothing
+checks its clauses, and under `-D ASSERT=all` it loses it. Nothing is
+dropped under `-D ASSERT=none`, where the pass does not run.
+
+Each condition is two queries, with a small limit of their own
+(`condition-rlimit`) and none of the retries obligations get: one that is
+not decided at once is kept.
+
+Limits:
+
+- A condition is decided only if every walk of it agrees, so not one that
+  differs between the iterations of an unrolled `comptime for`.
+- Nothing is decided in the body of a `for` over a short constant range that
+  the verifier walks once per iteration (`unrollRangeLoop`): that walk leaves
+  out the test that ends the loop.
+- Nothing is dropped in a function with code the verifier does not follow,
+  nor in closures and kernels verified only where they are called or launched.
+- A test kept as a second line of defence against a wrong contract is
+  redundant by the contract, and is dropped with the others.
+
 ## The same answers on every machine
 
 Every query has a work limit (z3's `rlimit`), none a time limit, so what
@@ -1185,3 +1222,6 @@ next script.
 | `gemv_split_k.mojo`  | (none)             | all `ok_*`       |
 | `gemm_mma_cpasync.mojo` | (none)          | all `ok_*`       |
 | `matmul_dispatch.mojo` | (none)           | (a corpus driver, nothing expected) |
+
+`redundant_conditions.mojo`, with `redundant-conditions=report`: a warning at
+each line marked `REDUNDANT`, and no other.

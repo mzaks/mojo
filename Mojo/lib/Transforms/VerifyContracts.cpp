@@ -2101,6 +2101,16 @@ struct Obligation {
   std::string variant;
 };
 
+/// The condition of an arm of an `hlcf.if` where the walk evaluated it:
+/// `cond`, whenever `pc` holds. A condition walked more than once (in an
+/// unrolled loop) has one of these for each.
+struct Condition {
+  HLCF::IfOp ifOp;
+  /// 0 for the `if`, `n` for its `n`th `elif`.
+  unsigned arm;
+  std::string pc, cond;
+};
+
 /// What `FunctionEncoder::instantiate` tells of a clause besides its
 /// condition (see `Obligation::holds` and `Obligation::operands`).
 struct ClauseDetail {
@@ -2582,6 +2592,47 @@ public:
     }
   }
 
+  /// Which of the recorded conditions the solver decides: true or false
+  /// where every evaluation of it is. Both (`unreachable`) if nothing
+  /// reaches it.
+  struct DecidedCondition {
+    HLCF::IfOp ifOp;
+    unsigned arm;
+    bool value, unreachable;
+  };
+  SmallVector<DecidedCondition> decideConditions(unsigned rlimit,
+                                                 StringRef name) {
+    // By condition, in the order of the walk.
+    llvm::MapVector<std::pair<Operation *, unsigned>, std::pair<bool, bool>>
+        always;
+    llvm::erase_if(conditions, [&](const Condition &c) {
+      return undecidable.count({c.ifOp, c.arm});
+    });
+    if (conditions.empty())
+      return {};
+    std::string text = header();
+    for (const Condition &c : conditions) {
+      always.insert({{c.ifOp, c.arm}, {true, true}});
+      text += query({c.pc}, c.cond, rlimit);
+      text += query({c.pc}, "(not " + c.cond + ")", rlimit);
+    }
+    SmallVector<DecidedCondition> result;
+    std::optional<SmallVector<Answer>> answers =
+        runZ3(solver, text, name, liveSolver());
+    if (!answers || answers->size() != 2 * conditions.size())
+      return result;
+    for (auto [i, c] : llvm::enumerate(conditions)) {
+      auto &[isTrue, isFalse] = always[{c.ifOp, c.arm}];
+      isTrue &= (*answers)[2 * i] == Answer::Proven;
+      isFalse &= (*answers)[2 * i + 1] == Answer::Proven;
+    }
+    for (auto &[at, found] : always)
+      if (found.first || found.second)
+        result.push_back({cast<HLCF::IfOp>(at.first), at.second, found.first,
+                          found.first && found.second});
+    return result;
+  }
+
   /// The query limit of every obligation.
   unsigned fullLimit() const {
     return queryRlimit ? queryRlimit : solver.rlimit;
@@ -2807,6 +2858,16 @@ public:
   LIT::FnOp fn;
   SmallVector<Obligation, 0> obligations;
   unsigned invariantsFound = 0, loopsAnalyzed = 0;
+  /// Whether to record the conditions of the function's own code.
+  bool recordConditions = false;
+  SmallVector<Condition, 0> conditions;
+  /// Conditions the walk does not evaluate everywhere the program does: in
+  /// a range loop walked once per iteration (`unrollRangeLoop`), which
+  /// leaves out the evaluation that ends it. Never decided.
+  std::set<std::pair<Operation *, unsigned>> undecidable;
+  unsigned countedWalks = 0;
+  /// Whether the walk met code it does not follow.
+  bool incomplete = false;
 
   /// The solver process this function's scripts share; null with
   /// `live-solver=false`.
@@ -3049,6 +3110,20 @@ private:
   void addObligation(Obligation ob) {
     if (!trusted)
       obligations.push_back(std::move(ob));
+  }
+
+  /// Records the condition of arm `arm` of `ifOp`, in the function's own
+  /// code: not in a clause, nor in a body walked at its call, which other
+  /// callers share.
+  void recordCondition(HLCF::IfOp ifOp, unsigned arm, const State &state,
+                       const std::string &cond) {
+    if (!recordConditions || inContract || predicateDepth || transparentDepth ||
+        ifOp->getParentOfType<LIT::FnOp>() != fn || !sortOfTerm(cond).isBool)
+      return;
+    if (countedWalks)
+      undecidable.insert({ifOp, arm});
+    else
+      conditions.push_back({ifOp, arm, state.pc, cond});
   }
   SmallVector<LoopFrame *> loops;
   SmallVector<TryFrame *> tries;
@@ -7046,6 +7121,9 @@ private:
   /// emits: `if _contract_checks_enabled(): _check_contract(...)`. Its
   /// condition is that call's result, through a few conversions.
   static bool isContractCheck(HLCF::IfOp ifOp) {
+    if (ifOp->hasAttr(kContractCheckAttrName) ||
+        ifOp->hasAttr(kContractAssumeAttrName))
+      return true;
     Value value = ifOp.getCond();
     for (int depth = 0; value && depth < 6; ++depth) {
       Operation *def = value.getDefiningOp();
@@ -7139,6 +7217,7 @@ private:
     };
     std::string cond = term(ifOp.getCond(), state);
     noteCondition(cond);
+    recordCondition(ifOp, 0, state, cond);
     arm(ifOp.getThenBlock(), state, cond);
     // Where no condition so far held.
     State rest = state;
@@ -7158,6 +7237,7 @@ private:
       }
       std::string elifCond = term(yield->getOperand(0), rest);
       noteCondition(elifCond);
+      recordCondition(ifOp, i / 2 + 1, rest, elifCond);
       arm(elifs[i + 1].front(), rest, elifCond);
       rest.pc = "(and " + rest.pc + " (not " + elifCond + "))";
     }
@@ -7862,7 +7942,9 @@ private:
       LoopFrame frame{labelOf(loop), false, {}, {}, {}, {}, {}};
       loops.push_back(&frame);
       State iteration = current;
+      ++countedWalks;
       walkBlock(body, iteration);
+      --countedWalks;
       loops.pop_back();
       if (iteration.alive)
         frame.continues.push_back(iteration);
@@ -8016,7 +8098,8 @@ private:
     });
     if (!candidate)
       return false;
-    size_t recorded = obligations.size();
+    size_t recorded = obligations.size(),
+           recordedConditions = conditions.size();
     unsigned firstName = counter;
     Sort index{false, 64, true};
     std::string k = declare(index, "k");
@@ -8038,6 +8121,7 @@ private:
     forgetConstants();
     auto fail = [&] {
       obligations.truncate(recorded);
+      conditions.truncate(recordedConditions);
       return false;
     };
     // The `break` of the iterator's end is on an arm that is not taken
@@ -9113,6 +9197,7 @@ private:
   /// Code the encoder does not follow: memory is unknown after it, and its
   /// obligations are not analyzed.
   void notAnalyzed(Operation *op, State &state) {
+    incomplete = true;
     op->walk([&](LIT::CallOp call) {
       if (inContract)
         return;
@@ -17453,6 +17538,9 @@ struct VerifyContractsPass
       unsigned loops = 0, invariants = 0;
       /// See `FunctionEncoder::assumedCallees`.
       SmallVector<Operation *> assumedCallees;
+      /// The conditions of the function's own code that are decided.
+      SmallVector<FunctionEncoder::DecidedCondition> conditions;
+      unsigned conditionsAsked = 0;
     };
     // An obligation's answer in each instantiation of its function: the
     // obligation with the same call, clause and occurrence.
@@ -17492,6 +17580,15 @@ struct VerifyContractsPass
       result.loops = enc.loopsAnalyzed;
       result.invariants = enc.invariantsFound;
       llvm::append_range(result.assumedCallees, enc.assumedCallees);
+      // A proof does not cover paths through code the walk did not follow.
+      if (!enc.incomplete && !enc.conditions.empty()) {
+        result.conditions =
+            enc.decideConditions(conditionRlimit, name + ".conditions");
+        std::set<std::pair<Operation *, unsigned>> asked = enc.undecidable;
+        for (const Condition &c : enc.conditions)
+          asked.insert({c.ifOp, c.arm});
+        result.conditionsAsked = asked.size();
+      }
       if (enc.obligations.empty())
         return;
       std::optional<SmallVector<Answer>> answers =
@@ -17626,6 +17723,7 @@ struct VerifyContractsPass
         FunctionEncoder enc(fns[i].fn, module, symbols, solver, name, impls,
                             fns[i].refines);
         enc.unreached = &unreached;
+        enc.recordConditions = !redundantConditions.empty() && !fns[i].refines;
         enc.checkDivision = checkDivision;
         enc.checkConversions = checkConversions == "narrowing" ? 1
                                : checkConversions == "all"     ? 2
@@ -18122,6 +18220,40 @@ struct VerifyContractsPass
           }
       }
     }
+    // The conditions that are decided, of functions whose proofs hold up in
+    // the program as it is built (`reliable`).
+    unsigned conditionsAsked = 0, conditionsDecided = 0;
+    for (auto [i, result] : llvm::enumerate(results)) {
+      conditionsAsked += result.conditionsAsked;
+      if (!reliable[i])
+        continue;
+      for (FunctionEncoder::DecidedCondition &c : result.conditions) {
+        ++conditionsDecided;
+        Operation *holder = c.ifOp;
+        if (c.arm)
+          holder =
+              c.ifOp.getElifRegions()[2 * (c.arm - 1)].front().getTerminator();
+        OpOperand &cond = holder->getOpOperand(0);
+        if (redundantConditions == "report") {
+          // One written as a constant (`while True`) is meant to be.
+          if (!c.unreachable && !cond.get().getDefiningOp<ParamConstantOp>())
+            mlir::emitWarning(cond.get().getLoc())
+                << "this condition is always " << (c.value ? "true" : "false")
+                << " here";
+          continue;
+        }
+        // Only the choice goes: what computes the condition stays, and is
+        // removed by later passes if it has no effect.
+        OpBuilder b(holder);
+        cond.set(ParamConstantOp::create(
+            b, holder->getLoc(),
+            SIMDAttr::getScalarBool(b.getContext(), c.value)));
+      }
+    }
+    if (!redundantConditions.empty() && !quiet)
+      llvm::errs() << "verify-contracts: " << conditionsDecided << " of "
+                   << conditionsAsked << " conditions are always true or "
+                   << "always false\n";
     if (dropProvenChecks) {
       unsigned dropped = 0;
       DenseMap<Operation *, Operation *> uncheckedFns;
