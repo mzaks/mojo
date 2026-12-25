@@ -43,6 +43,7 @@ from std.benchmark import (
     ThroughputMeasure,
 )
 from max.gpu.host import DeviceContext
+from max.gpu.primitives.grid_controls import PDLLevel
 from layout import (
     Coord,
     Idx,
@@ -195,6 +196,7 @@ def bench_blockwise_fp8_1d2d[
     )
 
     @inline(.always)
+    @__allow_legacy_any_origin_fields
     def bench_legacy(
         mut bencher: Bencher,
     ) {
@@ -209,8 +211,10 @@ def bench_blockwise_fp8_1d2d[
     }:
         @inline(.always)
         def kernel_launch(ctx: DeviceContext[], iteration: Int) raises {imm}:
+            # The 1d2d kernel launches without PDL, so this one does too.
             grouped_matmul_sm100_blockwise_scaled_fp8_persistent[
                 config=config,
+                pdl_level=PDLLevel.OFF,
             ](
                 c_tt,
                 a_tt,
@@ -234,6 +238,7 @@ def bench_blockwise_fp8_1d2d[
 
     # ===== Benchmark Structured Kernel =====
     @inline(.always)
+    @__allow_legacy_any_origin_fields
     def bench_structured(
         mut bencher: Bencher,
     ) {

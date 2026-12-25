@@ -31,10 +31,18 @@ namespace M::KGEN {
 // ArgConvention
 //===----------------------------------------------------------------------===//
 
+static inline bool isDeinitArgument(ArgConvention conv) {
+  return conv == ArgConvention::DeinitMem || conv == ArgConvention::DeinitReg;
+}
+
+static inline bool isOwnedRegisterArgument(ArgConvention conv) {
+  return conv == ArgConvention::OwnedReg || conv == ArgConvention::DeinitReg;
+}
+
 /// Determine whether an argument with the given input convention expects to
 /// have a pointer or reference type.
 static inline bool hasAddress(ArgConvention conv) {
-  return conv != ArgConvention::OwnedReg && conv != ArgConvention::ImmReg;
+  return !isOwnedRegisterArgument(conv) && conv != ArgConvention::ImmReg;
 }
 
 /// Determine whether an argument with the given input convention expects to
@@ -44,6 +52,7 @@ static inline bool hasImplicitOrigin(ArgConvention conv) {
   case ArgConvention::Ref:
   case ArgConvention::MutRef:
   case ArgConvention::OwnedReg:
+  case ArgConvention::DeinitReg:
   case ArgConvention::ImmReg:
     return false;
   case ArgConvention::OwnedMem:
@@ -52,11 +61,12 @@ static inline bool hasImplicitOrigin(ArgConvention conv) {
   case ArgConvention::Mut:
   case ArgConvention::ByRefResult:
   case ArgConvention::ByRefError:
-    return true;
   case ArgConvention::PackImmMem:
   case ArgConvention::PackMut:
   case ArgConvention::PackOwnedMem:
-    llvm_unreachable("pack conventions do not occur before LowerLIT");
+    return true;
+  case ArgConvention::Unresolved:
+    llvm_unreachable("invalid argument convention");
   }
   llvm_unreachable("invalid argument convention");
 }
@@ -115,12 +125,27 @@ public:
   bool isAsync() const { return get(Impl::Async); }
   bool isCABI() const { return get(Impl::CABI); }
   bool isRefResult() const { return get(Impl::RefResult); }
+  bool isUnresolved() const { return get(Impl::Unresolved); }
 
-  FnEffects setThrows(bool throws = true) { return set(Impl::Throws, throws); }
-  FnEffects setAsync(bool async = true) { return set(Impl::Async, async); }
-  FnEffects setCABI(bool value = true) { return set(Impl::CABI, value); }
+  FnEffects setThrows(bool throws = true) {
+    assert(!isUnresolved());
+    return set(Impl::Throws, throws);
+  }
+  FnEffects setAsync(bool async = true) {
+    assert(!isUnresolved());
+    return set(Impl::Async, async);
+  }
+  FnEffects setCABI(bool value = true) {
+    assert(!isUnresolved());
+    return set(Impl::CABI, value);
+  }
   FnEffects setRefResult(bool value = true) {
+    assert(!isUnresolved());
     return set(Impl::RefResult, value);
+  }
+  FnEffects setUnresolved(bool value = true) {
+    assert(impl == Impl::None);
+    return set(Impl::Unresolved, value);
   }
 
   bool operator==(FnEffects rhs) const { return getImpl() == rhs.getImpl(); }

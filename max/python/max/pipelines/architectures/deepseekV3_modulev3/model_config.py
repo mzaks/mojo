@@ -26,9 +26,12 @@ from max.nn.quant_config import QuantConfig
 from max.pipelines.kv_cache import cache_dtype_for_encoding
 from max.pipelines.lib import KVCacheConfig, MAXModelConfig, PipelineConfig
 from max.pipelines.lib.config.model_config import _select_quantization_encoding
+from max.pipelines.lib.data_parallel import check_data_parallel_experts
 from max.pipelines.lib.interfaces.arch_config import (
     ArchConfigWithKVCache,
+    LogitRowsConfig,
     ModelOutputConfig,
+    TapLayers,
 )
 from max.pipelines.lib.pipeline_variants.utils import get_rope_theta
 from max.pipelines.lib.registration_runtime import (
@@ -42,17 +45,20 @@ from max.pipelines.modeling.config_enums import (
 )
 from max.pipelines.weights.quant import parse_quant_config
 from max.tensor.sharding import DeviceMesh
-from transformers import AutoConfig
+from transformers import PreTrainedConfig
 from typing_extensions import Self, override
 
-from ..deepseekV3.model_config import mla_kv_cache_quant_config
+from ..deepseekV3_common.model_config import mla_kv_cache_quant_config
 
 
 @dataclass(kw_only=True)
-class DeepseekV3Config(ArchConfigWithKVCache, ExpertParallelDeploymentConfig):
+class DeepseekV3Config(
+    LogitRowsConfig, ArchConfigWithKVCache, ExpertParallelDeploymentConfig
+):
     """Configuration for DeepseekV3 models (single-GPU, ModuleV3)."""
 
     takes_batch_context_lengths: ClassVar[bool] = True
+    tap_layers: ClassVar[TapLayers] = TapLayers.NONE
 
     DEFAULT_ENCODING: ClassVar[SupportedEncoding] = "bfloat16"
     SUPPORTED_ENCODINGS: ClassVar[set[SupportedEncoding]] = {
@@ -166,7 +172,7 @@ class DeepseekV3Config(ArchConfigWithKVCache, ExpertParallelDeploymentConfig):
     @classmethod
     def calculate_max_seq_len(
         cls,
-        huggingface_config: AutoConfig,
+        huggingface_config: PreTrainedConfig,
         model_config: MAXModelConfig,
     ) -> int:
         """The longest sequence that fits the KV cache."""
@@ -177,7 +183,7 @@ class DeepseekV3Config(ArchConfigWithKVCache, ExpertParallelDeploymentConfig):
 
     @staticmethod
     def construct_kv_params(
-        huggingface_config: AutoConfig,
+        huggingface_config: PreTrainedConfig,
         pipeline_config: PipelineConfig,
         devices: list[DeviceRef],
         kv_cache_config: KVCacheConfig,
@@ -216,7 +222,7 @@ class DeepseekV3Config(ArchConfigWithKVCache, ExpertParallelDeploymentConfig):
         )
 
     @staticmethod
-    def get_num_layers(huggingface_config: AutoConfig) -> int:
+    def get_num_layers(huggingface_config: PreTrainedConfig) -> int:
         """The number of hidden layers in the checkpoint."""
         return huggingface_config.num_hidden_layers
 
@@ -261,13 +267,6 @@ class DeepseekV3Config(ArchConfigWithKVCache, ExpertParallelDeploymentConfig):
             cache_dtype=cache_dtype,
         )
 
-        if pipeline_config.runtime.pipeline_role == "prefill_only":
-            graph_mode = "prefill"
-        elif pipeline_config.runtime.pipeline_role == "decode_only":
-            graph_mode = "decode"
-        else:
-            graph_mode = "auto"
-
         return cls(
             dtype=dtype,
             kv_params=kv_params,
@@ -306,26 +305,24 @@ class DeepseekV3Config(ArchConfigWithKVCache, ExpertParallelDeploymentConfig):
             scoring_func=config.scoring_func,
             attention_bias=config.attention_bias,
             attention_dropout=config.attention_dropout,
-            graph_mode=graph_mode,
+            graph_mode="auto",
             data_parallel_degree=model_config.data_parallel_degree,
             quantization_encoding=quantization_encoding,
         )
 
     def finalize(
         self,
-        huggingface_config: AutoConfig,
+        huggingface_config: PreTrainedConfig,
         state_dict: Mapping[str, Any],
         outputs: ModelOutputConfig,
     ) -> Self:
         """Returns the config completed with the checkpoint's quantization.
 
-        The decoder returns only the last token's logits, whatever
-        ``outputs`` asks for.
+        It records the rows the decoder projects.
 
         Raises:
             KeyError: If a ``noaux_tc`` router has no correction bias.
         """
-        del outputs
         quant_config = None
         if self.dtype in (
             DType.float8_e4m3fn,
@@ -352,6 +349,7 @@ class DeepseekV3Config(ArchConfigWithKVCache, ExpertParallelDeploymentConfig):
             self,
             quant_config=quant_config,
             correction_bias_dtype=correction_bias_dtype,
+            logit_row_kind=outputs.logit_row_kind,
         )
 
     def expert_parallel_config(self, runtime: ModuleRuntime) -> EPConfig:
@@ -396,7 +394,8 @@ class DeepseekV3Config(ArchConfigWithKVCache, ExpertParallelDeploymentConfig):
 
         Raises:
             NotImplementedError: If data parallelism runs over fewer
-                replicas than devices.
+                replicas than devices, or with the allreduce expert
+                exchange.
         """
         n_devices = len(runtime.mesh.devices)
         if 1 < runtime.data_parallel_degree != n_devices:
@@ -405,6 +404,7 @@ class DeepseekV3Config(ArchConfigWithKVCache, ExpertParallelDeploymentConfig):
                 f"equal the device count ({n_devices}); dp x tp meshes are "
                 "not supported yet."
             )
+        check_data_parallel_experts(runtime.data_parallel_degree, runtime.ep)
         return replace(
             self,
             mesh=runtime.mesh,

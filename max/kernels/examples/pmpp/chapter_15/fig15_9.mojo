@@ -20,9 +20,9 @@ comptime tN = 4
 @inline(.always)
 def mm_optimized(
     k: Int,
-    a: Pointer[Float32, _, address_space=.SHARED],
+    a: Pointer[Float32, _, address_space=.shared],
     lda: Int,
-    b: Pointer[Float32, _, address_space=.SHARED],
+    b: Pointer[Float32, _, address_space=.shared],
     ldb: Int,
     c: SIMD[.float32, tM * tN],
 ) -> SIMD[.float32, tM * tN]:
@@ -49,12 +49,12 @@ def mm_optimized(
         # Load an m x 1 strip from A into registers
         var a_r = SIMD[.float32, tM](0.0)
         for inner_row in range(tM):
-            a_r[inner_row] = Float32(a[inner_row * lda + i])
+            a_r[inner_row] = Float32(a.unsafe_offset(inner_row * lda + i)[])
 
         # Load a 1 x n strip from B into registers
         var b_r = SIMD[.float32, tN](0.0)
         for inner_col in range(tN):
-            b_r[inner_col] = Float32(b[i * ldb + inner_col])
+            b_r[inner_col] = Float32(b.unsafe_offset(i * ldb + inner_col)[])
 
         # Outer product: update result with a_r * b_r^T
         for row in range(tM):

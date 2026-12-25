@@ -108,6 +108,7 @@ def blockscaled_pair_cta_mxfp8[
     b_scales_tile_shape: Coord,
     b_scales_desc_shape: Coord,
     c_layout: TensorLayout,
+    c_origin: MutOrigin,
     block_tile_shape: Coord[Int, Int, Int],
     mma_shape: DynamicCoord[.int, 3],
     transpose_b: Bool = True,
@@ -128,7 +129,7 @@ def blockscaled_pair_cta_mxfp8[
         b_scales_tile_shape,
         b_scales_desc_shape,
     ],
-    c: TileTensor[c_type, c_layout, MutAnyOrigin],
+    c: TileTensor[c_type, c_layout, c_origin],
     num_iters_dev: Int32,
 ):
     comptime assert c.flat_rank == 2
@@ -148,8 +149,8 @@ def blockscaled_pair_cta_mxfp8[
 
     comptime a_tma_load_size = _idx_product[a_desc_shape]()
     comptime b_tma_load_size = _idx_product[b_desc_shape]()
-    comptime a_tma_rows = a_desc_shape.element_types[0].static_value
-    comptime b_tma_rows = b_desc_shape.element_types[0].static_value
+    comptime a_tma_rows = a_desc_shape.Ts[0].static_value
+    comptime b_tma_rows = b_desc_shape.Ts[0].static_value
 
     comptime a_smem_layout = tile_layout_k_major_typed[
         a_type, BM, BK, a_swizzle
@@ -175,7 +176,7 @@ def blockscaled_pair_cta_mxfp8[
         MMA_N, BK, MXFP8_SF_VECTOR_SIZE
     ]
 
-    var smem = external_memory[UInt8, address_space=.SHARED, alignment=128]()
+    var smem = external_memory[UInt8, address_space=.shared, alignment=128]()
 
     comptime a_smem_bytes = a_smem_layout.size() * size_of[a_type]()
     comptime b_smem_bytes = b_smem_layout.size() * size_of[b_type]()
@@ -257,8 +258,8 @@ def blockscaled_pair_cta_mxfp8[
     barrier()
 
     if elect_one_warp and elect_one_thread:
-        tma_mbar[0].init()
-        mma_mbar[0].init(
+        tma_mbar[].init()
+        mma_mbar[].init(
             Int32(cluster_shape[0] // cta_group + cluster_shape[1] - 1)
         )
 
@@ -267,7 +268,7 @@ def blockscaled_pair_cta_mxfp8[
     var tma_phase: UInt32 = 0
     var mma_phase: UInt32 = 0
 
-    var tmem_addr = ptr_tmem_addr[0]
+    var tmem_addr = ptr_tmem_addr[]
 
     comptime SFA_NUM_COLS = BM // 32
     comptime SFB_NUM_COLS = MMA_N // 32
@@ -341,7 +342,7 @@ def blockscaled_pair_cta_mxfp8[
     for k_iter in range(num_iters):
         if elect_one_warp and elect_one_thread:
             if elect_one_cta:
-                tma_mbar[0].expect_bytes(Int32(expected_bytes))
+                tma_mbar[].expect_bytes(Int32(expected_bytes))
 
             var a_gmem_slice_coord = (
                 peer_cta_coord[2] * a_tma_rows + block_idx.x * BM
@@ -359,7 +360,7 @@ def blockscaled_pair_cta_mxfp8[
                 a_smem_reshape.tile[BM // Int(CLUSTER_N), BK](
                     peer_cta_coord[2], 0
                 ),
-                tma_mbar[0],
+                tma_mbar[],
                 (k_iter * BK, a_gmem_slice_coord),
                 a_multicast_mask,
             )
@@ -368,7 +369,7 @@ def blockscaled_pair_cta_mxfp8[
                 b_smem_reshape.tile[BN // (Int(CLUSTER_M) // cta_group), BK](
                     peer_cta_coord[1], 0
                 ),
-                tma_mbar[0],
+                tma_mbar[],
                 (k_iter * BK, b_gmem_slice_coord),
                 b_multicast_mask,
             )
@@ -377,7 +378,7 @@ def blockscaled_pair_cta_mxfp8[
             # the peer's scale load must signal the leader's barrier.
             a_scales_tma_op.async_copy_4d[cta_group](
                 a_scales_smem_tile,
-                tma_mbar[0],
+                tma_mbar[],
                 (
                     0,
                     0,
@@ -388,7 +389,7 @@ def blockscaled_pair_cta_mxfp8[
 
             b_scales_tma_op.async_copy_4d[cta_group](
                 b_scales_smem_tile,
-                tma_mbar[0],
+                tma_mbar[],
                 (
                     0,
                     0,
@@ -398,7 +399,7 @@ def blockscaled_pair_cta_mxfp8[
             )
 
         if elect_one_cta:
-            tma_mbar[0].wait(tma_phase)
+            tma_mbar[].wait(tma_phase)
             tma_phase ^= 1
 
             if elect_one_warp:
@@ -514,7 +515,7 @@ def blockscaled_pair_cta_mxfp8[
 
                 if elect_one_thread:
                     mma_arrive_multicast[cta_group](mma_mbar, c_mma_mask)
-        mma_mbar[0].wait(mma_phase)
+        mma_mbar[].wait(mma_phase)
         mma_phase ^= 1
 
     c_frag = tcgen05_ld[
@@ -713,6 +714,7 @@ def sm100_blockscaled_mxfp8_cta_pair[
         type_of(b_scales_tma_op).tile_shape,
         type_of(b_scales_tma_op).desc_shape,
         c_layout,
+        c.origin,
         block_tile_shape,
         mma_shape,
         transpose_b=transpose_b,

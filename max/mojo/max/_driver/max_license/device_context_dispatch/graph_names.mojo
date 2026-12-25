@@ -10,59 +10,44 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ===----------------------------------------------------------------------=== #
-"""The device graph names that `max.gpu.host` exports, selected by backend.
+"""The device graph names that `max.gpu.host` exports.
 
-Only the legacy backend implements device graphs. The HAL backend has stubs
-that let the graph-compiler primitives compile, so under the HAL backend these
-names are the stubs.
+Both backends use the legacy device graph types. On the HAL backend, which has
+no device graphs, the legacy `DeviceGraph` entry points raise instead of
+failing to compile.
 """
 
-from max._driver.max_license.device_context_hal.device_graph_hal import (
-    HALDeviceGraph,
-    HALDeviceGraphBuilder,
-    HALDeviceGraphCache,
-    HALDeviceGraphInputKind,
-    HALDeviceGraphNode,
-    HALStableAddr,
-)
 from max.gpu.host._legacy.device_graph import (
     LegacyDeviceGraph,
     LegacyDeviceGraphBuilder,
     LegacyDeviceGraphCache,
+    LegacyDeviceGraphInput,
     LegacyDeviceGraphInputKind,
     LegacyDeviceGraphNode,
     LegacyStableAddr,
 )
-from max.gpu.host._overlay import HAL_DEVICE_CONTEXT
 
-comptime DeviceGraph = (
-    LegacyDeviceGraph if not HAL_DEVICE_CONTEXT else HALDeviceGraph
-)
+comptime DeviceGraph = LegacyDeviceGraph
 """A captured sequence of device operations that can be replayed."""
 
-comptime DeviceGraphBuilder[arena_origin: ImmOrigin] = (
-    LegacyDeviceGraphBuilder[
-        arena_origin
-    ] if not HAL_DEVICE_CONTEXT else HALDeviceGraphBuilder
-)
+comptime DeviceGraphBuilder[arena_origin: ImmOrigin] = LegacyDeviceGraphBuilder[
+    arena_origin
+]
 """Records operations into a device graph."""
 
-comptime DeviceGraphCache = (
-    LegacyDeviceGraphCache if not HAL_DEVICE_CONTEXT else HALDeviceGraphCache
-)
+comptime DeviceGraphCache = LegacyDeviceGraphCache
 """Reuses instantiated graphs across calls."""
 
-comptime DeviceGraphInputKind = (
-    LegacyDeviceGraphInputKind if not HAL_DEVICE_CONTEXT else HALDeviceGraphInputKind
-)
+comptime DeviceGraphInput = LegacyDeviceGraphInput
+"""A device graph input that contributes to the graph's cache key."""
+
+comptime DeviceGraphInputKind = LegacyDeviceGraphInputKind
 """How a graph input is stored and keyed."""
 
-comptime DeviceGraphNode[arena_origin: ImmOrigin] = (
-    LegacyDeviceGraphNode[
-        arena_origin
-    ] if not HAL_DEVICE_CONTEXT else HALDeviceGraphNode
-)
+comptime DeviceGraphNode[arena_origin: ImmOrigin] = LegacyDeviceGraphNode[
+    arena_origin
+]
 """A node of a device graph under construction."""
 
-comptime StableAddr = LegacyStableAddr if not HAL_DEVICE_CONTEXT else HALStableAddr
+comptime StableAddr = LegacyStableAddr
 """A graph-lifetime slot that holds one device address."""

@@ -11,7 +11,7 @@
 # limitations under the License.
 # ===----------------------------------------------------------------------=== #
 
-from max.gpu.host import get_gpu_target
+from max.gpu.host.info import H100
 from max.gpu.host.compile import _compile_code
 from layout.tma_async import SharedMemBarrier
 from std.memory import unsafe_stack_allocation
@@ -24,15 +24,15 @@ def test_shared_mem_barrier():
     var mbar = unsafe_stack_allocation[
         10,
         SharedMemBarrier,
-        address_space=.SHARED,
+        address_space=.shared,
         alignment=8,
     ]()
 
     comptime for i in range(10):
-        mbar[i].init()
+        mbar.unsafe_offset(i)[].init()
 
 
 def main() raises:
     print("== test_shared_mem_barrier")
     comptime kernel = test_shared_mem_barrier
-    print(_compile_code[kernel, target=get_gpu_target["sm_90a"]()]())
+    print(_compile_code[kernel, target=H100]())

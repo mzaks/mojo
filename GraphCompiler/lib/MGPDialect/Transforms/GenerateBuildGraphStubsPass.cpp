@@ -15,6 +15,7 @@
 #include "GraphCompiler/MGPDialect/Transforms/MGPTransforms.h"
 #include "GraphCompiler/MOGGDialect/Analysis/KernelDeclAdaptor.h"
 #include "GraphCompiler/MOGGDialect/MOGGOps.h"
+#include "Support/DeviceSpecs.h"
 #include "mlir/Analysis/SymbolTableAnalysis.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/SymbolTable.h"
@@ -128,26 +129,29 @@ struct RecordingStub {
 /// The stub returns nothing; the enclosing `mgp.device_graph.dependencies` op
 /// carries node ordering.
 FailureOr<RecordingStub> createRecordingStub(SymbolTable &symtab,
-                                             FuncOp original) {
+                                             FuncOp original, Operation *call) {
+  auto stubError = [&](const Twine &message) {
+    InFlightDiagnostic diag =
+        call->emitError("device-graph recording stub generation: " + message);
+    diag.attachNote(original.getLoc())
+        << "kernel stub '" << original.getSymName() << "' defined here";
+    return diag;
+  };
+
   MLIRContext *ctx = original.getContext();
   OwningOpRef<FuncOp> clone = cast<FuncOp>(original->clone());
 
   WithTraceOp withTrace;
   ProducerDispatch producer = findProducerDispatch(*clone, withTrace);
-  if (!producer) {
-    return original.emitError(
-        "device-graph recording stub generation: kernel stub has no producer "
-        "dispatch");
-  }
+  if (!producer)
+    return stubError("kernel stub has no producer dispatch");
 
   // The builder takes over the launch context's block argument.
   Block &body = clone->getBodyBlock();
   auto context = dyn_cast<BlockArgument>(producer.context);
-  if (!context || context.getOwner() != &body) {
-    return original.emitError(
-        "device-graph recording stub generation: expected the producer launch "
-        "context to be an argument of the kernel stub");
-  }
+  if (!context || context.getOwner() != &body)
+    return stubError("expected the producer launch context to be an argument "
+                     "of the kernel stub");
 
   auto opaque = dyn_cast<CallOpaqueOp>(producer.op);
   KernelDeclOp decl;
@@ -158,24 +162,16 @@ FailureOr<RecordingStub> createRecordingStub(SymbolTable &symtab,
   // Snapshot before retyping the launch arg: `getKernelInputs()` drops the
   // context by its `!mogg.context` type.
   SmallVector<Value> kernelInputs, outputs;
-  StringAttr kernelSymName, moOpName;
-  UnitAttr isThrows;
+  FlatSymbolRefAttr kernelCallee;
   DictionaryAttr kernelParams;
   bool hasEpilogueFusion = false;
   if (useBuildGraph) {
     // `useBuildGraph` implies a decl, which only an opaque resolves.
     assert(opaque && "a build_graph producer is an opaque");
-    // `_call.opaque` keeps contexts in their own operand group. `moOpName` is
-    // unread provenance, so the decl's registration stands in.
+    // `mogg.call.opaque` keeps contexts in their own operand group.
     kernelInputs = llvm::to_vector(opaque.getInputs());
     outputs = llvm::to_vector(opaque.getOutputs());
-    kernelSymName = StringAttr::get(ctx, opaque.getCallee());
-    moOpName = StringAttr::get(ctx, decl.getRegistration());
-    // Raises comes from `build_graph`, which this dispatch calls.
-    // `CallOpaqueOp::isThrows()` would look up the decl by symbol, which fails
-    // silently (false) inside a detached clone.
-    auto buildGraphSignature = decl.getBuildGraph()->getSignature();
-    isThrows = buildGraphSignature.isThrows() ? UnitAttr::get(ctx) : UnitAttr();
+    kernelCallee = FlatSymbolRefAttr::get(ctx, opaque.getCallee());
     kernelParams = opaque.getKernelParamAttr();
     hasEpilogueFusion = opaque.getHasEpilogueFusion();
   }
@@ -193,9 +189,7 @@ FailureOr<RecordingStub> createRecordingStub(SymbolTable &symtab,
     // dropped.
     CallBuildGraphOp::create(builder,
                              /*location=*/producer.op->getLoc(),
-                             /*kernelSymName=*/kernelSymName,
-                             /*moOpName=*/moOpName,
-                             /*isThrows=*/isThrows,
+                             /*callee=*/kernelCallee,
                              /*inputs=*/kernelInputs,
                              /*outputs=*/outputs,
                              /*graphBuilder=*/launchArg,
@@ -318,15 +312,20 @@ LogicalResult generateBuildGraphStubs(SymbolTable &symtab,
   for (M::MOGG::CallOp call : calls) {
     StringAttr callee = call.getNameAttr().getRootReference();
 
+    auto original = symtab.lookup<FuncOp>(callee.getValue());
+    if (!original)
+      return call.emitError("device-graph recording stub call: '")
+             << callee.getValue() << "' does not name a kernel stub";
+
+    // Host work (a shape function, say) has no recording form: it runs while
+    // the body is built.
+    if (M::isHostPlaced(original.getDevice()))
+      continue;
+
     RecordingStub &sibling = calleeToSibling[callee];
     if (!sibling.name) {
-      auto original = symtab.lookup<FuncOp>(callee.getValue());
-      if (!original)
-        return call.emitError("device-graph recording stub call: '")
-               << callee.getValue() << "' does not name a kernel stub";
-
       FailureOr<RecordingStub> recording =
-          createRecordingStub(symtab, original);
+          createRecordingStub(symtab, original, call);
       if (failed(recording))
         return failure();
 

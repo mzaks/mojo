@@ -70,7 +70,7 @@ load is an inline TileTensor access (no special decode to own), matching
 """
 
 from max.gpu import WARP_SIZE, global_idx, lane_id
-from max.gpu.host import DeviceContext
+from max.gpu.host import DeviceContext, GridBlockLaunchConfig
 from std.math import ceildiv
 import max.gpu.primitives.warp as warp
 
@@ -116,27 +116,31 @@ struct Fp8WeightLoader[
         w_layout: Layout of the FP8 weight `[N, K]` view.
     """
 
-    # Held with `ImmUntrackedOrigin`: struct fields cannot expose `AnyOrigin`
-    # (same field-origin rule as `Fp4WeightLoader` / `DenseALoader`). The kernel
-    # arg this view derives from outlives the K-loop. Built via
-    # `Fp8WeightLoader.from_kernel_args`.
-    var weight: TileTensor[.float8_e4m3fn, Self.w_layout, ImmUntrackedOrigin]
+    # Held with `ImmUnsafeUntrackedOrigin`: struct fields cannot expose
+    # `AnyOrigin` (same field-origin rule as `Fp4WeightLoader` /
+    # `DenseALoader`). The kernel arg this view derives from outlives the
+    # K-loop. Built via `Fp8WeightLoader.from_kernel_args`.
+    var weight: TileTensor[
+        .float8_e4m3fn, Self.w_layout, ImmUnsafeUntrackedOrigin
+    ]
 
     @inline(.always)
     @staticmethod
     def from_kernel_args(
         weight: TileTensor[
-            .float8_e4m3fn, Self.w_layout, ImmutAnyOrigin, Engine=_
+            .float8_e4m3fn, Self.w_layout, ImmAnyOrigin, Engine=_
         ],
     ) -> Self:
         """Build the loader from the kernel's `AnyOrigin` weight arg.
 
-        Rebases the view onto `ImmUntrackedOrigin` (the field-origin rule; the
-        arg outlives the K-loop), preserving layout/shape/stride.
+        Rebases the view onto `ImmUnsafeUntrackedOrigin` (the field-origin rule;
+        the arg outlives the K-loop), preserving layout/shape/stride.
         """
         return Self(
             TileTensor(
-                weight.ptr.unsafe_origin_cast[ImmUntrackedOrigin](),
+                weight.unsafe_ptr().unsafe_origin_cast[
+                    ImmUnsafeUntrackedOrigin
+                ](),
                 weight.layout,
             )
         )
@@ -179,11 +183,9 @@ def fp8_gemv_kernel[
     has_epilogue_fn: Bool,
 ](
     c: TileTensor[c_type, c_layout, MutAnyOrigin, Engine=c_engine],  # [1, N]
-    a: TileTensor[
-        .bfloat16, a_layout, ImmutAnyOrigin, Engine=a_engine
-    ],  # [1, K]
+    a: TileTensor[.bfloat16, a_layout, ImmAnyOrigin, Engine=a_engine],  # [1, K]
     weight: TileTensor[
-        .float8_e4m3fn, w_layout, ImmutAnyOrigin, Engine=w_engine
+        .float8_e4m3fn, w_layout, ImmAnyOrigin, Engine=w_engine
     ],  # [N, K]
     n_arg: Int32,
     k_arg: Int32,
@@ -292,9 +294,11 @@ def enqueue_apple_fp8_gemv[
         weight,
         Int32(n),
         Int32(k),
+        execution_config=GridBlockLaunchConfig(
+            grid_dim=grid,
+            block_dim=BLK,
+        ),
         host_args=(epilogue_fn,),
-        grid_dim=grid,
-        block_dim=BLK,
     )
 
 
@@ -307,9 +311,7 @@ def fp8_materialize_kernel[
     w_engine: TensorEngine,
 ](
     out_w: TileTensor[out_type, out_layout, MutAnyOrigin, Engine=out_engine],
-    weight: TileTensor[
-        .float8_e4m3fn, w_layout, ImmutAnyOrigin, Engine=w_engine
-    ],
+    weight: TileTensor[.float8_e4m3fn, w_layout, ImmAnyOrigin, Engine=w_engine],
 ):
     """Materializes the FP8 weight into a dense `[N, K]` `out_type` buffer.
 
@@ -368,8 +370,10 @@ def enqueue_fp8_materialize[
     ctx.enqueue_function[kernel](
         out_w,
         weight.as_imm(),
-        grid_dim=(ceildiv(K, BLK), ceildiv(N, BLK)),
-        block_dim=(BLK, BLK),
+        execution_config=GridBlockLaunchConfig(
+            grid_dim=(ceildiv(K, BLK), ceildiv(N, BLK)),
+            block_dim=(BLK, BLK),
+        ),
     )
 
 
@@ -438,9 +442,11 @@ def _enqueue_apple_fp8_materialize_dense[
             Int32(m),
             Int32(n),
             Int32(k),
+            execution_config=GridBlockLaunchConfig(
+                grid_dim=(ceildiv(n, 64), ceildiv(m, 64)),
+                block_dim=(4 * WARP_SIZE,),
+            ),
             host_args=(no_epilogue_fn, no_compute_fn),
-            grid_dim=(ceildiv(n, 64), ceildiv(m, 64)),
-            block_dim=(4 * WARP_SIZE,),
         )
 
     # Keep the transient weight alive through the async materialize + GEMM

@@ -26,7 +26,7 @@
 #include "MetalDriver.h"
 #include "Support/AlignedAlloc.h"
 #include "Support/ErrorOr.h"
-#include "Support/max_license/Tracy/Tracy.h"
+#include "Support/max_license/Profiling/ProfileRange.h"
 
 #include "llvm/ADT/Twine.h"
 #include <CoreFoundation/CoreFoundation.h>
@@ -70,7 +70,7 @@ static ErrorOr<MTL::Buffer *> allocateNewBuffer(MTL::Device *metalDev,
                                                 size_t byteSize,
                                                 MTL::ResourceOptions options) {
   size_t maxBufferLength = metalDev->maxBufferLength();
-  if (byteSize >= maxBufferLength) {
+  if (byteSize > maxBufferLength) {
     RETURN_ERROR("Failed to allocate MTL Buffer of a size " +
                  std::to_string(byteSize) +
                  " bytes which is larger than allowed " +
@@ -84,7 +84,7 @@ static ErrorOr<MTL::Buffer *> allocateNewBuffer(MTL::Device *metalDev,
                                                 void *ptr, size_t byteSize,
                                                 MTL::ResourceOptions options) {
   size_t maxBufferLength = metalDev->maxBufferLength();
-  if (byteSize >= maxBufferLength) {
+  if (byteSize > maxBufferLength) {
     RETURN_ERROR("Failed to allocate MTL Buffer of a size " +
                  std::to_string(byteSize) +
                  " bytes which is larger than allowed " +
@@ -99,7 +99,7 @@ static ErrorOr<MTL::Buffer *> wrapExistingPages(MTL::Device *metalDev,
                                                 void *ptr, size_t byteSize,
                                                 MTL::ResourceOptions options) {
   size_t maxBufferLength = metalDev->maxBufferLength();
-  if (byteSize >= maxBufferLength) {
+  if (byteSize > maxBufferLength) {
     RETURN_ERROR("Failed to wrap host memory of size " +
                  std::to_string(byteSize) +
                  " bytes which is larger than allowed " +
@@ -122,6 +122,12 @@ MetalDevice::MetalDevice(int id, NS::SharedPtr<MTL::Device> device,
         uname(&systemInfo);
         return systemInfo.release;
       }()) {}
+
+MetalDevice::~MetalDevice() {
+  // The manager's chunks are tracked buffers, so release them while the
+  // tracker still exists.
+  clearMemoryManager();
+}
 
 ErrorOr<int> MetalDevice::getApiVersion() const { return 0; }
 
@@ -329,6 +335,39 @@ ErrorOr<std::string> MetalDevice::getPciBusId() const {
 
 int MetalDevice::deviceCount() const { return 1; }
 
+// Allocates a buffer that `device`'s tracker owns, and returns the address
+// callers see: the CPU address for host memory, else the GPU address.
+static ErrorOr<void *> allocTrackedBuffer(const MetalDevice &device,
+                                          size_t byteSize,
+                                          MTL::ResourceOptions options,
+                                          bool isHost) {
+  MTL::Device *metalDev = device.metalDevice();
+  if (metalDev == nullptr)
+    RETURN_ERROR("Invalid Metal device: null pointer");
+
+  // Donate newBuffer's +1 to the tracker; memFree and chunkFree release it.
+  // NS::SharedPtr + detach() is UB here: ~SharedPtr does nullptr->release().
+  DEFINE_OR_RETURN_ERROR(MTL::Buffer *, buf,
+                         allocateNewBuffer(metalDev, byteSize, options));
+  if (buf == nullptr)
+    RETURN_ERROR("Failed to create Metal buffer");
+
+  // Kernels dereference device memory by GPU address, which differs from the
+  // CPU address on Apple GPUs.
+  void *base =
+      isHost ? buf->contents() : reinterpret_cast<void *>(buf->gpuAddress());
+  if (base == nullptr) {
+    buf->release();
+    RETURN_ERROR(isHost ? "Failed to get contents from Metal buffer"
+                        : "Failed to get GPU address from Metal buffer");
+  }
+
+  // TODO: Remove tracking of device buffers and add a new field to the
+  // deviceBuffer class to track the MTL::buffer
+  device.trackBuffer(base, buf);
+  return base;
+}
+
 ErrorOrSuccess MetalDevice::chunkAlloc(void **ptr, size_t byteSize,
                                        bool isHost) {
   assert(byteSize != 0);
@@ -336,34 +375,13 @@ ErrorOrSuccess MetalDevice::chunkAlloc(void **ptr, size_t byteSize,
   NS::SharedPtr<NS::AutoreleasePool> autoreleasePool =
       NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
 
-  MTL::Device *metalDev = metalDevice();
-  if (metalDev == nullptr)
-    RETURN_ERROR("Invalid Metal device: null pointer");
-
-  // Create Metal buffer with shared storage mode for all allocations
-  MTL::ResourceOptions options = MTL::ResourceStorageModeShared;
-
-  // Donate newBuffer's +1 to the tracker; chunkFree releases.
-  // NS::SharedPtr + detach() is UB here: ~SharedPtr does nullptr->release().
-  DEFINE_OR_RETURN_ERROR(MTL::Buffer *, buf,
-                         allocateNewBuffer(metalDev, byteSize, options));
-  if (buf == nullptr)
-    RETURN_ERROR("Failed to create Metal buffer in chunkAlloc");
-
-  // For both host and device allocations, return the contents pointer
-  // The memory manager will manage the memory layout
-  void *contents = buf->contents();
-  if (contents == nullptr) {
-    buf->release();
-    RETURN_ERROR("Failed to get contents from Metal buffer");
-  }
-
-  *ptr = contents;
-
-  // Track this allocation. The +1 from newBuffer is now owned by the
-  // tracker; chunkFree releases it.
-  trackBuffer(contents, buf);
-
+  // The host memory manager is off on Metal (GEX-2688), so only direct calls
+  // ask for host chunks.
+  DEFINE_OR_RETURN_ERROR(void *, base,
+                         allocTrackedBuffer(*this, byteSize,
+                                            MTL::ResourceStorageModeShared,
+                                            isHost));
+  *ptr = base;
   return success();
 }
 
@@ -442,7 +460,12 @@ ErrorOr<MetalDevice &> MetalDevice::get(int id) {
     std::string name = device->name()->cString(NS::UTF8StringEncoding);
 
     Device::MemInfo memInfo;
-    bool useMemoryManager = false;
+    // Off by default: the manager has not been measured on Metal (DRIV-870).
+    // TODO(DRIV-870): With the default budget, the first chunk is one buffer
+    // of up to maxBufferLength, most of unified memory. Size the chunks for
+    // unified memory before this key defaults to on.
+    bool useMemoryManager =
+        DeviceContext::configAsBool("metal_memory_manager", false);
     if (useMemoryManager) {
       DEFINE_OR_RETURN_ERROR(Device::MemInfo, memInfoResult,
                              getMemInfo(device.get()));
@@ -601,8 +624,8 @@ MetalDeviceContext::MetalDeviceContext(MetalDevice &device,
 ErrorOrSuccess MetalDeviceContext::enqueueCopyToDevice(void *dst,
                                                        const void *src,
                                                        size_t byteSize) {
-  TRACY_ZONE_SCOPED_NC("MetalDeviceContext::enqueueCopyToDevice",
-                       TRACY_COLOR_PURPLE);
+  M_PROFILE_SPAN("MetalDeviceContext::enqueueCopyToDevice",
+                 M_PROFILE_COLOR_PURPLE);
 
   NS::SharedPtr<NS::AutoreleasePool> autoreleasePool =
       NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
@@ -650,7 +673,7 @@ ErrorOrSuccess MetalDeviceContext::enqueueCopyToDevice(void *dst,
   // Source is regular host memory. Snapshot it into a staging buffer now, so
   // the caller may reuse `src` on return, and blit it in queue order rather
   // than draining: a drain blocks this thread behind any pending flag wait.
-  if (byteSize < metalDevice()->maxBufferLength()) {
+  if (byteSize <= metalDevice()->maxBufferLength()) {
     DEFINE_OR_RETURN_ERROR(
         MTL::Buffer *, staging,
         allocateNewBuffer(metalDevice(), const_cast<void *>(src), byteSize,
@@ -679,8 +702,8 @@ ErrorOrSuccess MetalDeviceContext::enqueueCopyToDevice(void *dst,
 ErrorOrSuccess MetalDeviceContext::enqueueCopyFromDevice(void *dst,
                                                          const void *src,
                                                          size_t byteSize) {
-  TRACY_ZONE_SCOPED_NC("MetalDeviceContext::enqueueCopyFromDevice",
-                       TRACY_COLOR_PURPLE);
+  M_PROFILE_SPAN("MetalDeviceContext::enqueueCopyFromDevice",
+                 M_PROFILE_COLOR_PURPLE);
 
   NS::SharedPtr<NS::AutoreleasePool> autoreleasePool =
       NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
@@ -731,7 +754,7 @@ ErrorOrSuccess MetalDeviceContext::memCopyDtoD(DeviceBuffer &dst,
                                                size_t srcByteOffset,
                                                size_t srcByteSize,
                                                bool crossStreamSync) {
-  TRACY_ZONE_SCOPED_NC("MetalDeviceContext::memCopyDtoD", TRACY_COLOR_PURPLE);
+  M_PROFILE_SPAN("MetalDeviceContext::memCopyDtoD", M_PROFILE_COLOR_PURPLE);
 
   // 1) Basic validation
   if (src.byteSize() == 0 || dst.byteSize() == 0)
@@ -817,8 +840,8 @@ kernel void pattern_fill(device uint4 *dst [[buffer(0)]],
 ErrorOrSuccess MetalDeviceContext::enqueueSetMemory(void *dst, size_t byteSize,
                                                     uint64_t val,
                                                     size_t valSize) {
-  TRACY_ZONE_SCOPED_NC("MetalDeviceContext::enqueueSetMemory",
-                       TRACY_COLOR_PURPLE);
+  M_PROFILE_SPAN("MetalDeviceContext::enqueueSetMemory",
+                 M_PROFILE_COLOR_PURPLE);
 
   NS::SharedPtr<NS::AutoreleasePool> autoreleasePool =
       NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
@@ -894,7 +917,6 @@ ErrorOrSuccess MetalDeviceContext::enqueueSetMemory(void *dst, size_t byteSize,
   DEFINE_OR_RETURN_ERROR(DeviceFunctionRef, fillFn,
                          loadFunction("ModularMetalPatternFill", "pattern_fill",
                                       kPatternFillSource,
-                                      /*maxDynamicSharedBytes=*/-1,
                                       /*debugLevel=*/"",
                                       /*optimizationLevel=*/-1));
   MTL::ComputePipelineState *pipeline =
@@ -931,10 +953,9 @@ ErrorOrSuccess MetalDeviceContext::enqueueSetMemory(void *dst, size_t byteSize,
 
 ErrorOr<DeviceFunctionRef>
 MetalDeviceContext::loadFunction(StringRef moduleName, StringRef functionName,
-                                 StringRef code, int32_t maxDynamicSharedBytes,
-                                 StringRef debugLevel,
+                                 StringRef code, StringRef debugLevel,
                                  int32_t optimizationLevel) {
-  TRACY_ZONE_SCOPED_NC("MetalDeviceContext::loadFunction", TRACY_COLOR_PURPLE);
+  M_PROFILE_SPAN("MetalDeviceContext::loadFunction", M_PROFILE_COLOR_PURPLE);
 
   // Return the cached compute pipeline state if this exact (module, code,
   // entry point) has already been compiled. Metal pipeline-state creation
@@ -945,7 +966,6 @@ MetalDeviceContext::loadFunction(StringRef moduleName, StringRef functionName,
       /*name=*/Device::FunctionCacheKey::moduleCacheName(moduleName, code),
       /*functionName=*/functionName.str(),
       /*debugLevel=*/debugLevel.str(),
-      /*maxDynamicSharedBytes=*/maxDynamicSharedBytes,
       /*optimizationLevel=*/optimizationLevel};
   DeviceFunctionCacheEntryRef entry = device().findInFunctionCache(key);
   if (entry.getPointer() != nullptr) {
@@ -1056,8 +1076,8 @@ ErrorOrSuccess MetalDeviceContext::enqueueFunctionExecDirect(
     uint32_t blockX, uint32_t blockY, uint32_t blockZ, uint32_t sharedMemBytes,
     void *attrs, uint32_t numAttrs, void **args, uint32_t argCount,
     [[maybe_unused]] const size_t *argSizes) {
-  TRACY_ZONE_SCOPED_NC("MetalDeviceContext::enqueueFunctionExecDirect",
-                       TRACY_COLOR_PURPLE);
+  M_PROFILE_SPAN("MetalDeviceContext::enqueueFunctionExecDirect",
+                 M_PROFILE_COLOR_PURPLE);
 
   NS::SharedPtr<NS::AutoreleasePool> autoreleasePool =
       NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
@@ -1320,7 +1340,7 @@ ErrorOr<CompletionFlagRef> MetalDeviceContext::allocateCompletionFlag() {
 void *MetalDeviceStream::ptr() const { return metalCtx_.commandQueue(); }
 
 ErrorOrSuccess MetalDeviceContext::synchronize() {
-  TRACY_ZONE_SCOPED_NC("MetalDeviceContext::synchronize", TRACY_COLOR_PURPLE);
+  M_PROFILE_SPAN("MetalDeviceContext::synchronize", M_PROFILE_COLOR_PURPLE);
 
   NS::SharedPtr<NS::AutoreleasePool> autoreleasePool =
       NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
@@ -1340,7 +1360,7 @@ ErrorOrSuccess MetalDeviceContext::synchronize() {
 }
 
 ErrorOr<DeviceEventRef> MetalDeviceContext::eventCreate(bool enableTiming) {
-  TRACY_ZONE_SCOPED_NC("MetalDeviceContext::eventCreate", TRACY_COLOR_PURPLE);
+  M_PROFILE_SPAN("MetalDeviceContext::eventCreate", M_PROFILE_COLOR_PURPLE);
 
   NS::SharedPtr<NS::AutoreleasePool> autoreleasePool =
       NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
@@ -1359,7 +1379,7 @@ ErrorOr<DeviceEventRef> MetalDeviceContext::eventCreate(bool enableTiming) {
 }
 
 ErrorOr<DeviceEventRef> MetalDeviceContext::enqueueEvent() {
-  TRACY_ZONE_SCOPED_NC("MetalDeviceContext::enqueueEvent", TRACY_COLOR_PURPLE);
+  M_PROFILE_SPAN("MetalDeviceContext::enqueueEvent", M_PROFILE_COLOR_PURPLE);
 
   // TODO(DRIV-419): allocates a fresh MTLSharedEvent per call; add an event
   // cache like CUDA's if this shows up hot.
@@ -1370,7 +1390,7 @@ ErrorOr<DeviceEventRef> MetalDeviceContext::enqueueEvent() {
 }
 
 ErrorOrSuccess MetalDeviceContext::enqueueEvent(const DeviceEvent &event) {
-  TRACY_ZONE_SCOPED_NC("MetalDeviceContext::enqueueEvent", TRACY_COLOR_PURPLE);
+  M_PROFILE_SPAN("MetalDeviceContext::enqueueEvent", M_PROFILE_COLOR_PURPLE);
 
   NS::SharedPtr<NS::AutoreleasePool> autoreleasePool =
       NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
@@ -1402,8 +1422,7 @@ ErrorOrSuccess MetalDeviceContext::enqueueEvent(const DeviceEvent &event) {
 }
 
 ErrorOrSuccess MetalDeviceContext::enqueueWaitFor(DeviceEvent &event) {
-  TRACY_ZONE_SCOPED_NC("MetalDeviceContext::enqueueWaitFor",
-                       TRACY_COLOR_PURPLE);
+  M_PROFILE_SPAN("MetalDeviceContext::enqueueWaitFor", M_PROFILE_COLOR_PURPLE);
 
   MetalDeviceEvent &metalEvent = MetalDeviceEvent::cast(event);
   uint64_t target = metalEvent.waitValue();
@@ -1440,8 +1459,7 @@ MetalDeviceContext::enqueueWaitOnSharedEvent(MTL::SharedEvent *event,
 }
 
 ErrorOrSuccess MetalDeviceContext::enqueueWaitFor(DeviceContext &ctx) {
-  TRACY_ZONE_SCOPED_NC("MetalDeviceContext::enqueueWaitFor",
-                       TRACY_COLOR_PURPLE);
+  M_PROFILE_SPAN("MetalDeviceContext::enqueueWaitFor", M_PROFILE_COLOR_PURPLE);
 
   if (&ctx == this)
     return success();
@@ -1456,7 +1474,7 @@ ErrorOrSuccess MetalDeviceContext::enqueueWaitFor(DeviceContext &ctx) {
 // earlier work and the elapsed time is read from the GPU timeline, so it covers
 // the work enqueued between them rather than the host's enqueue time.
 ErrorOr<DeviceTimerRef> MetalDeviceContext::startTimer() {
-  TRACY_ZONE_SCOPED_NC("MetalDeviceContext::startTimer", TRACY_COLOR_PURPLE);
+  M_PROFILE_SPAN("MetalDeviceContext::startTimer", M_PROFILE_COLOR_PURPLE);
 
   NS::SharedPtr<NS::AutoreleasePool> autoreleasePool =
       NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
@@ -1470,7 +1488,7 @@ ErrorOr<DeviceTimerRef> MetalDeviceContext::startTimer() {
 
 ErrorOr<std::chrono::nanoseconds>
 MetalDeviceContext::stopTimer(const DeviceTimer &timer) {
-  TRACY_ZONE_SCOPED_NC("MetalDeviceContext::stopTimer", TRACY_COLOR_PURPLE);
+  M_PROFILE_SPAN("MetalDeviceContext::stopTimer", M_PROFILE_COLOR_PURPLE);
 
   NS::SharedPtr<NS::AutoreleasePool> autoreleasePool =
       NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
@@ -1497,7 +1515,7 @@ ErrorOr<Device::MemInfo> MetalDeviceContext::getDeviceMemoryInfo() const {
 
 ErrorOrSuccess MetalDeviceContext::memAlloc(void **ptr, size_t byteSize,
                                             Device::AllocMode mode) {
-  TRACY_ZONE_SCOPED_NC("MetalDeviceContext::memAlloc", TRACY_COLOR_PURPLE);
+  M_PROFILE_SPAN("MetalDeviceContext::memAlloc", M_PROFILE_COLOR_PURPLE);
 
   NS::SharedPtr<NS::AutoreleasePool> autoreleasePool =
       NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
@@ -1509,60 +1527,21 @@ ErrorOrSuccess MetalDeviceContext::memAlloc(void **ptr, size_t byteSize,
     return success();
   }
 
-  MTL::Device *metalDev = MetalDevice::cast(device()).metalDevice();
-  if (metalDev == nullptr)
-    RETURN_ERROR("Invalid Metal device: null pointer");
-
-  // create the Metal buffer
-  MTL::ResourceOptions options = getResourceOptions(mode);
-  // Donate newBuffer's +1 to the tracker; memFree releases.
-  // NS::SharedPtr + detach() is UB here: ~SharedPtr does nullptr->release().
-  DEFINE_OR_RETURN_ERROR(MTL::Buffer *, buf,
-                         allocateNewBuffer(metalDev, byteSize, options));
-  if (buf == nullptr)
-    RETURN_ERROR("Failed to create Metal buffer");
-
-  // Based on mode of allocation, return the appropriate pointer
-  switch (mode) {
-  case Device::AllocMode::HOST: {
-    // For host buffers, return the contents pointer
-    void *contents = buf->contents();
-    if (contents == nullptr) {
-      buf->release();
-      RETURN_ERROR("Failed to get contents from Metal buffer");
-    }
-    // TODO: Update ptr() to return from MTL::Buffer
-    *ptr = contents;
-
-    // Track this allocation at device level. The +1 from newBuffer is
-    // now owned by the tracker; memFree releases it.
-    MetalDevice::cast(device()).trackBuffer(contents, buf);
-    return success();
-  }
-  case Device::AllocMode::SYNC:
-  case Device::AllocMode::ASYNC: {
-    // For device buffers, return the GPU address
-    uint64_t gpuAddress = buf->gpuAddress();
-    if (gpuAddress == 0) {
-      buf->release();
-      RETURN_ERROR("Failed to get GPU address from Metal buffer");
-    }
-    *ptr = reinterpret_cast<void *>(gpuAddress);
-
-    // Track this allocation at device level. See HOST branch for
-    // ownership semantics.
-    // TODO: Remove tracking of device buffers and add a new field to the
-    // deviceBuffer class to track the MTL::buffer
-    MetalDevice::cast(device()).trackBuffer(
-        reinterpret_cast<void *>(gpuAddress), buf);
-    return success();
-  }
-  }
+  // TODO: Update ptr() to return from MTL::Buffer
+  DEFINE_OR_RETURN_ERROR(void *, base,
+                         allocTrackedBuffer(MetalDevice::cast(device()),
+                                            byteSize, getResourceOptions(mode),
+                                            mode == Device::AllocMode::HOST));
+  *ptr = base;
+  return success();
 }
 
 ErrorOrSuccess MetalDeviceContext::memWrap(void **devPtr, void *hostPtr,
-                                           size_t byteSize) {
-  TRACY_ZONE_SCOPED_NC("MetalDeviceContext::memWrap", TRACY_COLOR_PURPLE);
+                                           size_t byteSize,
+                                           HostRegisterFlags flags) {
+  M_PROFILE_SPAN("MetalDeviceContext::memWrap", M_PROFILE_COLOR_PURPLE);
+  if (flags != HostRegisterFlags::None)
+    return Error("memWrap: registration flags are not supported on Metal");
 
   NS::SharedPtr<NS::AutoreleasePool> autoreleasePool =
       NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
@@ -1615,7 +1594,7 @@ ErrorOrSuccess MetalDeviceContext::memWrap(void **devPtr, void *hostPtr,
 }
 
 ErrorOrSuccess MetalDeviceContext::memFree(void *ptr, Device::FreeKind kind) {
-  TRACY_ZONE_SCOPED_NC("MetalDeviceContext::memFree", TRACY_COLOR_PURPLE);
+  M_PROFILE_SPAN("MetalDeviceContext::memFree", M_PROFILE_COLOR_PURPLE);
 
   if (ptr == nullptr)
     return success();
@@ -1676,8 +1655,8 @@ ErrorOrSuccess MetalDeviceContext::enqueueMetalCopy(MTL::Buffer *src,
                                                     size_t srcOffset,
                                                     size_t dstOffset,
                                                     size_t size) const {
-  TRACY_ZONE_SCOPED_NC("MetalDeviceContext::enqueueMetalCopy",
-                       TRACY_COLOR_PURPLE);
+  M_PROFILE_SPAN("MetalDeviceContext::enqueueMetalCopy",
+                 M_PROFILE_COLOR_PURPLE);
 
   NS::SharedPtr<NS::AutoreleasePool> autoreleasePool =
       NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
@@ -1789,8 +1768,8 @@ ErrorOr<const char *> MetalDevice::getArchName() const {
 }
 
 ErrorOrSuccess MetalDeviceContext::startMetalTraceCapture(const char *path) {
-  TRACY_ZONE_SCOPED_NC("MetalDeviceContext::startMetalTraceCapture",
-                       TRACY_COLOR_PURPLE);
+  M_PROFILE_SPAN("MetalDeviceContext::startMetalTraceCapture",
+                 M_PROFILE_COLOR_PURPLE);
   if (captureActive_)
     RETURN_ERROR("a Metal capture is already in progress");
 
@@ -1832,8 +1811,8 @@ ErrorOrSuccess MetalDeviceContext::startMetalTraceCapture(const char *path) {
 }
 
 ErrorOrSuccess MetalDeviceContext::stopMetalTraceCapture() {
-  TRACY_ZONE_SCOPED_NC("MetalDeviceContext::stopMetalTraceCapture",
-                       TRACY_COLOR_PURPLE);
+  M_PROFILE_SPAN("MetalDeviceContext::stopMetalTraceCapture",
+                 M_PROFILE_COLOR_PURPLE);
   if (!captureActive_)
     RETURN_ERROR("no Metal capture is in progress");
   // Committed command buffers are async; drain them before stopping or the
@@ -1980,8 +1959,8 @@ const std::string &MetalDeviceFunction::name() const {
 ErrorOrSuccess MetalDeviceFunction::copyToNamedConstant(const char *name,
                                                         const void *data,
                                                         size_t byteSize) {
-  TRACY_ZONE_SCOPED_NC("MetalDeviceFunction::copyToNamedConstant",
-                       TRACY_COLOR_PURPLE);
+  M_PROFILE_SPAN("MetalDeviceFunction::copyToNamedConstant",
+                 M_PROFILE_COLOR_PURPLE);
   // Metal doesn't support named constants in the same way as CUDA/HIP
   RETURN_ERROR("Named constants not supported in Metal");
 }

@@ -61,6 +61,21 @@ MODULAR_CXX_EXPORT void collectParameterReferences(
 /// `!kgen.scalar<dt>` returns true, but `!kgen.scalar<f32>` returns false.
 bool isParameterizedType(Type type);
 
+/// Return true if the specified attribute contains parameter references or
+/// unevaluated expressions, e.g. `{type = !kgen.scalar<dt>}` returns true, but
+/// `{type = !kgen.scalar<f32>}` returns false.
+bool isParameterizedAttr(Attribute attr);
+
+/// How a materialization error affects the expression being materialized.
+enum class MaterializationErrorKind {
+  /// The expression produced a value that is illegal. Reported immediately.
+  Illegal,
+  /// The expression did not fold to a value. Reported only if the materialized
+  /// result does not fold, so a parent that folds without this expression's
+  /// value drops the error.
+  Unfolded,
+};
+
 class ParameterEvaluationContext;
 class ParameterEvaluator;
 
@@ -151,7 +166,9 @@ public:
   ///
   /// If the attribute is not evaluatable, returns failure(). This does not
   /// indicate an unexpected situation, but rather no further evaluation was
-  /// possible.
+  /// possible. A null result stops the enclosing evaluation; see
+  /// `ContextuallyEvaluatedAttrInterface::evaluateWithContext` for when one
+  /// may be produced and how callers must forward it.
   FailureOr<TypedAttr>
   evaluateExpression(ContextuallyEvaluatedAttrInterface attr);
 
@@ -171,6 +188,14 @@ public:
   ///   to see if concrete info can be used directly.
   virtual FailureOr<ResolvedStructHandle> resolveStructOp(TypedAttr typeValue,
                                                           bool acceptAsync) = 0;
+
+  /// Check whether a field has a default without evaluating its expression.
+  virtual FailureOr<bool> hasStructFieldDefault(ResolvedStructHandle resolved,
+                                                size_t index);
+
+  /// Read a stored field default, resolving its expression first if necessary.
+  virtual FailureOr<TypedAttr>
+  resolveStructFieldDefault(ResolvedStructHandle resolved, size_t index);
 
   /// Resolve the conformance op for a struct and trait in this context.
   /// For now, this conformance op is always parametric (non-concrete).
@@ -197,7 +222,8 @@ public:
 
   /// Handle context-specific attributes that aren't covered by the base class.
   /// Returns failure() if the attribute cannot be evaluated, which is the
-  /// normal case for unsupported attributes.
+  /// normal case for unsupported attributes. Results follow the contract of
+  /// `ContextuallyEvaluatedAttrInterface::evaluateWithContext`.
   virtual FailureOr<TypedAttr>
   evaluateContextSpecific(ContextuallyEvaluatedAttrInterface attr);
 
@@ -211,7 +237,11 @@ public:
   /// Emit an error for an ill-formed expression during materialization.
   /// This is a no-op in non-materialization contexts, but callers can
   /// always call this method regardless of context.
-  virtual void emitMaterializationError(const Twine &message);
+  // Overrides must not redeclare the default argument: callers go through this
+  // base class, so the default here is the one that applies.
+  virtual void emitMaterializationError(
+      const Twine &message,
+      MaterializationErrorKind kind = MaterializationErrorKind::Illegal);
 
   /// Returns the target info for the context, which may not be available in all
   /// contexts. If target info is not available, returns null.
@@ -439,14 +469,12 @@ struct PartiallySpecializedInputParams {
   /// match the generator's body-constraint list in size.
   llvm::BitVector dischargedBodyConstraints;
 
-  /// Given an input parameter specification `paramTypes` and the full set of
-  /// bindings `paramBindings`, create a partially specialized input parameter
-  /// specification.
-  ///
-  /// The bindings may be partially specified, with holes represented by
-  /// UnboundAttrs.
+  /// Given an input parameter specification `paramTypes` and the bindings
+  /// `paramBindings`, create a partially specialized input parameter
+  /// specification. An input that `paramBindings` leaves unbound stays an
+  /// input of the specialization.
   static std::optional<PartiallySpecializedInputParams>
-  from(ArrayRef<Type> paramTypes, ArrayRef<TypedAttr> paramBindings,
+  from(ArrayRef<Type> paramTypes, ParamsBindingArrayAttr paramBindings,
        ParameterEvaluationContext *evaluationContext,
        function_ref<InFlightDiagnostic()> emitErrorFn,
        const llvm::BitVector &dischargedBodyConstraints = llvm::BitVector());

@@ -14,17 +14,13 @@
 
 from std.collections import Array
 from std.math import align_down, ceildiv
-from max.gpu.host import DeviceContext, get_gpu_target
+from max.gpu.host import DeviceContext, default_accelerator
 from max.gpu import (
     MAX_THREADS_PER_BLOCK_METADATA,
     global_idx,
     grid_dim,
 )
-from max.gpu.primitives.grid_controls import (
-    PDL,
-    PDLLevel,
-    pdl_launch_attributes,
-)
+from max.gpu.primitives.grid_controls import PDL, PDLLevel, pdl_launch_config
 
 from std.sys import align_of, is_amd_gpu, simd_width_of, size_of
 from max.gpu.memory import Consistency, multimem_st
@@ -43,7 +39,7 @@ from .allreduce import allreduce_tuning_table
 from std.utils import StaticTuple
 
 # On AMD Systems, loads from GLOBAL addressspace give better performance.
-comptime _target_address_space = AddressSpace.GLOBAL if is_amd_gpu() else AddressSpace.GENERIC
+comptime _target_address_space = AddressSpace.global if is_amd_gpu() else AddressSpace.generic
 
 
 @__llvm_metadata(
@@ -57,10 +53,10 @@ def broadcast_multimem_kernel[
     ngpus: Int,
     out_engine: TensorEngine,
     in_engine: TensorEngine,
-    simd_width: Int = simd_width_of[dtype, target=get_gpu_target()](),
+    simd_width: Int = simd_width_of[dtype, target=default_accelerator()](),
 ](
     output: TileTensor[dtype, Layout, MutAnyOrigin, Engine=out_engine],
-    input: TileTensor[dtype, Layout, ImmutAnyOrigin, Engine=in_engine],
+    input: TileTensor[dtype, Layout, ImmAnyOrigin, Engine=in_engine],
     rank_sigs: Array[MutPointer[Signal, MutAnyOrigin], ngpus],
     my_rank: Int32,
     root: Int32,
@@ -107,7 +103,9 @@ def broadcast_multimem_kernel[
             comptime alignment = align_of[SIMD[dtype, simd_width]]()
 
             # Get multicast output pointer and input pointer
-            var out_ptr = output.ptr.unsafe_address_space_cast[.GLOBAL]()
+            var out_ptr = output.unsafe_ptr().unsafe_address_space_cast[
+                .global
+            ]()
             var in_tensor = input.address_space_cast[
                 _target_address_space
             ]().reshape(row_major(num_elements))
@@ -180,10 +178,10 @@ def broadcast_pull_1stage_kernel[
     ngpus: Int,
     out_engine: TensorEngine,
     in_engine: TensorEngine,
-    simd_width: Int = simd_width_of[dtype, target=get_gpu_target()](),
+    simd_width: Int = simd_width_of[dtype, target=default_accelerator()](),
 ](
     output: TileTensor[dtype, layout, MutAnyOrigin, Engine=out_engine],
-    input: TileTensor[dtype, layout, ImmutAnyOrigin, Engine=in_engine],
+    input: TileTensor[dtype, layout, ImmAnyOrigin, Engine=in_engine],
     rank_sigs: Array[MutPointer[Signal, MutAnyOrigin], ngpus],
     my_rank: Int32,
 ):
@@ -257,6 +255,7 @@ def broadcast_pull_1stage_kernel[
     MAX_THREADS_PER_BLOCK_METADATA=StaticTuple[Int32, 1](Int32(BLOCK_SIZE))
 )
 @__name(t"broadcast_pull_2stage_{dtype}")
+@__allow_legacy_any_origin_fields
 def broadcast_pull_2stage_kernel[
     dtype: DType,
     OutputLayout: TensorLayout,
@@ -267,9 +266,7 @@ def broadcast_pull_2stage_kernel[
     BLOCK_SIZE: Int,
 ](
     result: TileTensor[dtype, OutputLayout, MutAnyOrigin, Engine=result_engine],
-    root_input: TileTensor[
-        dtype, OutputLayout, ImmutAnyOrigin, Engine=in_engine
-    ],
+    root_input: TileTensor[dtype, OutputLayout, ImmAnyOrigin, Engine=in_engine],
     rank_sigs: Array[MutPointer[Signal, MutAnyOrigin], ngpus],
     num_elements: Int32,
     my_rank: Int32,
@@ -312,7 +309,7 @@ def broadcast_pull_2stage_kernel[
     var global_tid = global_idx.x
     var stride = grid_dim.x * BLOCK_SIZE
 
-    comptime simd_width = simd_width_of[dtype, target=get_gpu_target()]()
+    comptime simd_width = simd_width_of[dtype, target=default_accelerator()]()
     comptime alignment = align_of[SIMD[dtype, simd_width]]()
 
     # Partition data among all ngpus GPUs
@@ -323,8 +320,8 @@ def broadcast_pull_2stage_kernel[
     # Get payload buffers from signal pointers (skip Signal header)
     # These are used as scratch space for the scatter-gather pattern
     comptime PtrType = MutPointer[Scalar[dtype], MutAnyOrigin]
-    var payloads = Array[_, ngpus](
-        fill_with_unrolled=lambda [i: Int]() -> PtrType: (
+    var payloads = Array[PtrType, ngpus](
+        fill_with_unrolled=lambda [i](): (
             rank_sigs[i].unsafe_offset(1)
         ).unsafe_bitcast[Scalar[dtype]]()
     )
@@ -437,7 +434,7 @@ def broadcast_pull_2stage_kernel[
 
         # Root: copy all elements from input to result (after Stage 2)
         # Skip if in-place (input and result point to same memory)
-        var is_inplace = in_tile.ptr == result_tt.ptr
+        var is_inplace = in_tile.unsafe_ptr() == result_tt.unsafe_ptr()
         if is_root and not is_inplace:
             var num_simd_vectors = _num_elements // simd_width
             for idx in range(global_tid, num_simd_vectors, stride):
@@ -571,9 +568,11 @@ def broadcast[
             rank_sigs,
             Int32(my_rank),
             Int32(root),
-            grid_dim=grid_size,
-            block_dim=BLOCK_SIZE,
-            attributes=pdl_launch_attributes(pdl_level),
+            execution_config=pdl_launch_config(
+                grid_dim=grid_size,
+                block_dim=BLOCK_SIZE,
+                pdl_level=pdl_level,
+            ),
         )
     else:
         if _should_use_2stage[ngpus](num_bytes):
@@ -602,9 +601,11 @@ def broadcast[
                 input_tensor.as_imm(),
                 rank_sigs,
                 Int32(my_rank),
-                grid_dim=grid_size,
-                block_dim=BLOCK_SIZE,
-                attributes=pdl_launch_attributes(pdl_level),
+                execution_config=pdl_launch_config(
+                    grid_dim=grid_size,
+                    block_dim=BLOCK_SIZE,
+                    pdl_level=pdl_level,
+                ),
             )
 
 
@@ -704,7 +705,9 @@ def broadcast_2stage[
         Int32(num_elements),
         Int32(my_rank),
         Int32(root),
-        grid_dim=grid_size,
-        block_dim=BLOCK_SIZE,
-        attributes=pdl_launch_attributes(pdl_level),
+        execution_config=pdl_launch_config(
+            grid_dim=grid_size,
+            block_dim=BLOCK_SIZE,
+            pdl_level=pdl_level,
+        ),
     )

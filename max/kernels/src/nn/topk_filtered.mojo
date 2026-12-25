@@ -26,7 +26,7 @@ runs it at every step, through the
 `attention.mla.indexer.ragged.float8.paged.remap.filtered` op; the filtered
 launches run only for score windows whose rows fill the GPU, which in
 Hy4's serving config is a prefill chunk. Its Moka
-component is `Kernels/test/gpu/Moka/kernels/select/filtered_select_plan.mojo`,
+component is `Kernels/moka/kernels/moka_select/filtered_select_plan.mojo`,
 which runs `filtered_topk_block`, the same CTA body.
 """
 
@@ -35,7 +35,7 @@ from std.sys import align_of, is_nvidia_gpu, size_of
 from std.bit import count_trailing_zeros, pop_count
 
 from std.atomic import Atomic, Ordering
-from shmem.ep_comm import BLOCK_SCOPE
+from max.gpu.sync import BLOCK_SCOPE
 from max.gpu import (
     MAX_THREADS_PER_BLOCK_METADATA,
     WARP_SIZE,
@@ -57,7 +57,7 @@ from max.gpu.host import (
     FuncAttribute,
     default_accelerator,
 )
-from std.memory import bitcast, unsafe_stack_allocation
+from std.memory import bitcast
 from std.math import sqrt
 from std.utils.static_tuple import StaticTuple
 from structured_kernels.trace_buf import NullTrace
@@ -65,6 +65,7 @@ from structured_kernels.trace_buf import NullTrace
 from nn.attention.gpu.mla_index_fp8 import IndexerTopk
 from nn.topk_bitonic import (
     PERSISTENT_TOPK_MAX_N,
+    persistent_topk_is_single_block,
     RowBound,
     TopkSink,
     _HSEL_BINS,
@@ -119,11 +120,11 @@ def _filter_shift[sig_bits: Int, r: Int]() -> Int:
 @inline(.always)
 def _zero[
     o: MutOrigin
-](hist: MutPointer[UInt32, o, address_space=.SHARED], n: Int, tid: Int):
+](hist: MutPointer[UInt32, o, address_space=.shared], n: Int, tid: Int):
     """Zeroes the first `n` bins of `hist`; the caller barriers after."""
     var z = tid
     while z < n:
-        hist[z] = 0
+        hist.unsafe_offset(z)[] = 0
         z += _PTOPK_BLOCK
 
 
@@ -131,8 +132,8 @@ def _zero[
 def _split[
     ho: MutOrigin, co: MutOrigin
 ](
-    hist: MutPointer[UInt32, ho, address_space=.SHARED],
-    ctl: MutPointer[UInt32, co, address_space=.SHARED],
+    hist: MutPointer[UInt32, ho, address_space=.shared],
+    ctl: MutPointer[UInt32, co, address_space=.shared],
     n: Int,
     need: Int,
     tid: Int,
@@ -150,7 +151,7 @@ def _split[
     var local = UInt32(0)
     if top >= 0:
         for j in range(run):
-            local += hist[top - j]
+            local += hist.unsafe_offset(top - j)[]
     var inclusive = block.prefix_sum[block_size=_PTOPK_BLOCK](local)
     var exclusive = inclusive - local
     var uneed = UInt32(need)
@@ -158,13 +159,13 @@ def _split[
         var acc = exclusive
         var bin = top
         while True:
-            acc += hist[bin]
+            acc += hist.unsafe_offset(bin)[]
             if acc >= uneed:
                 break
             bin -= 1
-        ctl[0] = UInt32(bin)
-        ctl[1] = acc - hist[bin]
-        ctl[2] = hist[bin]
+        ctl[] = UInt32(bin)
+        ctl.unsafe_offset(1)[] = acc - hist.unsafe_offset(bin)[]
+        ctl.unsafe_offset(2)[] = hist.unsafe_offset(bin)[]
     barrier()
 
 
@@ -176,9 +177,9 @@ def _round[
     co: MutOrigin,
     ko: MutOrigin,
 ](
-    hist: MutPointer[UInt32, ho, address_space=.SHARED],
-    ctl: MutPointer[UInt32, co, address_space=.SHARED],
-    keys: MutPointer[UInt64, ko, address_space=.SHARED],
+    hist: MutPointer[UInt32, ho, address_space=.shared],
+    ctl: MutPointer[UInt32, co, address_space=.shared],
+    keys: MutPointer[UInt64, ko, address_space=.shared],
     n_keys: Int,
     need: Int,
     mask: UInt64,
@@ -196,11 +197,9 @@ def _round[
     barrier()
     var i = tid
     while i < n_keys:
-        var key = keys[i]
+        var key = keys.unsafe_offset(i)[]
         if key & live_mask == prefix & live_mask:
-            _ = Atomic[UInt32, scope=BLOCK_SCOPE].fetch_add[
-                ordering=Ordering.RELAXED
-            ](
+            _ = Atomic[UInt32, scope=BLOCK_SCOPE].fetch_add[ordering=.relaxed](
                 hist.unsafe_offset(
                     Int((key >> UInt64(shift)) & UInt64(nb - 1))
                 ),
@@ -220,9 +219,9 @@ def _keep_pass[
     strict: Bool,
     by_phi: Bool,
 ](
-    in_scores: ImmPointer[Scalar[in_dtype], ImmutAnyOrigin],
-    keys: MutPointer[UInt64, ko, address_space=.SHARED],
-    ctl: MutPointer[UInt32, co, address_space=.SHARED],
+    in_scores: ImmPointer[Scalar[in_dtype], _],
+    keys: MutPointer[UInt64, ko, address_space=.shared],
+    ctl: MutPointer[UInt32, co, address_space=.shared],
     row: Int,
     count: Int,
     bound: UInt32,
@@ -273,7 +272,7 @@ def _keep_pass[
             var start = UInt32(0)
             if lane == 0:
                 start = Atomic[UInt32, scope=BLOCK_SCOPE].fetch_add[
-                    ordering=Ordering.RELAXED
+                    ordering=.relaxed
                 ](ctl.unsafe_offset(3), warp_kept)
             var slot = Int(warp.shuffle_idx(start, 0) + end - n_keep)
             while kept != 0:
@@ -281,17 +280,19 @@ def _keep_pass[
                 if slot < _KEY_CAP:
                     var ph = _phi_of[in_dtype, .uint32, 1](
                         bitcast[_score_bits[in_dtype](), 1](
-                            SIMD[in_dtype, 1](in_scores[row + col])
+                            SIMD[in_dtype, 1](
+                                in_scores.unsafe_offset(row + col)[]
+                            )
                         )
                     )[0]
-                    keys[slot] = _pack_key(ph, ~UInt32(col))
+                    keys.unsafe_offset(slot)[] = _pack_key(ph, ~UInt32(col))
                 slot += 1
                 kept &= kept - 1
         cur = nxt
         base = nb
         warp_base += scan_step
     barrier()
-    return Int(ctl[3])
+    return Int(ctl.unsafe_offset(3)[])
 
 
 @inline(.always)
@@ -302,9 +303,9 @@ def _plateau_ties[
     //,
     poison: Int,
 ](
-    in_scores: ImmPointer[Scalar[in_dtype], ImmutAnyOrigin],
+    in_scores: ImmPointer[Scalar[in_dtype], _],
     sink: S,
-    ctl: MutPointer[UInt32, co, address_space=.SHARED],
+    ctl: MutPointer[UInt32, co, address_space=.shared],
     row: Int,
     count: Int,
     bound: UInt32,
@@ -340,9 +341,9 @@ def _plateau_ties[
             rank += 1
             tied &= tied - 1
         if tid == _PTOPK_BLOCK - 1:
-            ctl[7] = inclusive
+            ctl.unsafe_offset(7)[] = inclusive
         barrier()
-        taken += Int(ctl[7])
+        taken += Int(ctl.unsafe_offset(7)[])
         # The next step's write must not race this step's reads.
         barrier()
         step += scan_step
@@ -352,9 +353,9 @@ def _plateau_ties[
 def _filtered_select[
     in_dtype: DType, S: TopkSink, so: MutOrigin, //, sig_bits: Int, poison: Int
 ](
-    in_scores: ImmPointer[Scalar[in_dtype], ImmutAnyOrigin],
+    in_scores: ImmPointer[Scalar[in_dtype], _],
     sink: S,
-    smem: MutPointer[UInt32, so, address_space=.SHARED],
+    smem: MutPointer[UInt32, so, address_space=.shared],
     N: Int,
     K: Int,
     count: Int,
@@ -385,12 +386,14 @@ def _filtered_select[
 
     var row = row_idx * N
     # The histogram and the keys are two regions of one buffer.
-    var hist = smem.unsafe_origin_cast[MutUntrackedOrigin]()
+    var hist = smem.unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     var keys = hist.unsafe_offset(nbins).unsafe_bitcast[UInt64]()
     # [0] split bin, [1] keys strictly above it, [2] keys in it, [3] kept-key
     # cursor, [4] output cursor, [5] tie-list cursor, [6] threshold column,
     # [7] ties taken per step.
-    var ctl = unsafe_stack_allocation[8, UInt32, address_space=.SHARED]()
+    @__address_space(.shared)
+    var ctl_storage = Array[UInt32, 8](uninitialized=True)
+    var ctl = ctl_storage.unsafe_ptr()
 
     # The bound: the m-th largest score of a strided sample, m five standard
     # deviations above the sample's expected count above the K-th score. Its
@@ -402,35 +405,37 @@ def _filtered_select[
     comptime fine_bins = 1 << (32 - _HSEL_BITS - fine_shift)
     _zero(hist, nbins, tid)
     if tid < 8:
-        ctl[tid] = 0
+        ctl.unsafe_offset(tid)[] = 0
     barrier()
     var sample = SIMD[.uint32, per_thread]()
     comptime for i in range(per_thread):
         var col = ((tid + i * _PTOPK_BLOCK) * count) // n_samples
         sample[i] = _phi_of[in_dtype, .uint32, 1](
             bitcast[_score_bits[in_dtype](), 1](
-                SIMD[in_dtype, 1](in_scores[row + col])
+                SIMD[in_dtype, 1](in_scores.unsafe_offset(row + col)[])
             )
         )[0]
-        _ = Atomic[UInt32, scope=BLOCK_SCOPE].fetch_add[
-            ordering=Ordering.RELAXED
-        ](hist.unsafe_offset(Int(sample[i] >> UInt32(32 - _HSEL_BITS))), 1)
+        _ = Atomic[UInt32, scope=BLOCK_SCOPE].fetch_add[ordering=.relaxed](
+            hist.unsafe_offset(Int(sample[i] >> UInt32(32 - _HSEL_BITS))), 1
+        )
     barrier()
     var mean = Float32(n_samples * K) / Float32(count)
     var m = Int(mean + 5 * sqrt(mean)) + 4
     if m >= n_samples:
         return False
     _split(hist, ctl, nbins, m, tid)
-    var bound_bin = ctl[0]
-    var m_fine = m - Int(ctl[1])
+    var bound_bin = ctl[]
+    var m_fine = m - Int(ctl.unsafe_offset(1)[])
     var bound = bound_bin << UInt32(32 - _HSEL_BITS)
-    if (Int(ctl[1]) + Int(ctl[2])) * count > n_samples * (_KEY_CAP // 2):
+    if (
+        Int(ctl.unsafe_offset(1)[]) + Int(ctl.unsafe_offset(2)[])
+    ) * count > n_samples * (_KEY_CAP // 2):
         _zero(hist, fine_bins, tid)
         barrier()
         comptime for i in range(per_thread):
             if sample[i] >> UInt32(32 - _HSEL_BITS) == bound_bin:
                 _ = Atomic[UInt32, scope=BLOCK_SCOPE].fetch_add[
-                    ordering=Ordering.RELAXED
+                    ordering=.relaxed
                 ](
                     hist.unsafe_offset(
                         Int(
@@ -442,7 +447,7 @@ def _filtered_select[
                 )
         barrier()
         _split(hist, ctl, fine_bins, m_fine, tid)
-        bound |= ctl[0] << UInt32(fine_shift)
+        bound |= ctl[] << UInt32(fine_shift)
     # The bound's score is the lowest one at or above it: its low bits are
     # zero above a positive and ones above a negative. A bf16 bound keeps the
     # high half by truncation; rounding would carry a negative bound's ones
@@ -473,7 +478,7 @@ def _filtered_select[
         # before the reset.
         barrier()
         if tid == 0:
-            ctl[3] = 0
+            ctl.unsafe_offset(3)[] = 0
         barrier()
         n_keys = _keep_pass[strict=True, by_phi=True](
             in_scores, keys, ctl, row, count, bound, bound_score, tid
@@ -483,7 +488,7 @@ def _filtered_select[
     if n_keys < K:
         var i = tid
         while i < n_keys:
-            sink.store(row_idx * K + i, _key_column(keys[i]))
+            sink.store(row_idx * K + i, _key_column(keys.unsafe_offset(i)[]))
             i += _PTOPK_BLOCK
         _plateau_ties[poison](
             in_scores,
@@ -513,16 +518,16 @@ def _filtered_select[
         barrier()
         var i = tid
         while i < n_keys:
-            var steps = UInt32(keys[i] >> 48) - bound16
-            _ = Atomic[UInt32, scope=BLOCK_SCOPE].fetch_add[
-                ordering=Ordering.RELAXED
-            ](hist.unsafe_offset(Int(min(steps, UInt32(step_bins - 1)))), 1)
+            var steps = UInt32(keys.unsafe_offset(i)[] >> 48) - bound16
+            _ = Atomic[UInt32, scope=BLOCK_SCOPE].fetch_add[ordering=.relaxed](
+                hist.unsafe_offset(Int(min(steps, UInt32(step_bins - 1)))), 1
+            )
             i += _PTOPK_BLOCK
         barrier()
         _split(hist, ctl, step_bins, K, tid)
-        if Int(ctl[0]) < step_bins - 1:
-            t_key = UInt64(bound16 + ctl[0]) << 48
-            need = K - Int(ctl[1]) + Int(poison == 3)
+        if Int(ctl[]) < step_bins - 1:
+            t_key = UInt64(bound16 + ctl[]) << 48
+            need = K - Int(ctl.unsafe_offset(1)[]) + Int(poison == 3)
             resolved = True
         barrier()
     if not resolved:
@@ -535,10 +540,10 @@ def _filtered_select[
             _round[shift, hi](
                 hist, ctl, keys, n_keys, need, ~UInt64(0), t_key, tid
             )
-            t_key |= UInt64(ctl[0]) << UInt64(shift)
-            need -= Int(ctl[1])
+            t_key |= UInt64(ctl[]) << UInt64(shift)
+            need -= Int(ctl.unsafe_offset(1)[])
             barrier()
-    var n_tied = Int(ctl[2])
+    var n_tied = Int(ctl.unsafe_offset(2)[])
 
     # Among the columns tied at the threshold score the `need` lowest go out,
     # which sets the threshold key's column half: a few tied columns are
@@ -552,25 +557,25 @@ def _filtered_select[
         var t_score = t_key >> 32
         var i = tid
         while i < n_keys:
-            var key = keys[i]
+            var key = keys.unsafe_offset(i)[]
             if (key & pad_mask) >> 32 == t_score:
                 var t = Atomic[UInt32, scope=BLOCK_SCOPE].fetch_add[
-                    ordering=Ordering.RELAXED
+                    ordering=.relaxed
                 ](ctl.unsafe_offset(5), 1)
-                hist[Int(t)] = UInt32(key & 0xFFFFFFFF)
+                hist.unsafe_offset(Int(t))[] = UInt32(key & 0xFFFFFFFF)
             i += _PTOPK_BLOCK
         barrier()
         # The tied column with `need - 1` tied columns below it (above it in
         # `~column`) is the threshold key's column half.
         if tid < n_tied:
-            var rcol = hist[tid]
+            var rcol = hist.unsafe_offset(tid)[]
             var rank = 0
             for t in range(n_tied):
-                rank += Int(hist[t] > rcol)
+                rank += Int(hist.unsafe_offset(t)[] > rcol)
             if rank == need - 1 + Int(poison == 2):
-                ctl[6] = rcol
+                ctl.unsafe_offset(6)[] = rcol
         barrier()
-        t_key |= UInt64(ctl[6])
+        t_key |= UInt64(ctl.unsafe_offset(6)[])
     elif n_tied > need:
         comptime col_rounds = _hsel_half_rounds[_HSEL_TAIL_BITS, 32]()
         comptime for r in range(col_rounds):
@@ -579,14 +584,14 @@ def _filtered_select[
             _round[shift, hi](
                 hist, ctl, keys, n_keys, need, pad_mask, t_key, tid
             )
-            t_key |= UInt64(ctl[0]) << UInt64(shift)
-            need -= Int(ctl[1])
+            t_key |= UInt64(ctl[]) << UInt64(shift)
+            need -= Int(ctl.unsafe_offset(1)[])
             barrier()
 
     var out_row = row_idx * K
     var i = tid
     while i < n_keys:
-        var key = keys[i]
+        var key = keys.unsafe_offset(i)[]
         var take: Bool
         comptime if poison == 1:
             take = key & pad_mask > t_key
@@ -594,7 +599,7 @@ def _filtered_select[
             take = key & pad_mask >= t_key
         if take:
             var slot = Atomic[UInt32, scope=BLOCK_SCOPE].fetch_add[
-                ordering=Ordering.RELAXED
+                ordering=.relaxed
             ](ctl.unsafe_offset(4), 1)
             sink.store(out_row + Int(slot), _key_column(key))
         i += _PTOPK_BLOCK
@@ -610,13 +615,13 @@ def filtered_topk_block[
     sig_bits: Int = _hsel_sig_bits[in_dtype](),
     poison: Int = 0,
 ](
-    in_scores: ImmPointer[Scalar[in_dtype], ImmutAnyOrigin],
-    out_idxs: MutPointer[Int32, MutAnyOrigin],
+    in_scores: ImmPointer[Scalar[in_dtype], _],
+    out_idxs: MutPointer[Int32, _],
     N: Int,
     K: Int,
     row_bounds: RB,
-    fallback: MutPointer[UInt8, MutAnyOrigin],
-    smem: MutPointer[UInt32, so, address_space=.SHARED],
+    fallback: MutPointer[UInt8, _],
+    smem: MutPointer[UInt32, so, address_space=.shared],
     row: Int,
     tid: Int,
 ):
@@ -653,7 +658,7 @@ def filtered_topk_block[
             in_scores, sink, smem, N, K, count, row, tid
         )
     if tid == 0:
-        fallback[row] = UInt8(not done)
+        fallback.unsafe_offset(row)[] = UInt8(not done)
 
 
 @__llvm_metadata(
@@ -664,12 +669,12 @@ def filtered_topk_block[
 def _filtered_topk_kernel[
     in_dtype: DType, RB: RowBound, poison: Int
 ](
-    in_scores: ImmPointer[Scalar[in_dtype], ImmutAnyOrigin],
-    out_idxs: MutPointer[Int32, MutAnyOrigin],
+    in_scores: ImmPointer[Scalar[in_dtype], ImmUnsafeUntrackedOrigin],
+    out_idxs: MutPointer[Int32, MutUnsafeUntrackedOrigin],
     N: Int32,
     K: Int32,
     row_bounds: RB,
-    fallback: MutPointer[UInt8, MutAnyOrigin],
+    fallback: MutPointer[UInt8, MutUnsafeUntrackedOrigin],
 ):
     """`filtered_topk_block` for row `block_idx.x`. The full select stays out
     of this kernel so its shared memory does not limit the rows in flight."""
@@ -682,7 +687,7 @@ def _filtered_topk_kernel[
             row_bounds,
             fallback,
             external_memory[
-                UInt32, address_space=.SHARED, alignment=align_of[UInt64]()
+                UInt32, address_space=.shared, alignment=align_of[UInt64]()
             ](),
             Int(block_idx.x),
             Int(thread_idx.x),
@@ -693,17 +698,17 @@ def _filtered_topk_kernel[
 def _fallback_topk_kernel[
     in_dtype: DType, RB: RowBound
 ](
-    in_scores: ImmPointer[Scalar[in_dtype], ImmutAnyOrigin],
-    out_idxs: MutPointer[Int32, MutAnyOrigin],
+    in_scores: ImmPointer[Scalar[in_dtype], ImmUnsafeUntrackedOrigin],
+    out_idxs: MutPointer[Int32, MutUnsafeUntrackedOrigin],
     N: Int32,
     K: Int32,
     row_bounds: RB,
-    fallback: ImmPointer[UInt8, ImmutAnyOrigin],
+    fallback: ImmPointer[UInt8, ImmUnsafeUntrackedOrigin],
 ):
     """The full select over the rows the filtered launch flagged; every other
     row's block exits at once."""
     with PDL():
-        if fallback[block_idx.x] == 0:
+        if fallback.unsafe_offset(block_idx.x)[] == 0:
             return
         var bound, sink = row_bounds.row(Int(block_idx.x), out_idxs)
         _histsel_topk_impl[
@@ -719,13 +724,13 @@ def filtered_topk_launch[
     in_dtype: DType, RB: RowBound, //, poison: Int = 0
 ](
     ctx: DeviceContext,
-    in_scores: ImmPointer[Scalar[in_dtype], ImmutAnyOrigin],
-    out_idxs: MutPointer[Int32, MutAnyOrigin],
+    in_scores: ImmPointer[Scalar[in_dtype], _],
+    out_idxs: MutPointer[Int32, _],
     N: Int,
     K: Int,
     rows: Int,
     row_bounds: RB,
-    fallback: MutPointer[UInt8, MutAnyOrigin],
+    fallback: MutPointer[UInt8, _],
 ) raises:
     """Runs the filtered select's two launches, with the caller's flags.
 
@@ -749,13 +754,16 @@ def filtered_topk_launch[
         row_bounds: Per-row live column counts and output sinks.
         fallback: One flag per row, written by the first launch.
     """
+    var scores_k = in_scores.unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
+    var out_k = out_idxs.unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
+    var flags_k = fallback.unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     ctx.enqueue_function[_filtered_topk_kernel[in_dtype, RB, poison]](
-        in_scores,
-        out_idxs,
+        scores_k,
+        out_k,
         Int32(N),
         Int32(K),
         row_bounds,
-        fallback,
+        flags_k,
         grid_dim=rows,
         block_dim=_PTOPK_BLOCK,
         shared_mem_bytes=FILTER_SMEM_BYTES,
@@ -765,12 +773,12 @@ def filtered_topk_launch[
         attributes=pdl_launch_attributes(PDLLevel.ON),
     )
     ctx.enqueue_function[_fallback_topk_kernel[in_dtype, RB]](
-        in_scores,
-        out_idxs,
+        scores_k,
+        out_k,
         Int32(N),
         Int32(K),
         row_bounds,
-        fallback.as_imm(),
+        fallback.as_imm().unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
         grid_dim=rows,
         block_dim=_PTOPK_BLOCK,
         shared_mem_bytes=FILTER_SMEM_BYTES,
@@ -785,8 +793,8 @@ def filtered_topk_block_split[
     in_dtype: DType, RB: RowBound, //
 ](
     ctx: DeviceContext,
-    in_scores: ImmPointer[Scalar[in_dtype], ImmutAnyOrigin],
-    out_idxs: MutPointer[Int32, MutAnyOrigin],
+    in_scores: ImmPointer[Scalar[in_dtype], _],
+    out_idxs: MutPointer[Int32, _],
     N: Int,
     K: Int,
     rows: Int,
@@ -818,7 +826,7 @@ def filtered_topk_block_split[
     if rows == 0:
         return
     comptime if default_accelerator().is_nvidia_gpu():
-        if N > PERSISTENT_TOPK_MAX_N and N > FILTER_MIN_RATIO * K:
+        if not persistent_topk_is_single_block(N) and N > FILTER_MIN_RATIO * K:
             var sm_count = ctx.device().multiprocessor_count()
             if rows >= sm_count:
                 var fallback = ctx.enqueue_create_buffer[.uint8](rows)
@@ -834,7 +842,7 @@ def filtered_topk_block_split[
                 )
                 _ = fallback
                 return
-    persistent_topk_block_split[RB=RB](
+    persistent_topk_block_split[deterministic=False, RB=RB](
         ctx, in_scores, out_idxs, N, K, rows, Optional(row_bounds)
     )
 
@@ -848,8 +856,8 @@ struct FilteredTopk(IndexerTopk):
         in_dtype: DType, RB: RowBound
     ](
         ctx: DeviceContext,
-        scores: ImmPointer[Scalar[in_dtype], ImmutAnyOrigin],
-        out_idxs: MutPointer[Int32, MutAnyOrigin],
+        scores: ImmPointer[Scalar[in_dtype], _],
+        out_idxs: MutPointer[Int32, _],
         n: Int,
         k: Int,
         rows: Int,

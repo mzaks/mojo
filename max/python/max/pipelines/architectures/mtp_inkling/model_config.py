@@ -26,12 +26,12 @@ from max.pipelines.lib.interfaces.pipeline_model import (
     ModelLoadContext,
 )
 from max.pipelines.speculative.config import SpeculativeConfig
-from transformers import AutoConfig
+from transformers import PreTrainedConfig
 
-from ..inkling.model_config import (
+from ..inkling.arch_config import (
     GLOBAL_ATTENTION,
     LOCAL_ATTENTION,
-    InklingConfig,
+    InklingArchConfig,
     InklingMTPConfig,
     parse_inkling_mtp_config,
 )
@@ -42,7 +42,7 @@ __all__ = [
 ]
 
 
-def _mtp_config(huggingface_config: AutoConfig) -> InklingMTPConfig:
+def _mtp_config(huggingface_config: PreTrainedConfig) -> InklingMTPConfig:
     mtp = parse_inkling_mtp_config(huggingface_config)
     if mtp is None:
         raise ValueError(
@@ -54,8 +54,8 @@ def _mtp_config(huggingface_config: AutoConfig) -> InklingMTPConfig:
 
 def inkling_mtp_draft_width(
     speculative: SpeculativeConfig,
-    target_huggingface_config: AutoConfig,
-    draft_huggingface_config: AutoConfig | None,
+    target_huggingface_config: PreTrainedConfig,
+    draft_huggingface_config: PreTrainedConfig | None,
 ) -> int:
     """Returns how many depths the draft builds.
 
@@ -66,7 +66,7 @@ def inkling_mtp_draft_width(
 
 
 @dataclass(kw_only=True)
-class MTPInklingDraftArchConfig(InklingConfig):
+class MTPInklingDraftArchConfig(InklingArchConfig):
     """The depths' config: their target's, with a KV leaf per flavor.
 
     Each attention flavor the depths use gets its own leaf.
@@ -81,7 +81,7 @@ class MTPInklingDraftArchConfig(InklingConfig):
 
     @staticmethod
     def construct_kv_params(
-        huggingface_config: AutoConfig,
+        huggingface_config: PreTrainedConfig,
         pipeline_config: PipelineConfig,
         devices: list[DeviceRef],
         kv_cache_config: KVCacheConfig,
@@ -92,7 +92,7 @@ class MTPInklingDraftArchConfig(InklingConfig):
         Each leaf is sized for the depths of its flavor; one depth writes one
         layer.
         """
-        target = InklingConfig.construct_kv_params(
+        target = InklingArchConfig.construct_kv_params(
             huggingface_config,
             pipeline_config,
             devices,

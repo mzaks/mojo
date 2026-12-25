@@ -22,6 +22,10 @@ from __future__ import annotations
 
 import itertools
 import json
+import os
+import subprocess
+import sys
+import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -327,7 +331,7 @@ def test_reusing_colliding_artifacts_from_two_directories_raises(
         _graph_adding("collide", 2.0)
     )
 
-    with pytest.raises(RuntimeError, match="describe different graphs"):
+    with pytest.raises(RuntimeError, match="disagree on their"):
         InferenceSession(devices=[CPU()], precompiled_mefs=[first, second])
 
 
@@ -350,11 +354,12 @@ def test_one_graph_exported_to_two_directories_is_allowed(
     )
 
 
-def test_a_manifest_without_fingerprints_still_imports(
-    tmp_path: Path,
+def test_a_manifest_from_before_the_identity_was_recorded_raises(
+    tmp_path: Path, _no_default_store: None
 ) -> None:
     # Artifacts outlive the run that wrote them: a manifest from before the
-    # recorded body was kept still has to name its graphs.
+    # compiler recorded what an artifact holds cannot be checked, so a
+    # verifying store reports rather than trusting it.
     InferenceSession(devices=[CPU()], export_mefs=tmp_path).load(_graph())
     manifest = tmp_path / "manifest.json"
     manifest.write_text(
@@ -364,7 +369,7 @@ def test_a_manifest_without_fingerprints_still_imports(
                     {
                         key: value
                         for key, value in entry.items()
-                        if key != "fingerprint"
+                        if key != "digest"
                     }
                     for entry in json.loads(manifest.read_text())["graphs"]
                 ]
@@ -372,8 +377,18 @@ def test_a_manifest_without_fingerprints_still_imports(
         )
     )
 
-    session = InferenceSession(devices=[CPU()], precompiled_mefs=tmp_path)
-    np.testing.assert_allclose(_execute(session.load(_graph())), np.ones(4))
+    with pytest.raises(RuntimeError, match="predates recorded digests"):
+        InferenceSession(devices=[CPU()], precompiled_mefs=tmp_path).load(
+            _graph()
+        )
+
+    # A caller that accepts what the record does not say can still reuse it.
+    InferenceSession.default_mef_store = MefStore.for_import(
+        tmp_path, verify_body=False
+    )
+    np.testing.assert_allclose(
+        _execute(InferenceSession(devices=[CPU()]).load(_graph())), np.ones(4)
+    )
 
 
 def _numbered_key() -> Callable[[Graph], str]:
@@ -469,26 +484,111 @@ def test_verify_body_reports_a_diverging_graph(
     InferenceSession.default_mef_store = MefStore.for_import(
         tmp_path, key=_numbered_key(), verify_body=True
     )
-    with pytest.raises(ArtifactBodyMismatch, match="a different graph"):
+    with pytest.raises(ArtifactBodyMismatch, match="different program"):
         InferenceSession(devices=[CPU()]).load(_graph_adding("g", 2.0))
 
 
-def test_the_body_is_not_verified_by_default(
+def test_the_body_is_verified_through_the_public_constructor(
+    tmp_path: Path,
+) -> None:
+    # The repro this guard exists for: export, edit the graph so its name and
+    # signature still match, reuse. The artifact answers for the old program
+    # unless it is checked, so it is checked by default.
+    InferenceSession(devices=[CPU()], export_mefs=tmp_path).load(
+        _graph_adding("g", 1.0)
+    )
+
+    session = InferenceSession(devices=[CPU()], precompiled_mefs=tmp_path)
+    with pytest.raises(ArtifactBodyMismatch, match="different program"):
+        session.load(_graph_adding("g", 2.0))
+
+
+def test_a_caller_may_choose_not_to_verify(
     tmp_path: Path, _no_default_store: None
 ) -> None:
-    # Why it is off by default: a whole-pipeline caller knowingly builds
-    # different graphs under virtual devices than the ones it runs. The cost
-    # is this -- the artifact answers, and it is the recorded graph's answer.
+    # The escape hatch for a caller that knowingly builds different graphs than
+    # it recorded -- a harness compiling under virtual devices, say. The cost
+    # is the old behaviour: the artifact answers, and it is its own answer.
     InferenceSession.default_mef_store = MefStore.for_export(
         tmp_path, key=_numbered_key()
     )
     InferenceSession(devices=[CPU()]).load(_graph_adding("g", 1.0))
 
     InferenceSession.default_mef_store = MefStore.for_import(
-        tmp_path, key=_numbered_key()
+        tmp_path, key=_numbered_key(), verify_body=False
     )
     reused = InferenceSession(devices=[CPU()]).load(_graph_adding("g", 2.0))
     np.testing.assert_allclose(_execute(reused), np.ones(4))
+
+
+def test_the_public_constructor_can_skip_the_check(tmp_path: Path) -> None:
+    # The pipeline's `--no-precompiled-mefs-verify-body` reaches this. It is
+    # for a split whose two sides knowingly build different graphs.
+    InferenceSession(devices=[CPU()], export_mefs=tmp_path).load(
+        _graph_adding("g", 1.0)
+    )
+
+    session = InferenceSession(
+        devices=[CPU()], precompiled_mefs=tmp_path, verify_body=False
+    )
+    reused = session.load(_graph_adding("g", 2.0))
+    np.testing.assert_allclose(_execute(reused), np.ones(4))
+
+
+def test_editing_a_kernel_library_changes_the_digest(tmp_path: Path) -> None:
+    # A custom op's source is not part of the graph text, and the artifact
+    # embeds the kernels compiled from it. Recording only the library's path
+    # would let an edit run the old kernels; the store digests its contents.
+    #
+    # A digest, not a load: the bytes below are not a package a compile could
+    # read, so this asks the digest the question the load would ask it.
+    library = tmp_path / "ops.mojoc"
+    library.write_bytes(b"the first kernels")
+    session = InferenceSession(devices=[CPU()], custom_extensions=[library])
+    graph = _graph()
+    before = session._mef_digest(graph, [library], False)
+
+    library.write_bytes(b"the edited kernels")
+    after = session._mef_digest(graph, [library], False)
+
+    assert before != after
+
+
+@pytest.mark.parametrize(
+    ("tile_based_fusion", "k_major_matmul_weights"),
+    [(True, True), (False, False)],
+)
+def test_reusing_an_artifact_built_with_other_options_raises(
+    tmp_path: Path, tile_based_fusion: bool, k_major_matmul_weights: bool
+) -> None:
+    # A compile option changes the kernels or the weight layouts, and an
+    # artifact cannot be recompiled under it: the program it holds is the one
+    # it was built with.
+    InferenceSession(devices=[CPU()], export_mefs=tmp_path).load(_graph())
+
+    session = InferenceSession(devices=[CPU()], precompiled_mefs=tmp_path)
+    with pytest.raises(ArtifactBodyMismatch, match="different program"):
+        session.load(
+            _graph(),
+            tile_based_fusion=tile_based_fusion,
+            k_major_matmul_weights=k_major_matmul_weights,
+        )
+
+
+def test_an_artifact_recorded_under_another_digest_raises(
+    tmp_path: Path,
+) -> None:
+    # What a different MAX build, a different device or a different option
+    # looks like from here: the name and signature match, the digest does not.
+    InferenceSession(devices=[CPU()], export_mefs=tmp_path).load(_graph())
+    manifest = tmp_path / "manifest.json"
+    recorded = json.loads(manifest.read_text())
+    recorded["graphs"][0]["digest"] = "not-this-program"
+    manifest.write_text(json.dumps(recorded))
+
+    session = InferenceSession(devices=[CPU()], precompiled_mefs=tmp_path)
+    with pytest.raises(ArtifactBodyMismatch, match="different program"):
+        session.load(_graph())
 
 
 def test_a_key_that_declines_compiles_in_process(
@@ -574,7 +674,116 @@ def test_one_name_in_two_directories_raises(tmp_path: Path) -> None:
 
 def test_a_name_cannot_also_be_a_graphs_artifact(tmp_path: Path) -> None:
     store = MefStore.for_export(tmp_path)
-    taken = store.claim_export(_graph()).name
+    taken = store.claim_export(_graph(), digest="0" * 43).name
 
     with pytest.raises(ValueError, match="already a graph's artifact"):
         store.claim_export_artifact(taken)
+
+
+def _recording_compiles(
+    monkeypatch: pytest.MonkeyPatch,
+    before_compiling: Callable[[], None] = lambda: None,
+) -> list[object]:
+    """Records what each :meth:`InferenceSession.compile` compiles from."""
+    compiled_from: list[object] = []
+    compile = InferenceSession.compile
+
+    def recording(session: InferenceSession, model: Any, **kwargs: Any) -> Any:
+        compiled_from.append(model)
+        if isinstance(model, Graph):
+            before_compiling()
+        return compile(session, model, **kwargs)
+
+    monkeypatch.setattr(InferenceSession, "compile", recording)
+    return compiled_from
+
+
+def test_a_caching_store_compiles_each_program_once(
+    tmp_path: Path, _no_default_store: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    compiled_from = _recording_compiles(monkeypatch)
+    InferenceSession.default_mef_store = MefStore.for_cache(tmp_path)
+    first = InferenceSession(devices=[CPU()]).compile_reusing_mefs(_graph())
+    again = InferenceSession(devices=[CPU()]).compile_reusing_mefs(_graph())
+    assert again is first
+    (artifact,) = tmp_path.glob("*.mef")
+
+    # Another process's store over the same directory, as a helper's is.
+    InferenceSession.default_mef_store = MefStore.for_cache(tmp_path)
+    session = InferenceSession(devices=[CPU()])
+    reused = session.load(_graph())
+    other = session.load(_graph_adding("g", 2.0))
+
+    assert [isinstance(model, Graph) for model in compiled_from] == [
+        True,
+        False,
+        True,
+    ]
+    assert compiled_from[1] == artifact
+    assert len(list(tmp_path.glob("*.mef"))) == 2
+    np.testing.assert_allclose(_execute(reused), np.ones(4))
+    np.testing.assert_allclose(_execute(other), np.full(4, 2.0))
+
+
+_LOADING = """
+import sys
+
+import numpy as np
+from max.driver import CPU
+from max.dtype import DType
+from max.engine import InferenceSession, MefStore
+from max.graph import DeviceRef, Graph, TensorType
+
+InferenceSession.default_mef_store = MefStore.for_cache(sys.argv[1])
+dtype = TensorType(DType.float32, [4], device=DeviceRef.CPU())
+with Graph("add_one", input_types=[dtype]) as graph:
+    graph.output(graph.inputs[0].tensor + 1.0)
+print("loading", flush=True)
+model = InferenceSession(devices=[CPU()]).load(graph)
+(result,) = model.execute(np.zeros(4, dtype=np.float32))
+sys.exit(0 if np.array_equal(result.to_numpy(), np.ones(4)) else 1)
+"""
+
+
+def test_a_process_loading_a_program_being_compiled_waits_for_it(
+    tmp_path: Path, _no_default_store: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join(p for p in sys.path if p),
+    }
+    waiter = subprocess.Popen(
+        [sys.executable, "-c", _LOADING, str(tmp_path)],
+        env=env,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+
+    def wait_for_the_waiter() -> None:
+        # The waiter reaches the lock this process holds, and stays there.
+        assert waiter.stdout is not None
+        assert waiter.stdout.readline().strip() == "loading"
+        time.sleep(2)
+        assert waiter.poll() is None
+
+    _recording_compiles(monkeypatch, wait_for_the_waiter)
+    InferenceSession.default_mef_store = MefStore.for_cache(tmp_path)
+    InferenceSession(devices=[CPU()]).load(_graph())
+    (artifact,) = tmp_path.glob("*.mef")
+    written = artifact.stat().st_ino
+
+    assert waiter.wait(timeout=120) == 0
+    # A waiter that compiled would have renamed its own artifact into place.
+    assert artifact.stat().st_ino == written
+    assert len(list(tmp_path.glob("*.mef"))) == 1
+
+
+def test_only_a_caching_store_compiles_cached_artifacts(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="only a caching store"):
+        MefStore.for_export(tmp_path).compile_cached(
+            "a program", load=_never, compile=_never
+        )
+
+
+def _never(*args: object) -> Any:
+    raise AssertionError("not reached")

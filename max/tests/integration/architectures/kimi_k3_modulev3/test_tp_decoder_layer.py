@@ -24,10 +24,15 @@ import os
 os.environ.setdefault("MODULAR_DEBUG", "source-tracebacks")
 
 import numpy as np
-import pytest
 from _moe_test_utils import assign_experts
+from max import functional as F
 from max.driver import Accelerator
 from max.dtype import DType
+from max.graph import BufferType, DeviceRef, TensorType
+from max.nn import Module, module_dataclass
+from max.pipelines.architectures.kimi_k3_modulev3.layers.attn_residual import (
+    PendingAttnResStream,
+)
 from max.pipelines.architectures.kimi_k3_modulev3.layers.decoder_layer import (
     KimiK3DecoderLayer,
     tensor_parallel_decoder_layer,
@@ -44,12 +49,13 @@ from max.pipelines.architectures.kimi_k3_modulev3.layers.mlp import (
 from max.pipelines.architectures.kimi_k3_modulev3.layers.moe_latent import (
     KimiK3LatentMoE,
 )
-from max.pipelines.architectures.kimi_k3_modulev3.weight_adapters import (
-    fuse_qkv_a_g_for_tp,
-    interleave_for_tp,
-)
 from max.tensor import Tensor, default_device
-from max.tensor.sharding import DeviceMesh, NamedMapping
+from max.tensor.sharding import (
+    BufferLayout,
+    DeviceMesh,
+    NamedMapping,
+    TensorLayout,
+)
 
 _RNG = np.random.default_rng(20261012)
 
@@ -57,6 +63,38 @@ _RNG = np.random.default_rng(20261012)
 # residual-mix branches, unlike layer 0's degenerate empty-stack case.
 _LAYER_IDX = 1
 _ATTN_RES_BLOCK_SIZE = 2
+
+
+@module_dataclass
+class _KdaDecoderLayerCall(
+    Module[
+        [Tensor, list[Tensor], Tensor, Tensor, Tensor, Tensor, Tensor],
+        tuple[Tensor | PendingAttnResStream, list[Tensor]],
+    ]
+):
+    """Positional adapter so ``Module.compile`` can trace KDA's keyword pools."""
+
+    layer: KimiK3DecoderLayer
+
+    def forward(
+        self,
+        hidden_states: Tensor,
+        block_residual: list[Tensor],
+        conv_pool: Tensor,
+        conv_row_id: Tensor,
+        state_pool: Tensor,
+        recurrent_row_id: Tensor,
+        input_row_offsets: Tensor,
+    ) -> tuple[Tensor | PendingAttnResStream, list[Tensor]]:
+        return self.layer(
+            hidden_states,
+            block_residual,
+            conv_pool=conv_pool,
+            conv_row_id=conv_row_id,
+            state_pool=state_pool,
+            recurrent_row_id=recurrent_row_id,
+            input_row_offsets=input_row_offsets,
+        )
 
 
 def _rel_error(got: np.ndarray, want: np.ndarray) -> float:
@@ -67,9 +105,6 @@ def _arr(*shape: int) -> np.ndarray:
     return (_RNG.standard_normal(shape) * 0.02).astype(np.float32)
 
 
-@pytest.mark.compile_on_gpu(
-    "attention.mha.no_cache is staged as an undeclared custom op the interpreter can't bind"
-)
 def test_decoder_layer_mla_dense_tp1_matches_tp2() -> None:
     # Matches test_tp_attention.py's MLA parameters: flash_attention_gpu has
     # compiled-shape constraints on head_dim/head count.
@@ -111,7 +146,7 @@ def test_decoder_layer_mla_dense_tp1_matches_tp2() -> None:
     x_np = _arr(total_seq_len, hidden)
     block_residual_np = [_arr(total_seq_len, hidden)]
 
-    def build(tp_size: int) -> KimiK3DecoderLayer:
+    def build() -> KimiK3DecoderLayer:
         attention = KimiK3MLAAttention(
             hidden_size=hidden,
             num_heads=heads,
@@ -120,37 +155,18 @@ def test_decoder_layer_mla_dense_tp1_matches_tp2() -> None:
             v_head_dim=v_head,
             q_lora_rank=q_lora,
             kv_lora_rank=kv_lora,
-            tp_size=tp_size,
         )
-        attention.qkv_a_g_proj.weight = Tensor(
-            fuse_qkv_a_g_for_tp(
-                weights["q_a_proj"],
-                weights["kv_a_proj_with_mqa"],
-                weights["g_proj"],
-                tp_size,
-            ),
-            dtype=DType.float32,
-        )
-        for name in (
-            "q_b_proj",
-            "kv_b_proj",
-            "o_proj",
-            "q_a_layernorm",
-            "kv_a_layernorm",
-        ):
-            getattr(attention, name).weight = Tensor(
-                weights[name], dtype=DType.float32
-            )
+        for name, arr in weights.items():
+            getattr(attention, name).weight = Tensor(arr, dtype=DType.float32)
         ffn = KimiK3DenseMLP(
             hidden_size=hidden,
             intermediate_size=inter,
             beta=beta,
             linear_beta=linear_beta,
         )
-        ffn.gate_up_proj.weight = Tensor(
-            interleave_for_tp(np.split(gate_up_np, 2), tp_size),
-            dtype=DType.float32,
-        )
+        gate_np, up_np = np.split(gate_up_np, 2)
+        ffn.gate_proj.weight = Tensor(gate_np, dtype=DType.float32)
+        ffn.up_proj.weight = Tensor(up_np, dtype=DType.float32)
         ffn.down_proj.weight = Tensor(down_np, dtype=DType.float32)
         layer = KimiK3DecoderLayer(
             layer_idx=_LAYER_IDX,
@@ -165,23 +181,37 @@ def test_decoder_layer_mla_dense_tp1_matches_tp2() -> None:
             setattr(layer, name, Tensor(arr, dtype=DType.float32))
         return layer
 
-    with default_device(Accelerator(0)):
-        layer1 = build(1)
-        out1, _ = layer1(
-            Tensor(x_np, dtype=DType.float32),
-            [Tensor(c, dtype=DType.float32) for c in block_residual_np],
+    device0 = Accelerator(0)
+    dev0_ref = DeviceRef.from_device(device0)
+    with default_device(device0):
+        with F.lazy():
+            layer1 = build()
+        x_type = TensorType(
+            DType.float32, [total_seq_len, hidden], device=dev0_ref
         )
-        assert isinstance(out1, Tensor)
-        out1_np = out1.to_numpy()
+        run1 = layer1.compile(x_type, [x_type])
 
     devices = [Accelerator(0), Accelerator(1)]
     mesh = DeviceMesh(
         devices=tuple(devices), mesh_shape=(2,), axis_names=("tp",)
     )
     with default_device(mesh):
-        layer2 = build(len(devices))
-        tensor_parallel_decoder_layer(layer2, mesh)
-        out2, _ = layer2(
+        with F.lazy():
+            layer2 = build()
+            tensor_parallel_decoder_layer(layer2, mesh)
+        x_layout = TensorLayout(DType.float32, [total_seq_len, hidden], mesh)
+        run2 = layer2.compile(x_layout, [x_layout])
+
+    with default_device(device0):
+        out1, _ = run1(
+            Tensor(x_np, dtype=DType.float32),
+            [Tensor(c, dtype=DType.float32) for c in block_residual_np],
+        )
+        assert isinstance(out1, Tensor)
+        out1_np = out1.to_numpy()
+
+    with default_device(mesh):
+        out2, _ = run2(
             Tensor(x_np, dtype=DType.float32),
             [Tensor(c, dtype=DType.float32) for c in block_residual_np],
         )
@@ -192,7 +222,6 @@ def test_decoder_layer_mla_dense_tp1_matches_tp2() -> None:
     assert err < 1e-2, f"MLA+dense decoder layer TP mismatch: {err}"
 
 
-@pytest.mark.compile_on_gpu("gated_delta_conv1d_fwd mutates its state in place")
 def test_decoder_layer_kda_moe_tp1_matches_tp2() -> None:
     # kda_decode only supports compiled head_dim shapes 32 or 128.
     hidden, heads, head_dim, conv_kernel = 64, 8, 32, 4
@@ -202,18 +231,22 @@ def test_decoder_layer_kda_moe_tp1_matches_tp2() -> None:
     shared_inter = moe_inter
     beta, linear_beta, eps = 1.5, 1.5, 1e-5
 
-    qkv_parts_np = [_arr(inner, hidden) for _ in range(4)]  # q, k, v, g
-    b_proj_np = _arr(heads, hidden)
     attn_weights = {
+        "q_proj": _arr(inner, hidden),
+        "k_proj": _arr(inner, hidden),
+        "v_proj": _arr(inner, hidden),
+        "g_proj": _arr(inner, hidden),
+        "b_proj": _arr(heads, hidden),
         "f_a_proj": _arr(head_dim, hidden),
         "f_b_proj": _arr(inner, head_dim),
         "o_proj": _arr(hidden, inner),
     }
     conv_weight_np = _arr(3 * inner, conv_kernel)
-    a_log_np = np.linspace(
-        -1.0, 0.5, heads * head_dim, dtype=np.float32
-    ).reshape(heads, head_dim)
-    dt_bias_np = _arr(heads, head_dim)
+    # One coefficient per head.
+    a_log_np = np.ascontiguousarray(
+        np.linspace(-1.0, 0.5, heads * head_dim, dtype=np.float32)[::head_dim]
+    )
+    dt_bias_np = _arr(inner)
     o_norm_np = (1.0 + 0.1 * _RNG.standard_normal(head_dim)).astype(np.float32)
 
     gate_weight_np = _arr(num_experts, hidden)
@@ -244,7 +277,7 @@ def test_decoder_layer_kda_moe_tp1_matches_tp2() -> None:
     )
     slot_idx_np = np.arange(batch_size, dtype=np.uint32)
 
-    def build(tp_size: int) -> KimiK3DecoderLayer:
+    def build() -> KimiK3DecoderLayer:
         attention = KimiK3KDAAttention(
             hidden_size=hidden,
             num_heads=heads,
@@ -252,16 +285,15 @@ def test_decoder_layer_kda_moe_tp1_matches_tp2() -> None:
             conv_kernel_size=conv_kernel,
             gate_lower_bound=None,
         )
-        attention.qkvg_proj.weight = Tensor(
-            interleave_for_tp([*qkv_parts_np, b_proj_np], tp_size),
-            dtype=DType.float32,
-        )
         for name, arr in attn_weights.items():
             getattr(attention, name).weight = Tensor(arr, dtype=DType.float32)
-        attention.conv_weight = Tensor(
-            interleave_for_tp(np.split(conv_weight_np, 3), tp_size),
-            dtype=DType.float32,
+        q_conv, k_conv, v_conv = (
+            Tensor(conv.reshape(inner, 1, conv_kernel), dtype=DType.float32)
+            for conv in np.split(conv_weight_np, 3)
         )
+        attention.q_conv1d = q_conv
+        attention.k_conv1d = k_conv
+        attention.v_conv1d = v_conv
         attention.a_log = Tensor(a_log_np, dtype=DType.float32)
         attention.dt_bias = Tensor(dt_bias_np, dtype=DType.float32)
         attention.o_norm.weight = Tensor(o_norm_np, dtype=DType.float32)
@@ -296,9 +328,12 @@ def test_decoder_layer_kda_moe_tp1_matches_tp2() -> None:
             experts_down_np,
             lambda a, device: Tensor(a, device=device),
         )
-        ffn.shared_experts.gate_up_proj.weight = Tensor(
-            interleave_for_tp(np.split(shared_gate_up_np, 2), tp_size),
-            dtype=DType.float32,
+        shared_gate_np, shared_up_np = np.split(shared_gate_up_np, 2)
+        ffn.shared_experts.gate_proj.weight = Tensor(
+            shared_gate_np, dtype=DType.float32
+        )
+        ffn.shared_experts.up_proj.weight = Tensor(
+            shared_up_np, dtype=DType.float32
         )
         ffn.shared_experts.down_proj.weight = Tensor(
             shared_down_np, dtype=DType.float32
@@ -317,52 +352,99 @@ def test_decoder_layer_kda_moe_tp1_matches_tp2() -> None:
             setattr(layer, name, Tensor(arr, dtype=DType.float32))
         return layer
 
-    with default_device(Accelerator(0)):
-        layer1 = build(1)
-        conv_pool1 = Tensor.zeros(
-            [max_slots, 3 * inner, conv_kernel - 1], dtype=DType.float32
+    device0 = Accelerator(0)
+    dev0_ref = DeviceRef.from_device(device0)
+    with default_device(device0):
+        with F.lazy():
+            layer1 = _KdaDecoderLayerCall(build())
+        x_type = TensorType(
+            DType.float32, [total_seq_len, hidden], device=dev0_ref
         )
-        state_pool1 = Tensor.zeros(
-            [max_slots, heads, head_dim, head_dim], dtype=DType.float32
+        run1 = layer1.compile(
+            x_type,
+            [x_type],
+            BufferType(
+                DType.float32,
+                [max_slots, 3 * inner, conv_kernel - 1],
+                device=dev0_ref,
+            ),
+            TensorType(DType.uint32, [batch_size], device=dev0_ref),
+            BufferType(
+                DType.float32,
+                [max_slots, heads, head_dim, head_dim],
+                device=dev0_ref,
+            ),
+            TensorType(DType.uint32, [batch_size], device=dev0_ref),
+            TensorType(DType.uint32, [batch_size + 1], device=dev0_ref),
         )
-        out1, _ = layer1(
-            Tensor(x_np, dtype=DType.float32),
-            [Tensor(c, dtype=DType.float32) for c in block_residual_np],
-            conv_pool=conv_pool1,
-            conv_row_id=Tensor(slot_idx_np, dtype=DType.uint32),
-            state_pool=state_pool1,
-            recurrent_row_id=Tensor(slot_idx_np, dtype=DType.uint32),
-            input_row_offsets=Tensor(input_row_offsets_np, dtype=DType.uint32),
-        )
-        assert isinstance(out1, Tensor)
-        out1_np = out1.to_numpy()
 
     devices = [Accelerator(0), Accelerator(1)]
     mesh = DeviceMesh(
         devices=tuple(devices), mesh_shape=(2,), axis_names=("tp",)
     )
+    pool_mapping = NamedMapping(mesh, (None, "tp"))
     with default_device(mesh):
-        layer2 = build(len(devices))
-        tensor_parallel_decoder_layer(layer2, mesh)
-        pool_mapping = NamedMapping(mesh, (None, "tp"))
-        conv_pool2 = Tensor.zeros(
-            [max_slots, 3 * inner, conv_kernel - 1],
-            dtype=DType.float32,
-            device=pool_mapping,
+        with F.lazy():
+            layer2_inner = build()
+            tensor_parallel_decoder_layer(layer2_inner, mesh)
+            layer2 = _KdaDecoderLayerCall(layer2_inner)
+        x_layout = TensorLayout(DType.float32, [total_seq_len, hidden], mesh)
+        run2 = layer2.compile(
+            x_layout,
+            [x_layout],
+            BufferLayout(
+                DType.float32,
+                [max_slots, 3 * inner, conv_kernel - 1],
+                pool_mapping,
+            ),
+            TensorLayout(DType.uint32, [batch_size], mesh),
+            BufferLayout(
+                DType.float32,
+                [max_slots, heads, head_dim, head_dim],
+                pool_mapping,
+            ),
+            TensorLayout(DType.uint32, [batch_size], mesh),
+            TensorLayout(DType.uint32, [batch_size + 1], mesh),
         )
-        state_pool2 = Tensor.zeros(
-            [max_slots, heads, head_dim, head_dim],
+
+    with default_device(device0):
+        conv_pool1 = Tensor(
+            np.zeros((max_slots, 3 * inner, conv_kernel - 1), dtype=np.float32),
             dtype=DType.float32,
-            device=pool_mapping,
         )
-        out2, _ = layer2(
+        state_pool1 = Tensor(
+            np.zeros((max_slots, heads, head_dim, head_dim), dtype=np.float32),
+            dtype=DType.float32,
+        )
+        out1, _ = run1(
             Tensor(x_np, dtype=DType.float32),
             [Tensor(c, dtype=DType.float32) for c in block_residual_np],
-            conv_pool=conv_pool2,
-            conv_row_id=Tensor(slot_idx_np, dtype=DType.uint32),
-            state_pool=state_pool2,
-            recurrent_row_id=Tensor(slot_idx_np, dtype=DType.uint32),
-            input_row_offsets=Tensor(input_row_offsets_np, dtype=DType.uint32),
+            conv_pool1,
+            Tensor(slot_idx_np, dtype=DType.uint32),
+            state_pool1,
+            Tensor(slot_idx_np, dtype=DType.uint32),
+            Tensor(input_row_offsets_np, dtype=DType.uint32),
+        )
+        assert isinstance(out1, Tensor)
+        out1_np = out1.to_numpy()
+
+    with default_device(mesh):
+        conv_pool2 = Tensor(
+            np.zeros((max_slots, 3 * inner, conv_kernel - 1), dtype=np.float32),
+            dtype=DType.float32,
+        ).to(pool_mapping)
+        state_pool2 = Tensor(
+            np.zeros((max_slots, heads, head_dim, head_dim), dtype=np.float32),
+            dtype=DType.float32,
+        ).to(pool_mapping)
+        out2, _ = run2(
+            Tensor(x_np, dtype=DType.float32),
+            [Tensor(c, dtype=DType.float32) for c in block_residual_np],
+            conv_pool2,
+            Tensor(slot_idx_np, dtype=DType.uint32),
+            state_pool2,
+            Tensor(slot_idx_np, dtype=DType.uint32),
+            Tensor(input_row_offsets_np, dtype=DType.uint32),
         )
         assert isinstance(out2, Tensor)
         out2_np = out2.to_numpy()

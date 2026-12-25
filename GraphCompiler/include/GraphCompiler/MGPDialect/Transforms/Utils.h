@@ -124,7 +124,7 @@ struct InitState {
   InitState(ModelOp model);
 
   /// Returns the current final 'init' chain result.
-  TypedValue<MEF::ChainType> getFinalChain();
+  TypedValue<MLRT::MEF::ChainType> getFinalChain();
 
   /// Update the final 'init' chain result.
   void updateFinalChain(Value newChain);
@@ -138,8 +138,9 @@ struct InitState {
   }
 
   /// Returns the weights registry argument to the 'init' block.
-  TypedValue<MGP::OpaqueType> getWeightsRegistry() {
-    return cast<TypedValue<MGP::OpaqueType>>(model.getInitWeightsRegistry());
+  TypedValue<MGP::WeightsRegistryType> getWeightsRegistry() {
+    return cast<TypedValue<MGP::WeightsRegistryType>>(
+        model.getInitWeightsRegistry());
   }
 
   Block *init;
@@ -155,7 +156,7 @@ struct ExecuteState {
   /// Returns 'root' chain, ie the first argument to the 'execute' block.
   /// If any non-root chain is ready then the root chain is guaranteed to be
   /// ready, and can thus be ignored.
-  TypedValue<MEF::ChainType> getRootChain() const;
+  TypedValue<MLRT::MEF::ChainType> getRootChain() const;
 
   /// Returns MGP context argument to the 'execute' block.
   TypedValue<ContextType> getContext() const;
@@ -166,8 +167,9 @@ struct ExecuteState {
   }
 
   /// Returns the weights registry argument to the 'execute' block.
-  TypedValue<MGP::OpaqueType> getWeightsRegistry() {
-    return cast<TypedValue<MGP::OpaqueType>>(model.getExecuteWeightsRegistry());
+  TypedValue<MGP::WeightsRegistryType> getWeightsRegistry() {
+    return cast<TypedValue<MGP::WeightsRegistryType>>(
+        model.getExecuteWeightsRegistry());
   }
 
   /// Returns the additional arguments to 'execute' block

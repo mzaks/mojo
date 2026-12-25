@@ -39,7 +39,7 @@ new user turns over a long cached context: the same fold, padded to a bucket
 ceiling and spanning ceil(H*S/48) M-tiles, so a chunk reads the latent cache
 once per tile instead of running MLA prefill's whole-context decompression.
 Its host-side geometry (M-tile count, split, router ceiling) is pinned there
-too, against the mirror in `mach/crates/engine-kv/src/dispatch.rs`.
+too.
 """
 
 from std.math import align_up, ceildiv
@@ -350,8 +350,8 @@ def run_fold_case[
         kv_params,
         PAGE_SIZE,
         MutAnyOrigin,
-        ImmutAnyOrigin,
-        ImmutAnyOrigin,
+        ImmAnyOrigin,
+        ImmAnyOrigin,
         MutAnyOrigin,
     ](
         blocks_tt.as_unsafe_any_origin(),
@@ -600,11 +600,9 @@ def check_short_chunk_host_pins() raises:
     """Pins the short-chunk fold's host-side geometry (H=12, fp8 cache).
 
     The M-tile count and split are the launcher's and the device-graph capture
-    key's; `mach/crates/engine-kv/src/dispatch.rs` mirrors both (see
-    `hip_mla_short_chunk_fold_buckets_track_the_launch_ladder`), so these
-    numbers must also hold there. 12 heads tile at 48 rows (4 tokens), and the
-    launch pads the query rows to a bucket ceiling, so a raw width answers its
-    bucket's count (S=23 is the 32-token bucket, 8 tiles).
+    key's. 12 heads tile at 48 rows (4 tokens), and the launch pads the query
+    rows to a bucket ceiling, so a raw width answers its bucket's count (S=23 is
+    the 32-token bucket, 8 tiles).
     """
     comptime sm_count = 256
     for chunk, tiles in [
@@ -715,24 +713,17 @@ def run_short_chunk_group(ctx: DeviceContext[]) raises:
     # -----------------------------------------------------------
     print("--- Group 6: H=12 short prompt chunks (S in 9..128) ---")
 
+    # The bucket-ceiling widths, one case each. The launch pads S up to 16,
+    # 32, 64 or 128, so those four widths are the four kernels; a width below
+    # its ceiling reuses the same kernel but exercises different runtime
+    # lengths, which drive the SRD row clamp, the causal offset, the stat
+    # writer and the ragged reducer. The padded widths below cover that:
+    # mixed_b2_s9 and the np1 cases pad to 16, mixed_b2_s23 pads to 32, and
+    # b4_ragged_cache and mixed_b2_deadtiles pad to 128.
     run_fold_case[12](
         "h12_chunk_s9_b1_causal_nk32768",
         [32768],
         [9],
-        CausalMask(),
-        ctx,
-    )
-    run_fold_case[12](
-        "h12_chunk_s16_b1_causal_nk32768",
-        [32768],
-        [16],
-        CausalMask(),
-        ctx,
-    )
-    run_fold_case[12](
-        "h12_chunk_s23_b1_causal_nk32768",
-        [32768],
-        [23],
         CausalMask(),
         ctx,
     )
@@ -747,13 +738,6 @@ def run_short_chunk_group(ctx: DeviceContext[]) raises:
         "h12_chunk_s64_b1_causal_nk32768",
         [32768],
         [64],
-        CausalMask(),
-        ctx,
-    )
-    run_fold_case[12](
-        "h12_chunk_s100_b1_causal_nk32768",
-        [32768],
-        [100],
         CausalMask(),
         ctx,
     )
@@ -773,13 +757,6 @@ def run_short_chunk_group(ctx: DeviceContext[]) raises:
         CausalMask(),
         ctx,
     )
-    run_fold_case[12](
-        "h12_chunk_mixed_b2_s128",
-        [32768, 32768],
-        [128, 125],
-        CausalMask(),
-        ctx,
-    )
     # 9 live tokens of 16 slots: tiles 1..3 straddle / follow the live
     # row count (H*9 = 108 rows over 48-row tiles).
     run_fold_case[12](
@@ -790,32 +767,12 @@ def run_short_chunk_group(ctx: DeviceContext[]) raises:
         ctx,
     )
     # Mid-size caches (heuristic np, the reducer's ragged remap over
-    # several M-tiles) and deep ones (np across many partitions).
+    # several M-tiles) and deep ones (np across many partitions, at the
+    # widest bucket and on a mixed batch).
     run_fold_case[12](
         "h12_chunk_s16_b1_causal_nk4096",
         [4096],
         [16],
-        CausalMask(),
-        ctx,
-    )
-    run_fold_case[12](
-        "h12_chunk_s16_b1_causal_nk131072",
-        [131072],
-        [16],
-        CausalMask(),
-        ctx,
-    )
-    run_fold_case[12](
-        "h12_chunk_s128_b1_causal_nk4096",
-        [4096],
-        [128],
-        CausalMask(),
-        ctx,
-    )
-    run_fold_case[12](
-        "h12_chunk_s128_b1_causal_nk131072",
-        [131072],
-        [128],
         CausalMask(),
         ctx,
     )

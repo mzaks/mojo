@@ -71,14 +71,37 @@ struct RaiseContext {
                             const ExprNode *sourceExpr);
 
   /// Records an error propagation terminator for deferred try type unification.
-  void recordRaiseSite(MLValue errorSlot, Operation *terminator,
+  void recordRaiseSite(MLValue errorSlot, LIT::RaiseOp terminator,
                        Operation *sourceOperation, SMLoc sourceLoc);
+
+  /// Returns the type that every deferred error converts to, or null when the
+  /// errors have no such type. At least one error must have been raised.
+  ASTType findUnifiedErrorType(IREmitter &emitter) const;
 
   /// Converts deferred errors to a common slot, optionally constrained to
   /// `requiredErrorType`. When `isSlotRequired`, creates an `Error` slot if
   /// no error was raised and no type was specified.
   MLValue finalizeErrorSlots(IREmitter &emitter, ASTType requiredErrorType = {},
                              bool isSlotRequired = false);
+
+  /// Routes errors convertible to `requiredErrorType` to `handlerIndex`.
+  /// Returns the handler's error slot and whether any raise can reach it.
+  std::pair<MLValue, bool>
+  finalizeErrorSlotsForHandler(IREmitter &emitter, ASTType requiredErrorType,
+                               size_t handlerIndex);
+
+  /// Routes all pending raises to the catch-all handler.
+  void selectCatchAllHandler(size_t handlerIndex);
+
+  /// Routes pending raises to one forwarding handler per error slot, without
+  /// introducing conversions. Returns the slots in handler order.
+  SmallVector<MLValue> selectForwardingHandlers(IREmitter &emitter);
+
+  /// Returns the distinct error types that no handler has consumed.
+  SmallVector<ASTType> getPendingErrorTypes() const;
+
+  /// Drops the raise sites inside `region`, which is about to be erased.
+  void forgetRaiseSitesIn(Region &region);
 
   /// Returns whether this context writes directly to a fixed error slot or
   /// collects all the raised temporaries and processes them at finalization
@@ -100,10 +123,13 @@ private:
 
   struct RaiseSite {
     MLValue errorSlot;
-    Operation *terminator;
+    LIT::RaiseOp terminator;
     Operation *sourceOperation;
     SMLoc sourceLoc;
   };
+
+  /// Routes `sites` to `handlerIndex`.
+  void selectHandler(ArrayRef<RaiseSite> sites, size_t handlerIndex);
 
   Operation *opForRaise;
   SmallVector<MLValue, 2> errorSlots;
@@ -273,6 +299,10 @@ public:
 
   RaiseContext *getRaiseContext() { return raiseContext; }
 
+  // Whether the emitter is only speculatively emitting stuff (the result will
+  // be discarded eventually). E.g, when emitting things like `type_of`.
+  bool isSpeculativeEmitting = false;
+
   /// Return information about the scope we're looking into.
   ASTDecl &getDeclScope() const { return declScope; }
 
@@ -316,15 +346,13 @@ public:
   /// `declScope` supplies the `where` assumptions used to discharge generator
   /// body constraints; `additionalAssumptions` are extra facts to consider
   /// alongside it.
-  static TriBool
-  canZeroCostConvert(ASTType fromType, ASTType toType, SharedState &shared,
-                     ASTDecl &declScope,
-                     ArrayRef<ConstraintAttr> additionalAssumptions = {});
+  static TriBool canZeroCostConvert(ASTType fromType, ASTType toType,
+                                    SharedState &shared, ASTDecl &declScope,
+                                    TypedAttr additionalAssumptions);
 
   /// Same as the above, using this emitter's shared state and scope.
-  TriBool
-  canZeroCostConvert(ASTType fromType, ASTType toType,
-                     ArrayRef<ConstraintAttr> additionalAssumptions = {}) {
+  TriBool canZeroCostConvert(ASTType fromType, ASTType toType,
+                             TypedAttr additionalAssumptions) {
     return canZeroCostConvert(fromType, toType, shared, declScope,
                               additionalAssumptions);
   }
@@ -434,6 +462,12 @@ public:
                     ASTType resultType = {});
   LValue emitLValue(ASTExprAnd<AnyValue> value, ExprDest &dest);
 
+  /// Diagnose attempts to materialize a type object or a value whose type
+  /// contains an origin that cannot exist at runtime, such as a pointer into
+  /// compile-time storage.
+  LogicalResult checkMaterializableValue(ASTExprAnd<PValue> value,
+                                         ExprContext context);
+
   /// Emit a register passable PValue to an SRValue.
   SRValue emitPValueToSRValue(ASTExprAnd<PValue> value, ExprContext context);
 
@@ -449,6 +483,11 @@ public:
   /// returns null if emission fails.
   MRValue emitMRValue(ASTExprAnd<AnyValue> value, ExprContext context,
                       ASTType resultType = {});
+
+  /// Moves an owned memory value into independent storage. Register-passable
+  /// values become SRValues; memory-only values use a synthesized variable.
+  /// Returns null if emission fails.
+  RValue emitIndependentRValue(ASTExprAnd<MRValue> value, ExprContext context);
 
   /// This helper emits the specified value as an MBValue which has
   /// memory-only representation, materializing PValues as needed. This
@@ -533,15 +572,18 @@ public:
   //===--------------------------------------------------------------------===//
   // Parametric closure trait helpers.
 
-  /// Create the universal parametric closure trait, a synthetic trait that
-  /// any fn signature can be adapted to
-  static ASTDecl *createParametricClosureTrait(SharedState &shared);
+  /// Create a universal parametric closure trait for the given `self` argument
+  /// convention, a synthetic trait that any fn signature can be adapted to.
+  static ASTDecl *createParametricClosureTrait(SharedState &shared,
+                                               KGEN::ArgConvention convention);
 
   /// Bind the universal parametric closure trait's parameters to match the
   /// given function signature, returning the resulting concrete `TraitType`.
-  TraitSymbolAttr bindParamsToClosureTraitFromSig(FnTypeGeneratorType sig);
+  TraitSymbolAttr
+  bindParamsToClosureTraitFromSig(FnTypeGeneratorType sig,
+                                  KGEN::ArgConvention convention);
 
-  /// Remove the `_Self` parameter and `mut self` argument that the universal
+  /// Remove the `_Self` parameter and the `self` argument that the universal
   /// parametric closure trait prepends, recovering the closure's own signature.
   /// This is the inverse of `bindParamsToClosureTraitFromSig`.
   static FnTypeGeneratorType
@@ -569,10 +611,11 @@ public:
   /// When `deferralCtx` is non-null and the only obstacle to the conversion is
   /// an unprovable (`unknown`) trait conformance, the conversion is
   /// reported as convertible (and not cached since it's context-dependent).
-  static TriBool classifyImplicitConversion(
-      ASTExprAnd<CValue> value, ASTType requiredType, ASTDecl &declScope,
-      ArrayRef<ConstraintAttr> additionalAssumptions = {},
-      DeferredTypingContext *deferralCtx = nullptr);
+  static TriBool
+  classifyImplicitConversion(ASTExprAnd<CValue> value, ASTType requiredType,
+                             ASTDecl &declScope,
+                             TypedAttr additionalAssumptions,
+                             DeferredTypingContext *deferralCtx = nullptr);
 
   /// The answer from `classifyImplicitConversionWithDetails`:
   /// - A `no`/`unknown` carries why the conversion was rejected. Only the
@@ -586,15 +629,15 @@ public:
   /// reasons.
   static ImplicitConversionResult classifyImplicitConversionWithDetails(
       ASTExprAnd<CValue> value, ASTType requiredType, ASTDecl &declScope,
-      ArrayRef<ConstraintAttr> additionalAssumptions,
-      DeferredTypingContext *deferralCtx);
+      TypedAttr additionalAssumptions, DeferredTypingContext *deferralCtx);
 
   /// Boolean form of `classifyImplicitConversion`, collapsing an undecided
   /// answer the way callers that cannot represent one have always seen it.
-  static bool canImplicitlyConvertToType(
-      ASTExprAnd<CValue> value, ASTType requiredType, ASTDecl &declScope,
-      ArrayRef<ConstraintAttr> additionalAssumptions = {},
-      DeferredTypingContext *deferralCtx = nullptr) {
+  static bool
+  canImplicitlyConvertToType(ASTExprAnd<CValue> value, ASTType requiredType,
+                             ASTDecl &declScope,
+                             TypedAttr additionalAssumptions,
+                             DeferredTypingContext *deferralCtx = nullptr) {
     TriBool verdict = classifyImplicitConversion(
         value, requiredType, declScope, additionalAssumptions, deferralCtx);
     if (verdict.isUnknown())
@@ -605,9 +648,9 @@ public:
   /// This emits an implicit conversion to the specified type if the types
   /// differ, including emitting any implicit constructor calls as well as
   /// implicit promotions like origin conversions.
-  CValue emitImplicitConversionToType(
-      ASTExprAnd<CValue> value, ASTType requiredType, ExprDest &dest,
-      ArrayRef<ConstraintAttr> additionalAssumptions = {});
+  CValue emitImplicitConversionToType(ASTExprAnd<CValue> value,
+                                      ASTType requiredType, ExprDest &dest,
+                                      TypedAttr additionalAssumptions);
 
   /// Emit the specified expression into the specified destination.
   AnyValue emitExpr(const ExprNode *expr, ExprDest &dest);
@@ -654,6 +697,12 @@ public:
   /// value in the specified destination.  This returns an RValue if
   /// there is no consuming dest, otherwise a BValue.
   CValue emitCopyOfValue(ASTExprAnd<CValue> value, ExprDest &dest);
+
+  /// Bring a reference into the default address space as an owned value.
+  /// An owned source requires a trivial move; other sources require an
+  /// implicit trivial copy.
+  RValue emitCopyFromNonDefaultAddressSpace(ASTExprAnd<AnyValue> value,
+                                            ExprContext context);
 
   /// Given a value with a known type, emit a store to the specified LValue.
   /// This returns an borrowed reference to the value after it is done.
@@ -737,6 +786,10 @@ public:
   LogicalResult checkRootOriginsOutliveBlock(TypedAttr origin, Block &block,
                                              const ExprNode *expr);
 
+  /// Returns a variable declared in `block` that an origin in `type` is rooted
+  /// at, or null when `type` names no such origin.
+  VarDeclOp findOriginDeclaredIn(ASTType type, Block &block);
+
   /// Emit a normal return (not a 'raise' return) out of the function, along
   /// with any special logic that goes with it.  `funcDecl` indicates the
   /// function we are returning out of.
@@ -778,8 +831,7 @@ Type maybeRefineTypeWithAssumptions(Type varType, ASTDecl &declScope);
 /// Select the arm of a conditional type (`A if c else B`) that `assumptions`
 /// decide. Returns the original type if it is not a conditional type or the
 /// assumptions do not decide its condition.
-Type maybeRefineCondTypeWithAssumptions(Type type,
-                                        ArrayRef<ConstraintAttr> assumptions);
+Type maybeRefineCondTypeWithAssumptions(Type type, TypedAttr assumptions);
 
 /// Refine a type-valued parameter expression based on where-clause constraints
 /// in the scope. Returns the refined type value if refinement applies,

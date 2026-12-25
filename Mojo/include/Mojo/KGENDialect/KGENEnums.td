@@ -261,17 +261,26 @@ def KGEN_ArgConvention : I32EnumAttr<"ArgConvention",
   /// returning a potentially initialized error value if the function throws.
   I32EnumAttrCase<"ByRefError", 9, "byref_error">,
 
-  /// These are used for a variadic pack argument like `def x(*args: *Ts)`
-  /// after LowerLIT, which uses them in place of the pack's own convention.
-  /// The argument is a pointer to a parameter pack that is read but not
-  /// mutated. Each element of the pack is the address of an argument of the
-  /// caller, passed as `imm_mem`, `mut` or `owned_in_mem`. This is also true
-  /// when that argument is a pointer: the element is then a pointer to that
-  /// pointer. LowerArgConventions splits the pack into its elements, so these
-  /// conventions do not occur after it.
+  /// These are used for a variadic pack argument like `def x(*args: *Ts)`.
+  /// Each element of the pack is the address of an argument of the caller,
+  /// passed as `imm_mem`, `mut` or `owned_in_mem`, respectively.
+  ///
+  /// Before LowerLIT, the MLIR type is a LIT::RefType to a `VariadicPack`. The
+  /// pack is read but not mutated, except with `pack_owned_in_mem`: the callee
+  /// then owns the pack and destroys it, as with `owned_in_mem`. After
+  /// LowerLIT, the MLIR type is a pointer to a parameter pack that is read but
+  /// not mutated. LowerArgConventions splits the pack into its elements, so
+  /// these conventions do not occur after it.
   I32EnumAttrCase<"PackImmMem", 10, "pack_imm_mem">,
   I32EnumAttrCase<"PackMut", 11, "pack_mut">,
   I32EnumAttrCase<"PackOwnedMem", 12, "pack_owned_in_mem">,
+
+  // A special convention that ONLY exists in a partially resolved fn
+  // type.
+  I32EnumAttrCase<"Unresolved", 13, "unresolved">,
+
+  /// A deinit argument whose owned value is passed directly.
+  I32EnumAttrCase<"DeinitReg", 14, "deinit_in_reg">
 ]> {
   let cppNamespace = "M::KGEN";
 }
@@ -291,6 +300,10 @@ def KGEN_FnEffectsImpl : I16BitEnumAttr<"FnEffects", "Function effects", [
   /// Lowering must apply platform C ABI coercion (via CABIInfo) rather than
   /// the default Mojo calling convention.
   I16BitEnumAttrCaseBit<"CABI", 9, "cabi">,
+  /// The effects of this function are not known yet. This is only valid in
+  /// the signature of a partially typed lambda expression, before its body is
+  /// checked.
+  I16BitEnumAttrCaseBit<"Unresolved", 10, "unresolved">,
 ]> {
   let cppNamespace = "M::KGEN::impl";
   let genSpecializedAttr = 0;
@@ -383,6 +396,19 @@ def KGEN_SugarKind : I32EnumAttr<"SugarKind",
 
   /// This is an expansion of an alias reference "x" or "A.x".
   I32EnumAttrCase<"Alias", 3, "alias">,
+]> {
+  let cppNamespace = "M::KGEN";
+  let genSpecializedAttr = 0;
+}
+
+//===----------------------------------------------------------------------===//
+// PropositionChainKind
+//===----------------------------------------------------------------------===//
+
+def KGEN_PropositionChainKind : I32EnumAttr<"PropositionChainKind",
+    "How a proposition chain joins its operands", [
+  I32EnumAttrCase<"And", 0, "and">,
+  I32EnumAttrCase<"Or", 1, "or">,
 ]> {
   let cppNamespace = "M::KGEN";
   let genSpecializedAttr = 0;

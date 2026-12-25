@@ -25,7 +25,7 @@ def strided_load_kernel[
     ptr_origin: ImmOrigin,
 ](
     output: MutPointer[SIMD[dtype, width], output_origin],
-    ptr: ImmPointer[Scalar[dtype], ptr_origin, address_space=.GENERIC],
+    ptr: ImmPointer[Scalar[dtype], ptr_origin, address_space=.generic],
     stride: Int,
 ):
     output[] = strided_load[width](ptr, stride)
@@ -37,10 +37,10 @@ def test_strided_load() raises:
         in _compile_code[
             strided_load_kernel[
                 width=4,
-                output_origin=MutUntrackedOrigin,
-                ptr_origin=ImmUntrackedOrigin,
+                output_origin=MutUnsafeUntrackedOrigin,
+                ptr_origin=ImmUnsafeUntrackedOrigin,
             ],
-            emission_kind="llvm",
+            emission_kind=.llvm,
         ]()
     )
 

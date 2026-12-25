@@ -84,11 +84,11 @@ def publish_smoke_kernel[
     # Static shared scratch, identically offset in every CTA — `mapa` rebases it
     # onto a peer's window.
     var smem = unsafe_stack_allocation[
-        W, DType.uint32, address_space=.SHARED, alignment=16
+        W, DType.uint32, address_space=.shared, alignment=16
     ]()
     # The publish mbarrier (one SharedMemBarrier = one 8-byte slot).
     var mbar = unsafe_stack_allocation[
-        1, DType.int64, address_space=.SHARED, alignment=8
+        1, DType.int64, address_space=.shared, alignment=8
     ]().unsafe_bitcast[SharedMemBarrier]()
 
     var me = block_rank_in_cluster()
@@ -106,7 +106,9 @@ def publish_smoke_kernel[
     # Each CTA writes its own rank-distinct pattern.
     if tid == 0:
         comptime for i in range(W):
-            smem[i] = UInt32(BASE) + me * UInt32(RANK_STRIDE) + UInt32(i)
+            smem.unsafe_offset(i)[] = (
+                UInt32(BASE) + me * UInt32(RANK_STRIDE) + UInt32(i)
+            )
 
     cluster_sync()
 
@@ -132,7 +134,7 @@ def publish_smoke_kernel[
             comptime for r in range(P):
                 var v = load_cluster_smem[.uint32, W](smem, UInt32(r))
                 comptime for w in range(W):
-                    output[(me_i * P + r) * W + w] = v[w]
+                    output.unsafe_offset((me_i * P + r) * W + w)[] = v[w]
 
     # ALL warps (0-15) reach the terminal keep-alive sync. Warps 8-15 arrive
     # here without having touched the publish mbarrier; a deadlock would mean

@@ -90,9 +90,9 @@ comptime _I32Ptr = MutPointer[Scalar[DType.int32], MutAnyOrigin]
 struct NVFP4PrefillWorkspaceView(TrivialRegisterPassable):
     """Borrows conversion storage; its owner must outlive every graph replay."""
 
-    var fp8: MutPointer[Scalar[DType.float8_e4m3fn], MutUntrackedOrigin]
-    var page_slots: MutPointer[UInt32, MutUntrackedOrigin]
-    var indices: MutPointer[Int32, MutUntrackedOrigin]
+    var fp8: MutPointer[Scalar[DType.float8_e4m3fn], MutUnsafeUntrackedOrigin]
+    var page_slots: MutPointer[UInt32, MutUnsafeUntrackedOrigin]
+    var indices: MutPointer[Int32, MutUnsafeUntrackedOrigin]
     var fp8_capacity: Int
     var page_slots_capacity: Int
     var indices_capacity: Int
@@ -118,11 +118,15 @@ struct NVFP4PrefillWorkspace(Movable):
 
     def view(mut self) -> NVFP4PrefillWorkspaceView:
         return NVFP4PrefillWorkspaceView(
-            self.fp8.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
-            self.page_slots.unsafe_ptr().unsafe_origin_cast[
-                MutUntrackedOrigin
+            self.fp8.unsafe_ptr().unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
             ](),
-            self.indices.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+            self.page_slots.unsafe_ptr().unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ](),
+            self.indices.unsafe_ptr().unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ](),
             len(self.fp8),
             len(self.page_slots),
             len(self.indices),
@@ -134,9 +138,9 @@ def nvfp4_prefill_workspace[
     //,
     config: MLASparseConfig,
 ](
-    q: TileTensor[address_space=.GENERIC, ...],
+    q: TileTensor[address_space=.generic, ...],
     kv_cache: cache_t,
-    input_row_offsets: TileTensor[.uint32, address_space=.GENERIC, ...],
+    input_row_offsets: TileTensor[.uint32, address_space=.generic, ...],
     ctx: DeviceContext,
 ) raises -> NVFP4PrefillWorkspace:
     """Allocates conversion storage before capturing a helper invocation."""
@@ -202,7 +206,7 @@ def _convert_row(
         width=8, alignment=8
     ]()
     var scale = bitcast[DType.float8_e4m3fn, 1](
-        SIMD[DType.uint8, 1](scale_row[lane])
+        SIMD[DType.uint8, 1](scale_row.unsafe_offset(lane)[])
     ).cast[DType.float32]()[0]
     fp8_row.unsafe_offset(lane * 16).unsafe_bitcast[
         Scalar[DType.uint32]
@@ -233,7 +237,8 @@ def _convert_pages_kernel[
 
     with PDL():
         var context = cache.cache_length(b) + Int(
-            input_row_offsets[b + 1] - input_row_offsets[b]
+            input_row_offsets.unsafe_offset(b + 1)[]
+            - input_row_offsets.unsafe_offset(b)[]
         )
         if page * page_size >= context:
             return
@@ -243,7 +248,7 @@ def _convert_pages_kernel[
         if thread_idx.x == 0:
             # `get_tma_row(page_size)` is the distance between blocks in rows.
             var block_rows = Int(cache.get_tma_row(Int32(page_size)))
-            page_slots[value_base // block_rows] = UInt32(slot)
+            page_slots.unsafe_offset(value_base // block_rows)[] = UInt32(slot)
         var values = cache.blocks_raw_ptr().unsafe_bitcast[
             Scalar[DType.uint8]
         ]()
@@ -297,13 +302,15 @@ def _remap_kernel[
             else:
                 comptime for j in range(_REMAP_WIDTH):
                     if slot + j < Int(top_k):
-                        rows[j] = indices[tok * Int(src_stride) + slot + j]
+                        rows[j] = indices.unsafe_offset(
+                            tok * Int(src_stride) + slot + j
+                        )[]
             comptime for j in range(_REMAP_WIDTH):
                 var row = Int(rows[j])
                 if row >= 0:
                     var block, offset = divmod(row, page_size)
                     if block < Int(num_blocks):
-                        var page = page_slots[block]
+                        var page = page_slots.unsafe_offset(block)[]
                         if page != _NO_PAGE:
                             out[j] = Int32(Int(page) * page_size + offset)
         dense.unsafe_offset(i).unsafe_store[alignment=16](out)
@@ -318,13 +325,13 @@ def mla_prefill_sparse_nvfp4_via_fp8[
     q_depth: Int,
     causal: Bool = False,
 ](
-    output: TileTensor[mut=True, address_space=.GENERIC, ...],
-    q: TileTensor[address_space=.GENERIC, ...],
+    output: TileTensor[mut=True, address_space=.generic, ...],
+    q: TileTensor[address_space=.generic, ...],
     kv_cache: cache_t,
     indices: _I32Ptr,
     indices_stride: Int,
-    topk_lengths: TileTensor[.uint32, address_space=.GENERIC, ...],
-    input_row_offsets: TileTensor[.uint32, address_space=.GENERIC, ...],
+    topk_lengths: TileTensor[.uint32, address_space=.generic, ...],
+    input_row_offsets: TileTensor[.uint32, address_space=.generic, ...],
     attn_sink_ptr: SinkType,
     scale: Float32,
     ctx: DeviceContext,
@@ -373,7 +380,7 @@ def mla_prefill_sparse_nvfp4_via_fp8[
 
     var buffers: NVFP4PrefillWorkspaceView
     var owned_workspace = Optional[NVFP4PrefillWorkspace](None)
-    if case .Some(supplied) = workspace:
+    if case .some(supplied) = workspace:
         buffers = supplied
     else:
         var owned = NVFP4PrefillWorkspace(
@@ -398,28 +405,25 @@ def mla_prefill_sparse_nvfp4_via_fp8[
     var dense_indices = buffers.indices.as_unsafe_any_origin()
     var fp8_bytes = fp8_ptr.unsafe_bitcast[Scalar[DType.uint8]]()
     var page_slots = buffers.page_slots.as_unsafe_any_origin()
-    var row_offsets = input_row_offsets.ptr.unsafe_mut_cast[
-        True
-    ]().as_unsafe_any_origin()
+    var row_offsets = (
+        input_row_offsets.unsafe_ptr()
+        .unsafe_mut_cast[True]()
+        .as_unsafe_any_origin()
+    )
     ctx.enqueue_function[_convert_pages_kernel[cache_t]](
-        GridBlockAttributeLaunchConfig(
-            grid_dim=num_pages,
-            block_dim=block_threads,
-            attributes=pdl_launch_attributes(PDLLevel.ON),
-        ),
         kv_cache,
         row_offsets,
         fp8_bytes,
         page_slots,
         Int32(pages_per_seq),
-    )
-    var remap_threads = num_tokens * dense_stride // _REMAP_WIDTH
-    ctx.enqueue_function[_remap_kernel[page_size]](
-        GridBlockAttributeLaunchConfig(
-            grid_dim=ceildiv(remap_threads, block_threads),
+        execution_config=GridBlockAttributeLaunchConfig(
+            grid_dim=num_pages,
             block_dim=block_threads,
             attributes=pdl_launch_attributes(PDLLevel.ON),
         ),
+    )
+    var remap_threads = num_tokens * dense_stride // _REMAP_WIDTH
+    ctx.enqueue_function[_remap_kernel[page_size]](
         indices,
         dense_indices,
         page_slots,
@@ -428,6 +432,11 @@ def mla_prefill_sparse_nvfp4_via_fp8[
         Int32(dense_stride),
         Int32(num_tokens),
         Int32(num_blocks),
+        execution_config=GridBlockAttributeLaunchConfig(
+            grid_dim=ceildiv(remap_threads, block_threads),
+            block_dim=block_threads,
+            attributes=pdl_launch_attributes(PDLLevel.ON),
+        ),
     )
 
     # The FP8 kernel addresses rows through the indices alone, so the scratch
@@ -444,7 +453,7 @@ def mla_prefill_sparse_nvfp4_via_fp8[
             Idx[_FP8_ROW_BYTES],
         ),
     )
-    var lengths_ptr = kv_cache.cache_lengths_nd().ptr
+    var lengths_ptr = kv_cache.cache_lengths_nd().unsafe_ptr()
     comptime ScratchCollection = PagedKVCacheCollection[
         DType.float8_e4m3fn,
         KVCacheStaticParams(num_heads=1, head_size=_FP8_ROW_BYTES, is_mla=True),
@@ -452,7 +461,7 @@ def mla_prefill_sparse_nvfp4_via_fp8[
         type_of(scratch_blocks).origin,
         type_of(lengths_ptr).origin,
         type_of(lengths_ptr).origin,
-        MutUntrackedOrigin,
+        MutUnsafeUntrackedOrigin,
     ]
     var scratch = ScratchCollection(
         rebind[ScratchCollection.blocks_tt_type](scratch_blocks),

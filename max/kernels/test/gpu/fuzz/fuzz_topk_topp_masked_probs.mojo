@@ -53,6 +53,7 @@ from std.sys.defines import get_defined_int
 
 from max.gpu.host import DeviceContext
 from std.utils.numerics import isfinite
+from algorithm.bisect import bisect_left
 from layout import TileTensor, row_major
 from nn.sampling import topk_topp_masked_probs
 
@@ -159,14 +160,10 @@ def _above(
     `sorted_e` is descending and `prefix[i]` holds the mass of its first
     `i + 1` entries, so both come from one binary search.
     """
-    var lo = 0
-    var hi = len(sorted_e)
-    while lo < hi:
-        var mid = (lo + hi) // 2
-        if sorted_e[mid] > threshold:
-            lo = mid + 1
-        else:
-            hi = mid
+    var lo = bisect_left(
+        len(sorted_e),
+        lambda i {sorted_e, threshold}: (sorted_e[i] > threshold),
+    )
     return Tuple[Int, Float64](lo, prefix[lo - 1] if lo > 0 else 0.0)
 
 
@@ -209,7 +206,7 @@ def _check_row(
         prefix.append(acc)
 
     # The kernel's own selection: kept = nonzero output.
-    var min_kept = Float64.MAX_FINITE
+    var min_kept = Float64.max_finite
     var max_zeroed = Float64(-1)
     var kept_mass = Float64(0)
     var n_kept = 0

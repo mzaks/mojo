@@ -15,8 +15,10 @@
 #include "Mojo/Compiler/KGENCompiler.h"
 #include "Mojo/Compiler/ObjectCompiler.h"
 #include "Mojo/KGENDialect/KGENAttrs.h"
+#include "Mojo/KGENDialect/KGENDialect.h"
 #include "Mojo/LITDialect/LITOps.h"
 #include "Mojo/MojoParser/EntryPoint.h"
+#include "Mojo/MojoParser/ParserStats.h"
 #include "Mojo/Support/Configuration.h"
 #include "Mojo/ToolCommon/ElaborationStats.h"
 #include "Mojo/ToolCommon/FrontendOptions.h"
@@ -368,6 +370,32 @@ void M::ElaborationStatsReport::finish() {
   KGEN::writeElaborationStatsJSON(sink->beginMember("elaboration"), parts);
 }
 
+void M::ParserStatsReport::configure(const CompilationOptions &options,
+                                     TimingReportSink &reportSink) {
+  if (!options.parserStats)
+    return;
+  enabled = true;
+  sink = &reportSink;
+  LIT::enableParserStats();
+}
+
+void M::ParserStatsReport::finish() {
+  if (!enabled)
+    return;
+  enabled = false;
+
+  llvm::SmallVector<LIT::ParserStatsPart> parts = LIT::takeParserStats();
+  if (!sink->isJSON()) {
+    for (const LIT::ParserStatsPart &part : parts) {
+      printTimingReportTitle(
+          "Parser statistics (--parser-stats): " + part.label, sink->stream());
+      LIT::printParserStats(sink->stream(), part);
+    }
+    return;
+  }
+  LIT::writeParserStatsJSON(sink->beginMember("parser"), parts);
+}
+
 ErrorOr<OwningOpRef<ModuleOp>> M::invokeMojoParser(
     const State &state, const DriverOptions &driverOptions, bool tagEnvironment,
     KGEN::CompilationOptions &compilationOptions,
@@ -393,6 +421,9 @@ ErrorOr<OwningOpRef<ModuleOp>> M::invokeMojoParser(
   registerAllKGENDialects(registry);
   ctx->appendDialectRegistry(registry);
   configureKGENContext(ctx);
+  // Before the parse, which builds parameter use-def graphs.
+  ctx->getOrLoadDialect<KGENDialect>()->setRunParameterVerifier(
+      compilationOptions.runParameterVerifier);
 
   // Parse the input Mojo file into an MLIR module.
   std::unique_ptr<AutoFixItHandler> fixItHandler;

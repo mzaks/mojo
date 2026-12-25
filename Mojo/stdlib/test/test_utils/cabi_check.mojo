@@ -30,6 +30,7 @@ fields a `std.testing._ffi.CField` annotation that names a different C field
 or the field's C type.
 """
 
+from std.builtin.rebind import downcast
 from std.ffi import external_call
 from std.reflection.type_info import _unqualified_type_name
 from std.sys import align_of, size_of
@@ -92,7 +93,14 @@ comptime _MACROS: StaticString = """\
                  #name " does not fit in " #type);                            \\
   int64_t mojo_check_cabi_const_##name(void) {                                \\
     return (int64_t)(type)(name);                                             \\
-  }"""
+  }
+
+// `is_signed` is 1 when the mirror is a signed integer and 0 when it's an
+// unsigned one. Signedness doesn't change a type's size or alignment, so only
+// this check catches a mirror of the wrong signedness.
+#define MOJO_CHECK_CABI_SIGNEDNESS(type, is_signed)                           \\
+  _Static_assert((((type)-1) < 0) == (is_signed),                             \\
+                 #type " does not have the mirror's signedness");"""
 
 
 def preamble(headers: ImmSpan[StaticString, _]) -> String:
@@ -126,7 +134,7 @@ __extension SIMD(_SIMDMarker):
 trait _ArrayMarker:
     """Marks `Array[T, length]`, exposing its generic parameters."""
 
-    comptime _cabi_element_type: AnyType
+    comptime _CABIElementType: AnyType
     comptime _cabi_length: Int
 
 
@@ -175,17 +183,17 @@ def _c_field_decl[T: AnyType]() raises -> Optional[String]:
         # Enable field-type checks for 8-bit types
         comptime if T == UInt8 or T == Int8:
             return None
-        __guard case .Some(scalar_name) = _c_scalar_name[T]() else:
+        guard case .some(scalar_name) = _c_scalar_name[T]() else:
             raise Error(t"unexpected SIMD type: {TName}")
         return String(t"{scalar_name} *ptr")
 
     comptime if conforms_to(T, _ArrayMarker):
-        comptime ElementType = T._cabi_element_type
+        comptime ElementType = T._CABIElementType
         # TODO(https://github.com/modular/modular/issues/7262)
         # Enable field-type checks for 8-bit types
         comptime if ElementType == UInt8 or ElementType == Int8:
             return None
-        __guard case .Some(scalar_name) = _c_scalar_name[ElementType]() else:
+        guard case .some(scalar_name) = _c_scalar_name[ElementType]() else:
             raise Error(t"unsupported array type: {TName}")
         return String(t"{scalar_name} (*ptr)[{T._cabi_length}]")
 
@@ -228,8 +236,12 @@ def _c_field_name[T: AnyType, index: Int]() -> String:
 def struct_checks[T: AnyType]() raises -> String:
     """Returns the reporters for a struct and all of its fields.
 
+    A bare mirror is named verbatim after its C counterpart and spelled
+    `struct <name>` in C. An `AbiTypedefLike` entry supplies its own C name,
+    spelled as is, which covers a struct C only declares through a typedef.
+
     Parameters:
-        T: The Mojo mirror struct.
+        T: The Mojo mirror struct, or an `AbiTypedefLike` entry for one.
 
     Returns:
         One `MOJO_CHECK_CABI_LAYOUT` line, one `MOJO_CHECK_CABI_FIELD` line
@@ -257,7 +269,7 @@ def struct_checks[T: AnyType]() raises -> String:
         )
         var c_type = _cfield_of[T, i]().c_type
         match c_type:
-            case .default:
+            case .default():
                 out += _implied_type_check[types[i]](name, field)
             case _:
                 out += String(
@@ -279,14 +291,14 @@ def _c_type_decl(c_type: CType) raises -> String:
         array type.
 
     Raises:
-        If `c_type` is `.default`, which spells no type.
+        If `c_type` is `.default()`, which spells no type.
     """
     match c_type:
         case .type(name):
             return String(t"{name} *ptr")
         case .array(name, count):
             return String(t"{name} (*ptr)[{count}]")
-        case .default:
+        case .default():
             raise Error("CType.default spells no C type")
 
 
@@ -306,7 +318,7 @@ def _implied_type_check[
                 t" {field})"
             )
         case _:
-            __guard case .Some(decl) = _c_field_decl[FieldType]() else:
+            guard case .some(decl) = _c_field_decl[FieldType]() else:
                 return String()
             return String(
                 t"\nMOJO_CHECK_CABI_FIELD_TYPE({name}, struct {name},"
@@ -327,6 +339,9 @@ trait AbiTypedefLike:
 struct AbiTypedef[c_name: StaticString, T: AnyType](AbiTypedefLike):
     """A C type alias to check, as a `TypeList` entry.
 
+    The C name can also be a built-in type of several words, such as
+    `unsigned long`.
+
     Parameters:
         c_name: The alias's name as spelled in C.
         T: The Mojo mirror of the alias.
@@ -339,17 +354,40 @@ struct AbiTypedef[c_name: StaticString, T: AnyType](AbiTypedefLike):
     """The Mojo mirror of the alias."""
 
 
+def _c_identifier(c_name: StaticString) -> String:
+    """Returns a C type's name as one identifier, for the reporters' names:
+    `unsigned long` becomes `unsigned_long`."""
+    return String(c_name).replace(" ", "_")
+
+
+def _is_signed_integer[T: AnyType]() -> Optional[Bool]:
+    """Returns whether `T` is a signed integer type, or None if it isn't an
+    integer type."""
+    comptime if T == Int or T == Int8 or T == Int16 or T == Int32 or T == Int64:
+        return True
+    elif T == UInt or T == UInt8 or T == UInt16 or T == UInt32 or T == UInt64:
+        return False
+    else:
+        return None
+
+
 def typedef_checks[T: AbiTypedefLike]() -> String:
-    """Returns the size and alignment reporters for a C type alias.
+    """Returns the size, alignment, and signedness checks for a C type alias.
 
     Parameters:
         T: The typedef to report.
 
     Returns:
-        The alias's `MOJO_CHECK_CABI_LAYOUT` line.
+        The alias's `MOJO_CHECK_CABI_LAYOUT` line, and for an integer mirror a
+        `MOJO_CHECK_CABI_SIGNEDNESS` line, which fails the C build when the C
+        type's signedness differs from the mirror's.
     """
     comptime name = T.name
-    return String(t"MOJO_CHECK_CABI_LAYOUT({name}, {name})")
+    comptime ident = _c_identifier(name)
+    var out = String(t"MOJO_CHECK_CABI_LAYOUT({ident}, {name})")
+    comptime if case .some(is_signed) = _is_signed_integer[T.Type]():
+        out += String(t"\nMOJO_CHECK_CABI_SIGNEDNESS({name}, {Int(is_signed)})")
+    return out^
 
 
 def constant_checks(constant: AbiConstant) -> String:
@@ -376,7 +414,8 @@ def emit_cabi_checks_for(
     Args:
         includes: The headers that declare the C side, each spelled as it
             is included (for example `<netinet/in.h>`).
-        structs: The struct mirrors to check.
+        structs: The struct mirrors to check, bare or as `AbiTypedefLike`
+            entries.
         typedefs: The type aliases to check.
         constants: The constants to check.
 
@@ -429,7 +468,7 @@ struct AbiConstant(TrivialRegisterPassable):
         """
         self.name = name
         self.value = value.cast[.int64]()
-        comptime if case .Some(c_type) = _c_scalar_name[Scalar[dtype]]():
+        comptime if case .some(c_type) = _c_scalar_name[Scalar[dtype]]():
             self.c_type = c_type
         else:
             comptime assert (
@@ -478,7 +517,7 @@ def assert_cabi_layout[T: AbiTypedefLike]() raises:
     Raises:
         When the size or alignment differs.
     """
-    assert_cabi_layout[T.name, T.Type]()
+    assert_cabi_layout[_c_identifier(T.name), T.Type]()
 
 
 def assert_cabi_struct[T: AnyType]() raises:
@@ -512,7 +551,7 @@ def assert_cabi_struct[T: AnyType]() raises:
     per-field checks, and a `CField` annotation can rename a C field.
 
     Parameters:
-        T: The Mojo mirror struct.
+        T: The Mojo mirror struct, or an `AbiTypedefLike` entry for one.
 
     Raises:
         When the size, alignment, or any field's offset or size differs.
@@ -544,7 +583,8 @@ def assert_cabi_checks_for[
     are the ones that function generates for the same declarations.
 
     Parameters:
-        structs: The struct mirrors to check.
+        structs: The struct mirrors to check, bare or as `AbiTypedefLike`
+            entries.
         typedefs: The type aliases to check.
         constants: The constants to check.
 

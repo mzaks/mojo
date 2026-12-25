@@ -517,6 +517,14 @@ def LowerPOPToLLVM : Pass<"lower-pop-to-llvm"> {
   }];
 
   let dependentDialects = ["::mlir::LLVM::LLVMDialect"];
+
+  let options = [
+    Option<"inlinePrecompiledMLIR", "inline-precompiled-mlir", "bool",
+           /*default=*/"true",
+           "Mark the precompiled conversion snippets (e.g. fp8 -> f32) "
+           "`always_inline`, so LLVM folds them into the caller instead of "
+           "leaving an out-of-line call.">,
+  ];
 }
 
 //===----------------------------------------------------------------------===//
@@ -543,6 +551,39 @@ def UpdateMaterialization : Pass<"update-materialization"> {
   }];
 
   let dependentDialects = ["POP::POPDialect", "mlir::index::IndexDialect"];
+}
+
+//===----------------------------------------------------------------------===//
+// LowerVarAllocs
+//===----------------------------------------------------------------------===//
+
+def LowerVarAllocs : Pass<"lower-var-allocs"> {
+  let summary = "Give variables outside the default address space storage.";
+  let description = [{
+    Rewrites each `pop.var_alloc` op into storage for its address space.
+
+    A variable whose parametric address space resolves to the default address
+    space gets a default stack slot on every target.
+
+    A target with shared memory gives a variable in its stack address space a
+    default stack slot cast to that address space, and a variable in its shared
+    memory address space a shared-memory global variable. It diagnoses any
+    other address space.
+
+    A target without shared memory, such as the host, gives every variable a
+    stack slot in its address space.
+  }];
+
+  let options = [
+    Option<"sharedAddressSpace", "shared-address-space", "int64_t", "-1",
+           "The target's shared memory address space, or -1 if it has no "
+           "shared memory.">,
+    Option<"stackAddressSpace", "stack-address-space", "int64_t", "-1",
+           "The address space the target requires for stack slots, or -1 if "
+           "it does not constrain it.">,
+  ];
+
+  let dependentDialects = ["POP::POPDialect"];
 }
 
 //===----------------------------------------------------------------------===//
@@ -591,6 +632,14 @@ def LowerGlobalPOPToLLVM : Pass<"lower-global-pop-to-llvm", "ModuleOp"> {
   }];
 
   let dependentDialects = ["::mlir::LLVM::LLVMDialect"];
+
+  let options = [
+    Option<"inlinePrecompiledMLIR", "inline-precompiled-mlir", "bool",
+           /*default=*/"true",
+           "Mark the precompiled conversion snippets `always_inline`, so "
+           "LLVM folds them into the caller instead of leaving an "
+           "out-of-line call.">,
+  ];
 }
 
 //===----------------------------------------------------------------------===//
@@ -937,7 +986,9 @@ def Mem2Reg : Pass<"mem-2-reg"> {
     The `mem-2-reg` pass does memory elision over POP dialect operations by
     promoting values that live in stack memory, denoted by
     `pop.stack_allocation`, to register values, when all uses of the value by
-    loads and stores are visible.
+    loads and stores are visible. A `pop.memcpy` covering the whole allocation
+    counts as one of those: it is the load at its source end and the store at
+    its destination end.
 
     This pass can run both before and after elaboration, but it can only analyze
     stack allocations with concrete sizes, and it can only run before
@@ -1124,6 +1175,118 @@ def DecomposeFunctionArguments
 }
 
 //===----------------------------------------------------------------------===//
+// MemoryCopyOptimizer
+//===----------------------------------------------------------------------===//
+
+def MemoryCopyOptimizer : Pass<"memory-copy-optimizer"> {
+  let summary = "Coalesce element-wise copies into `pop.memcpy`";
+  let description = [{
+    Copying an aggregate a field at a time leaves one `pop.load`/`pop.store`
+    pair per element. LLVM does not fold such a run back into a `llvm.memcpy`,
+    so every later pass pays for IR proportional to the element count.
+
+    This pass walks each block and coalesces a run of pairs that copies a
+    contiguous byte range out of one stack allocation into a contiguous byte
+    range of another. With `min-memcpy-size=8`:
+
+    ```mlir
+    %0 = pop.load %src[0] ; pop.store %0, %dst[0]
+    %1 = pop.load %src[1] ; pop.store %1, %dst[1]
+    ```
+
+    Becomes
+
+    ```mlir
+    pop.memcpy %dst, %src, 8
+    ```
+
+    `pop.memcpy` is a copy rather than a move, so its two ranges must not
+    overlap: both addresses must resolve to objects this pass can tell apart.
+    Two `pop.stack_allocation`s are distinct when they are different
+    operations and two globals when they carry different names, and a local
+    allocation is distinct from a global and from a pointer the caller passed
+    in. Two arguments may be the same pointer, and an argument may be a
+    global's address, so neither pair qualifies.
+
+    Between the pairs of a run, nothing may disturb either range. An
+    operation with no memory effect cannot, nor can an access to an object
+    distinct from both, nor can any operation at all while neither address
+    has escaped the pointers this pass walked. An operation with regions is
+    judged together with everything those regions run, and it ends the run
+    when control can leave it for somewhere other than the next operation.
+
+    An atomic access ends the run whatever it addresses, because it orders
+    this thread's writes against another thread's, including writes to
+    objects this pass does not resolve.
+
+    A run also ends at anything `pop.memcpy` cannot promise: a volatile or
+    non-temporal access, or a loaded value that a second operation uses.
+  }];
+
+  let statistics = [
+    Statistic<"numMemcpys", "num-memcpys",
+              "the number of copy runs rewritten as `pop.memcpy`">,
+    Statistic<"numFoldedSlices", "num-folded-slices",
+              "the number of load/store pairs and copies those rewrites "
+              "replaced">,
+  ];
+
+  let options = [
+    Option<"minMemcpySize", "min-memcpy-size", "unsigned", "128",
+           "The minimum number of bytes a run must copy to be rewritten. "
+           "Below this a copy costs more downstream than the accesses it "
+           "replaces: the allocations it keeps alive are ones later passes "
+           "would otherwise have taken apart.">,
+  ];
+}
+
+//===----------------------------------------------------------------------===//
+// Common subexpression elimination
+//===----------------------------------------------------------------------===//
+
+def CSE : Pass<"kgen-cse", "KGEN::FuncOp"> {
+  let summary = "Eliminate common subexpressions and forward a stored value "
+                "to the load that reads it back";
+  let description = [{
+    The pass runs upstream common subexpression elimination, which keeps one
+    of several equal pure operations and erases the dead ones. Before that, it
+    forwards a stored value: a `pop.load` that reads back what a `pop.store`
+    wrote takes the stored value, and the load goes away. The elimination then
+    sees the users of the load with equal operands.
+
+    ```mlir
+    pop.store %v, %a : !kgen.pointer<struct<(i64, i64)>>
+    pop.store %v, %b : !kgen.pointer<struct<(i64, i64)>>
+    %w = pop.load %a : !kgen.pointer<struct<(i64, i64)>>
+    pop.store %w, %c : !kgen.pointer<struct<(i64, i64)>>
+    ```
+
+    Becomes
+
+    ```mlir
+    pop.store %v, %a : !kgen.pointer<struct<(i64, i64)>>
+    pop.store %v, %b : !kgen.pointer<struct<(i64, i64)>>
+    pop.store %v, %c : !kgen.pointer<struct<(i64, i64)>>
+    ```
+
+    The pass looks for the store in the block of the load, and it stops at an
+    atomic, volatile or non-temporal access.
+  }];
+
+  let statistics = [
+    Statistic<"numForwarded", "num-forwarded",
+              "the number of loads replaced by a stored value">,
+  ];
+
+  let options = [
+    Option<"walkBudget", "walk-budget", "unsigned", "4096",
+           "The most operations one load walks back over, nested ones "
+           "included. The walk is per load, so an unbounded one costs more "
+           "on a large block than the accesses it removes.">,
+  ];
+}
+
+//===----------------------------------------------------------------------===//
 // SROA
 //===----------------------------------------------------------------------===//
 
@@ -1200,6 +1363,61 @@ def SynthesizeDebugInfo : Pass<"synth-debuginfo", "ModuleOp"> {
            "llvm::cl::values(clEnumValN(llvm::dwarf::DW_LANG_C, \"C\", \"C language.\"),"
            "clEnumValN(llvm::dwarf::DW_LANG_Mojo, \"Mojo\", \"Mojo language\"))">,
   ];
+}
+
+//===----------------------------------------------------------------------===//
+// RotateLoops
+//===----------------------------------------------------------------------===//
+
+def RotateLoops: Pass<"rotate-loops", "KGEN::FuncOp"> {
+  let summary = "move a loop's exiting test to the top of its body.";
+  let description = [{
+    Rotating a loop means moving its exiting test to the top of the body, so
+    that the test decides whether to run an iteration before any of that
+    iteration runs, instead of part way through it.
+
+    This is a canonicalization rather than an optimization: every op runs
+    exactly as many times as it did before. What it buys is one shape for
+    every loop, which `raise-for-loops` needs. An `hlcf.for` evaluates its
+    bound before the body, so raising a loop whose test follows part of its
+    body gives one iteration too few; without rotation, each shape an
+    `hlcf.loop` can take would need its own check that raising it is correct.
+
+    The ops that were ahead of the test are duplicated: one copy runs before
+    the loop, ahead of the first test, and one at the end of the body, ahead
+    of the next. What the copies define is carried from one iteration to the
+    next.
+
+    ```mlir
+    // Before: the store runs for %i = %n down to 0, one more time than the
+    // ops behind the test.
+    hlcf.loop (%i = %n : index) {
+      pop.store %i, %p : !kgen.pointer<index>
+      %c = index.cmp eq(%i, %idx0)
+      hlcf.if %c { hlcf.break } else { hlcf.yield }
+      %next = index.sub %i, %idx1
+      hlcf.continue %next : index
+    }
+
+    // After: the test leads, and the store still runs that many times.
+    pop.store %n, %p : !kgen.pointer<index>
+    hlcf.loop (%i = %n : index) {
+      %c = index.cmp eq(%i, %idx0)
+      hlcf.if %c { hlcf.break } else { hlcf.yield }
+      %next = index.sub %i, %idx1
+      pop.store %next, %p : !kgen.pointer<index>
+      hlcf.continue %next : index
+    }
+    ```
+
+    A loop does not rotate when the ops ahead of its test must not be
+    duplicated: a convergent function, an op carrying a region, a stack
+    allocation, or more ops than `kgen-rotate-loops-max-ops` allows it to
+    copy. Nor does it when the test itself reads memory, since the test stays
+    where it is while the rest of the body moves past it.
+  }];
+
+  let dependentDialects = ["HLCF::HLCFDialect"];
 }
 
 //===----------------------------------------------------------------------===//

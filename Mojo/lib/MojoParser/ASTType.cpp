@@ -22,6 +22,7 @@
 
 #include "Mojo/MojoParser/ASTDecl.h"
 #include "Mojo/MojoParser/ASTType.h"
+#include "Mojo/MojoParser/Constraints.h"
 #include "Mojo/MojoParser/DeclResolver.h"
 #include "Mojo/MojoParser/ExprNode.h"
 #include "Support/Compiler/OperationUtils.h"
@@ -30,6 +31,7 @@
 #include "Mojo/KGENDialect/ParameterEvaluator.h"
 #include "Mojo/LITDialect/LITOps.h"
 #include "Mojo/LITDialect/LITUtils.h"
+#include "Mojo/LITDialect/SpecialFunctions.h"
 
 using namespace M;
 using namespace M::KGEN;
@@ -576,30 +578,14 @@ ArrayRef<TypedAttr> ASTType::getParamBindings() const {
   if (auto mmType = dyn_cast_or_null<StructMetaMetaType>(metatype))
     return mmType.getParamValues();
 
-  // FIXME: this is wrong, remove the following branch
+  // FIXME: this is wrong, remove the following branch: We should not peek into
+  // the generator, pulling out bindings from a parameter scope need special
+  // handling.
   if (auto genAttr = sugarDynCastIfPresent<GeneratorAttr>(PValue(*this));
       genAttr && LIT::isTypeExpr(genAttr.getBody()))
     return ASTType(genAttr.getBody()).getParamBindings();
 
   return {};
-}
-
-bool ASTType::isUnresolvedParam(size_t idx) const {
-  TypedAttr param = getParamBindings()[idx];
-  if (!LIT::StructTypeGenerator::dynCast(*this))
-    return isa<UnboundAttr>(param);
-
-  ParamIndexRefAttrFinder paramFinder;
-  return paramFinder.hasReferences(param);
-}
-
-bool ASTType::hasUnboundParameters() const {
-  // Generator type should be the only case after fully migrated.
-  if (auto genAttr = sugarDynCastIfPresent<GeneratorAttr>(PValue(*this)))
-    return !genAttr.getInputParamTypes().empty();
-
-  return any_of(getParamBindings(),
-                [](TypedAttr param) { return isa<UnboundAttr>(param); });
 }
 
 bool ASTType::isEqualCanon(ASTType other) const {
@@ -615,40 +601,30 @@ bool ASTType::isEqualCanon(ASTType other) const {
   return getCanonicalType(*this) == getCanonicalType(other);
 }
 
-/// Return true if this is the same as another ASTType are the same, or if they
-/// match when unbound parameters in the 'this' type are treated as
-/// the same as the corresponding parameter in the second type.
-///    Foo[1] != Foo[2]   but  Bar[?, 1] == Bar[7, 1]
-bool ASTType::isEqualAllowingUnbound(ASTType other, SharedState &shared) const {
-  if (isEqualCanon(other))
-    return true;
-
-  // Must have the same struct declarations.
-  if (getDecl(shared) != other.getDecl(shared))
-    return false;
-
-  ArrayRef<TypedAttr> lhsParams = getParamBindings();
-  ArrayRef<TypedAttr> rhsParams = other.getParamBindings();
-  assert(lhsParams.size() == rhsParams.size() &&
-         "Type with the same decl should have consistent number of params");
-  for (auto [idx, lhsParam, rhsParam] : llvm::enumerate(lhsParams, rhsParams)) {
-    // FIXME: the use of `isUnresolvedParam` is wrong: We only should skip
-    // "forwarded" parameters. e.g.,
-    // ```mojo
-    //   comptime A[a : Int] = Param[a, a]
-    // ```
-    // only the first `a` is a forward parameter, not the second (turning
-    // `Param[a, a]` into `Param[?, ?]` lost the the fact that two values are
-    // equal).
-    if (!isUnresolvedParam(idx) &&
-        getCanonicalAttr(lhsParam) != getCanonicalAttr(rhsParam))
-      return false;
-  }
-  return true;
-}
-
 /// Return true if this is a None type.
 bool ASTType::isNoneType() const { return sugarIsa<KGEN::NoneType>(mlirType); }
+
+/// Return true if this type has no values: an `enum` or `union` without
+/// cases, such as the standard library's `Never`, or `!kgen.never`.
+bool ASTType::isUninhabited(SharedState &shared) const {
+  if (sugarIsa<KGEN::NeverType>(mlirType))
+    return true;
+  if (!sugarIsa<LIT::StructType>(mlirType))
+    return false;
+  auto *decl = dyn_cast_if_present<StructASTDecl>(getDecl(shared));
+  if (!decl || !decl->getOp().isEnumOrUnion())
+    return false;
+  // The cases are parsed with the body. While the type's own signature
+  // resolves, they are not parsed yet, and resolving the body would report a
+  // cycle.
+  DeclResolver &resolver = shared.getDeclResolver();
+  if (decl->resolvedness < DeclResolvedness::body &&
+      resolver.isAlreadyProcessing(*decl))
+    return false;
+  if (failed(resolver.resolveBody(*decl, decl->getLoc())))
+    return false;
+  return decl->getOp().getFields().getOps<EnumCaseOp>().empty();
+}
 
 /// Return true if this is a TypeCheckError type.
 bool ASTType::isTypeCheckErrorType() const {
@@ -659,7 +635,7 @@ bool ASTType::isTypeCheckErrorType() const {
 /// parameter, otherwise return null.
 TypedAttr ASTType::isOriginStruct() const {
   auto structType = sugarDynCast<LIT::StructType>(mlirType);
-  if (structType &&
+  if (structType && structType.getSymbol().getRootReference() == "std" &&
       structType.getSymbol().getLeafReference().strref() == "Origin" &&
       structType.getParamValues().size() == 2) {
     auto result = structType.getParamValues()[1];
@@ -713,24 +689,35 @@ ASTType ASTType::getNonmaterializableTarget(SharedState &shared) const {
   return {};
 }
 
-/// Return whether the specified type is known to be RegisterPassable; if
-/// generic, this returns the 'genericsDefault' value.
+static bool conformsToRegisterTrait(ASTType type, ASTDecl *decl,
+                                    StringRef traitName, llvm::SMLoc loc,
+                                    SharedState &shared) {
+  auto trait = shared.lookupBuiltinTraitType(traitName, loc);
+  // Tests without builtins still treat raw MLIR types as register-passable.
+  if (!trait)
+    return !decl;
+
+  FailureOr<TriBool> upCast = IREmitter::canMetaTypeUpCastTo(
+      shared, loc, type.extractMetaType(), trait, decl);
+  return succeeded(upCast) && upCast->isTrue();
+}
+
+/// Classify the type and any bounds it was refined from, using the generic
+/// default when the type's representation is not known.
 static TypeConvention getRegisterPassability(ASTType type, llvm::SMLoc loc,
                                              SharedState &shared,
-                                             TypeConvention genericDefault) {
-  assert(type.mlirType && "getRegisterPassability called with null mlirType");
-
-  auto checkPR = [&](ASTType ty, ASTDecl *decl, StringRef traitName) {
-    auto trait = shared.lookupBuiltinTraitType(traitName, loc);
-    // If builtin is not enabled (let's kill this!), we just assume __mlir_type
-    // to be register-passable (by no means this is correct, but just to pass
-    // some existing tests).
-    if (!trait)
-      return !decl;
-
-    FailureOr<TriBool> upCast = IREmitter::canMetaTypeUpCastTo(
-        shared, loc, ty.extractMetaType(), trait, decl);
-    return succeeded(upCast) && upCast->isTrue();
+                                             TypeConvention genericDefault,
+                                             bool distinguishTrivial) {
+  assert(type.mlirType && "cannot classify a null type");
+  ASTDecl *decl = type.getDecl(shared);
+  auto classify = [&] {
+    if (distinguishTrivial &&
+        conformsToRegisterTrait(type, decl, "TrivialRegisterPassable", loc,
+                                shared))
+      return TypeConvention::RegisterPassableTrivial;
+    if (conformsToRegisterTrait(type, decl, "RegisterPassable", loc, shared))
+      return TypeConvention::RegisterPassable;
+    return TypeConvention::MemoryOnly;
   };
 
   // A type refinement (e.g. from
@@ -740,28 +727,17 @@ static TypeConvention getRegisterPassability(ASTType type, llvm::SMLoc loc,
   // declared bound cannot, so consult it directly.
   if (auto paramRefTy = sugarDynCast<ParamType>(type.mlirType))
     if (auto downcast = dyn_cast<DowncastAttr>(paramRefTy.getParam())) {
-      ASTDecl *refinedDecl = type.getDecl(shared);
-      TypeConvention refinedConvention = TypeConvention::MemoryOnly;
-      if (checkPR(type, refinedDecl, "TrivialRegisterPassable"))
-        refinedConvention = TypeConvention::RegisterPassableTrivial;
-      else if (checkPR(type, refinedDecl, "RegisterPassable"))
-        refinedConvention = TypeConvention::RegisterPassable;
+      TypeConvention refinedConvention = classify();
 
       // Explicit trait downcasts can add a trait without merging the input
       // type's full bound into the result. A downcast preserves the input value
       // representation, so use the stronger convention proved by either side.
-      TypeConvention inputConvention = getRegisterPassability(
-          ASTType(DowncastAttr::strip(downcast)), loc, shared, genericDefault);
-      if (refinedConvention == TypeConvention::RegisterPassableTrivial ||
-          inputConvention == TypeConvention::RegisterPassableTrivial)
-        return TypeConvention::RegisterPassableTrivial;
-      if (refinedConvention == TypeConvention::RegisterPassable ||
-          inputConvention == TypeConvention::RegisterPassable)
-        return TypeConvention::RegisterPassable;
-      return inputConvention;
+      TypeConvention inputConvention =
+          getRegisterPassability(ASTType(DowncastAttr::strip(downcast)), loc,
+                                 shared, genericDefault, distinguishTrivial);
+      return std::max(refinedConvention, inputConvention);
     }
 
-  ASTDecl *decl = type.getDecl(shared);
   if (sugarIsa<StructMetaType>(type.mlirType)) {
     // If this is a generic type, use the default specification.
     if (auto paramRefTy = sugarDynCast<ParamType>(type.mlirType))
@@ -776,11 +752,9 @@ static TypeConvention getRegisterPassability(ASTType type, llvm::SMLoc loc,
   if (isa_and_nonnull<FileModuleASTDecl, PackageASTDecl, ImportASTDecl>(decl))
     return TypeConvention::MemoryOnly;
 
-  if (checkPR(type, decl, "TrivialRegisterPassable"))
-    return TypeConvention::RegisterPassableTrivial;
-
-  if (checkPR(type, decl, "RegisterPassable"))
-    return TypeConvention::RegisterPassable;
+  TypeConvention convention = classify();
+  if (convention != TypeConvention::MemoryOnly)
+    return convention;
 
   if (decl && isa<TraitType>(type.extractMetaType())) {
     // We can not prove non-register passability for a type value bound by
@@ -805,7 +779,8 @@ TypeConvention ASTType::getRegisterPassability(llvm::SMLoc loc,
   // If this is a generic type, we treat it as memory only. If the metatype
   // is a parameter reference, then pessimistically assume it is memory-only.
   return ::getRegisterPassability(*this, loc, shared,
-                                  TypeConvention::MemoryOnly);
+                                  TypeConvention::MemoryOnly,
+                                  /*distinguishTrivial=*/true);
 }
 
 /// Return true if this type is a 'trivial' type, that is one that can be
@@ -817,76 +792,75 @@ bool ASTType::isTrivial(llvm::SMLoc loc, SharedState &shared) const {
 
 TriBool ASTType::isSpecialFunctionTrivial(llvm::SMLoc loc,
                                           SpecialFunctionKind kind,
-                                          SharedState &shared) const {
-  // MLIR types and types conforming to AnyTrivialRegType are assumed to be
-  // trivial for all purposes
-  if (isTrivialRegisterType(loc, shared))
+                                          SharedState &shared,
+                                          ASTDecl &scope) const {
+  // Raw MLIR types have no lifecycle witnesses.
+  if (!getDecl(shared))
+    return TriBool::yes();
+
+  // TODO(TrivialRegisterPassable): Migrate stdlib constraints to the
+  // individual lifecycle triviality flags. Span and Pointer need trivial
+  // copy for cross-address-space copies. Builtins such as rebind need
+  // register passability and trivial destruction for ImmReg arguments.
+  // Remove this shortcut once those constraints supply the needed proofs,
+  // including during signature checking without resolving struct bodies.
+  TypedAttr assumptions = scope.getScopeAssumptions();
+  if (provenConformsToBuiltinTrait("TrivialRegisterPassable", loc, shared,
+                                   assumptions))
     return TriBool::yes();
 
   StringRef traitName;
-  StringRef isTrivialHook;
   switch (kind) {
   default:
     llvm_unreachable("Invalid special function kind");
   case SpecialFunctionKind::kDeinit:
     traitName = "Deinitable";
-    isTrivialHook = "__del__is_trivial";
     break;
   case SpecialFunctionKind::kCopyCtor:
     traitName = "Copyable";
-    isTrivialHook = "__copy_ctor_is_trivial";
     break;
   case SpecialFunctionKind::kMoveCtor:
     traitName = "Movable";
-    isTrivialHook = "__move_ctor_is_trivial";
     break;
   }
-
-  ASTDecl *typeDecl = getDecl(shared);
-  assert(typeDecl && "MLIR types shouldn't reach here");
 
   // If it doesn't conform to the corresponding trait. Only return `no`
   // (provably non-trivial) when we can definitively prove non-conformance.
   auto [conformanceResult, traitDecl] =
-      conformsToBuiltinTrait(traitName, loc, shared, {});
+      conformsToBuiltinTrait(traitName, loc, shared, assumptions);
   if (conformanceResult.isFalse())
     return TriBool::no();
 
-  if (!typeDecl->getParentDecl())
-    return TriBool::unknown();
+  MLIRContext *ctx = shared.getContext();
 
-  auto witnessName = StringAttr::get(shared.getContext(), isTrivialHook);
+  auto witnessName =
+      StringAttr::get(ctx, SpecialFunctionInfo::getIsTrivialFlagName(kind));
   auto traitSymbol = TraitSymbolAttr::get(traitDecl->getSymbolRef());
 
-  ASTType boolType =
-      shared.lookupBuiltinType("Bool", *typeDecl->getParentDecl(), loc);
+  ASTType boolType = shared.lookupBuiltinType("Bool", scope, loc);
   TypedAttr fieldIsTrivial =
       shared.getEvaluationContext().getAndFold<GetWitnessAttr>(
           PValue(*this), traitSymbol, witnessName, boolType);
 
-  auto structAttr = dyn_cast_if_present<LITStructAttr>(fieldIsTrivial);
-  if (!structAttr)
+  // A member that does not fold, as for a type parameter, can still be true
+  // in this scope because of a `where` clause.
+  if (!fieldIsTrivial)
     return TriBool::unknown();
+  TypedAttr isTrivialValue = LIT::StructExtractAttr::get(
+      fieldIsTrivial, StringAttr::get(ctx, "_mlir_value"),
+      SIMDAttr::getScalarBool(ctx, true).getType());
 
-  assert(structAttr.getType() == boolType);
-  auto structVals = structAttr.getValues();
-  if (structVals.size() != 1)
-    return TriBool::unknown();
-
-  if (auto &[name, boolVal] = structVals.front(); name == "_mlir_value") {
-    if (auto boolAttr = dyn_cast<SIMDAttr>(boolVal))
-      return boolAttr.getAsBool() ? TriBool::yes() : TriBool::no();
-  }
-
-  return TriBool::unknown();
+  TypedAttr proposition = getCanonicalAttr(isTrivialValue);
+  return isPropositionImplied(proposition, assumptions);
 }
 
 bool ASTType::isProvablyImplicitlyTriviallyCopyable(llvm::SMLoc loc,
                                                     SharedState &shared,
                                                     ASTDecl &scope) const {
   return isImplicitlyCopyable(loc, shared, scope) &&
-         isSpecialFunctionTrivial(loc, SpecialFunctionKind::kCopyCtor,
-                                  shared) == TriBool::yes();
+         isSpecialFunctionTrivial(loc, SpecialFunctionKind::kCopyCtor, shared,
+                                  scope)
+             .isTrue();
 }
 
 /// Return true if this type is a register-passable type that can be passed
@@ -895,9 +869,9 @@ bool ASTType::isProvablyImplicitlyTriviallyCopyable(llvm::SMLoc loc,
 /// The location specifies the location of the reference in case the use is
 /// invalid in this location.
 bool ASTType::isRegisterPassable(llvm::SMLoc loc, SharedState &shared) const {
-  TypeConvention convention = getRegisterPassability(loc, shared);
-  return convention == TypeConvention::RegisterPassable ||
-         convention == TypeConvention::RegisterPassableTrivial;
+  return ::getRegisterPassability(
+             *this, loc, shared, TypeConvention::MemoryOnly,
+             /*distinguishTrivial=*/false) == TypeConvention::RegisterPassable;
 }
 
 /// Return true if this type is RegisterPassable or if it is a generic type
@@ -905,41 +879,32 @@ bool ASTType::isRegisterPassable(llvm::SMLoc loc, SharedState &shared) const {
 bool ASTType::mightBeRegisterPassable(llvm::SMLoc loc,
                                       SharedState &shared) const {
   // If this is a generic type, we treat it as register passable conservatively.
-  return ::getRegisterPassability(*this, loc, shared,
-                                  TypeConvention::RegisterPassable) !=
-         TypeConvention::MemoryOnly;
+  return ::getRegisterPassability(
+             *this, loc, shared, TypeConvention::RegisterPassable,
+             /*distinguishTrivial=*/false) != TypeConvention::MemoryOnly;
 }
 
 bool ASTType::isCopyable(llvm::SMLoc loc, SharedState &shared, bool isImplicit,
                          ASTDecl &scope) const {
-  ASTDecl *typeDecl = getDecl(shared);
-  if (!typeDecl)
+  if (!getDecl(shared))
     return true; // MLIR Types are copyable.
-
-  // If the type is trivial, then it is copyable.
-  if (isTrivial(loc, shared))
-    return true;
 
   StringRef traitName = isImplicit ? "ImplicitlyCopyable" : "Copyable";
 
   // Conservative: only claim copyable when provably so. If conformance
   // depends on unresolved constraints (`unknown`), return false and let
   // the constraint system prove it in the appropriate context.
-  return provenConformsToBuiltinTrait(traitName, typeDecl->getLoc(), shared,
-                                      ASTDecl::getAssumptionsFromScope(&scope));
+  return provenConformsToBuiltinTrait(traitName, loc, shared,
+                                      scope.getScopeAssumptions());
 }
 
-/// Return true if this type is implicitly copyable, either because it is
-/// trivial or conforms to ImplicitlyCopyable trait. Note: this resolves the
-/// body of a struct type.
+/// Return true for raw MLIR types and types that conform to ImplicitlyCopyable.
 bool ASTType::isImplicitlyCopyable(llvm::SMLoc loc, SharedState &shared,
                                    ASTDecl &scope) const {
   return isCopyable(loc, shared, /*isImplicit=*/true, scope);
 }
 
-/// Return true if this type is explicitly copyable, either because it is
-/// trivial or conforms to the Copyable trait. Note: this resolves the
-/// body of a struct type.
+/// Return true for raw MLIR types and types that conform to Copyable.
 bool ASTType::isExplicitlyCopyable(llvm::SMLoc loc, SharedState &shared,
                                    ASTDecl &scope) const {
   return isCopyable(loc, shared, /*isImplicit=*/false, scope);
@@ -963,7 +928,7 @@ bool ASTType::isMovable(llvm::SMLoc loc, SharedState &shared,
   // concrete parameter bindings are available to evaluate conditional
   // conformance constraints — matching isCopyable's behavior.
   return provenConformsToBuiltinTrait("Movable", typeDecl->getLoc(), shared,
-                                      ASTDecl::getAssumptionsFromScope(&scope));
+                                      scope.getScopeAssumptions());
 }
 
 TraitType ASTType::getProvidedTrait(SharedState &shared) {
@@ -986,9 +951,8 @@ TraitType ASTType::getProvidedTrait(SharedState &shared) {
   return evaluator.replace(trait);
 }
 
-TriBool
-ASTType::doesConformTo(TraitType trait, SharedState &shared,
-                       ArrayRef<ConstraintAttr> callerAssumptions) const {
+TriBool ASTType::doesConformTo(TraitType trait, SharedState &shared,
+                               TypedAttr callerAssumptions) const {
   // FIXME: this seems pretty wrong, `getDecl` is type depth insensitive,
   // meaning that it is true for `meta<meta<!struct>> conforms_to AnyType`...
   ASTDecl *typeDecl = getDecl(shared);
@@ -997,9 +961,9 @@ ASTType::doesConformTo(TraitType trait, SharedState &shared,
   return typeDecl->doesNominalTypeConformTo(trait, *this, callerAssumptions);
 }
 
-ConstraintResult ASTType::doesConformToWithDetails(
-    TraitType trait, SharedState &shared,
-    ArrayRef<ConstraintAttr> callerAssumptions) const {
+ConstraintResult
+ASTType::doesConformToWithDetails(TraitType trait, SharedState &shared,
+                                  TypedAttr callerAssumptions) const {
   ASTDecl *typeDecl = getDecl(shared);
   if (!typeDecl)
     return ConstraintResult::no({});
@@ -1010,9 +974,10 @@ ConstraintResult ASTType::doesConformToWithDetails(
 /// Given a standard trait like Copyable, look up the conformance.  On
 /// success, the ASTDecl of the trait itself is returned, it is otherwise
 /// null.
-std::pair<TriBool, ASTDecl *> ASTType::conformsToBuiltinTrait(
-    StringRef traitName, llvm::SMLoc loc, SharedState &shared,
-    ArrayRef<ConstraintAttr> callerAssumptions) const {
+std::pair<TriBool, ASTDecl *>
+ASTType::conformsToBuiltinTrait(StringRef traitName, llvm::SMLoc loc,
+                                SharedState &shared,
+                                TypedAttr callerAssumptions) const {
   TraitASTDecl *traitDecl = shared.lookupBuiltinTrait(traitName, loc);
   if (!traitDecl)
     return {TriBool::no(), {}};
@@ -1028,18 +993,12 @@ std::pair<TriBool, ASTDecl *> ASTType::conformsToBuiltinTrait(
 
 /// This returns true if the current type unconditionally conforms to the
 /// specified builtin trait, e.g. "Movable".
-bool ASTType::provenConformsToBuiltinTrait(
-    StringRef traitName, llvm::SMLoc loc, SharedState &shared,
-    ArrayRef<ConstraintAttr> callerAssumptions) const {
+bool ASTType::provenConformsToBuiltinTrait(StringRef traitName, llvm::SMLoc loc,
+                                           SharedState &shared,
+                                           TypedAttr callerAssumptions) const {
   auto [conformanceResult, traitDecl] =
       conformsToBuiltinTrait(traitName, loc, shared, callerAssumptions);
   return conformanceResult.isTrue();
-}
-
-bool ASTType::isTrivialRegisterType(llvm::SMLoc loc,
-                                    SharedState &shared) const {
-  return getRegisterPassability(loc, shared) ==
-         TypeConvention::RegisterPassableTrivial;
 }
 
 /// Given a reference, return the element as an ASTType.  This aborts
@@ -1265,11 +1224,18 @@ bool ASTType::containsUnmaterializableOrigins(SharedState &shared) const {
   for (auto o :
        shared.cachedOriginFinder.findOriginsIn(getCanonicalType(mlirType))) {
 
-    o = OriginType::stripMutCastAndRebind(o);
-
-    // Ignore field sensitivity.
-    while (auto field = dyn_cast<OriginFieldAttr>(o))
-      o = field.getBase();
+    // Only the root origin determines if it can exist at runtime
+    while (true) {
+      o = OriginType::stripMutCastAndRebind(o);
+      if (TypedAttr base = OriginType::getProjectionBase(o))
+        o = base;
+      else if (auto interior = dyn_cast<InteriorOriginAttr>(o))
+        o = interior.getBase();
+      else if (auto subtree = dyn_cast<OriginSubtreeAttr>(o))
+        o = subtree.getBase();
+      else
+        break;
+    }
 
     // Actually global memory /can/ be materialized, so that it totally fine. We
     // allow AnyOriginAttr because it is the general "disable checking" origin.
@@ -1280,11 +1246,6 @@ bool ASTType::containsUnmaterializableOrigins(SharedState &shared) const {
 
     // We can materialize parametric origins from a caller.
     if (sugarIsa<ParamDeclRefAttr, ImplicitOriginRefAttr>(o))
-      continue;
-
-    // Ignore interior origins.
-    // FIXME: figure out their semantics.
-    if (sugarIsa<InteriorOriginAttr>(o))
       continue;
 
     // Otherwise, it is something we can't track.

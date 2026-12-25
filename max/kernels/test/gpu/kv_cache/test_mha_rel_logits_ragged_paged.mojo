@@ -14,10 +14,15 @@
 ragged KV cache and checks it against `mha_gpu_naive`, which calls the same
 mask functor -- a cross-implementation check of the mask wired into the
 production kernel path, not just the mask struct in isolation.
+
+The `token_sink` cases also give the mask per-token sink logits and check both
+launches against a host reference that appends the sink as an extra softmax key
+with a zero value.
 """
 
-from std.math import align_up, ceildiv, rsqrt
+from std.math import align_up, ceildiv, exp, rsqrt
 from std.sys import size_of
+from std.math import isnan
 from std.random import seed
 
 from max.gpu.host import DeviceContext
@@ -28,15 +33,16 @@ from layout._host_device_tile_tensor import HostDeviceTileTensor
 from kv_cache.types import KVCacheStaticParams, PagedKVCacheCollection
 from kv_cache_test_utils import CacheLengthsTable, PagedLookupTable
 from nn.attention.gpu.mha import flash_attention, mha_gpu_naive
+from nn.attention.mha_mask import NoView
 from nn.attention.operand_masks import RelativeLogitsMask
-from extensibility import Loadable
+from extensibility import Loadable, Tensor
 from layout import Coord, TensorLayout, TileTensor
-from std.testing import assert_almost_equal
+from std.testing import assert_almost_equal, assert_true
 
 
 @fieldwise_init
 struct TileView[dtype_: DType, LT: TensorLayout, origin: ImmOrigin](
-    Loadable, TrivialRegisterPassable
+    ImplicitlyCopyable, Loadable, RegisterPassable, Tensor
 ):
     """Reads a device tile through `load`, as a mask reads a graph operand."""
 
@@ -64,6 +70,7 @@ def execute_rel_logits_flash_attention_test[
     kv_params: KVCacheStaticParams,
     page_size: Int,
     extent: Int,
+    token_sink: Bool = False,
 ](
     valid_lengths: List[Int],
     cache_lengths: List[Int],
@@ -118,7 +125,7 @@ def execute_rel_logits_flash_attention_test[
         type_of(bias),
         type_of(cache_lengths_view),
         type_of(row_offsets),
-    ](bias, cache_lengths_view, row_offsets)
+    ](bias, cache_lengths_view, row_offsets, NoView())
 
     var num_paged_blocks = 0
     for i in range(batch_size):
@@ -154,8 +161,8 @@ def execute_rel_logits_flash_attention_test[
         kv_params,
         page_size,
         MutAnyOrigin,
-        ImmutAnyOrigin,
-        ImmutAnyOrigin,
+        ImmAnyOrigin,
+        ImmAnyOrigin,
         MutAnyOrigin,
     ]
     var kv_collection = Collection(
@@ -209,6 +216,124 @@ def execute_rel_logits_flash_attention_test[
                 assert_almost_equal(
                     actual[t, h, d], expected[t, h, d], atol=0.06
                 )
+
+    comptime if token_sink:
+        # Sink logits span the log-sum-exp of the scores, which for the scale
+        # and the uniform inputs here is ~2.8 + ln(visible keys), so the sink
+        # visibly moves long rows and leaves short ones nearly alone.
+        var sink = HostDeviceTileTensor[dtype](
+            row_major(total_length, Idx[num_q_heads]), ctx
+        )
+        random(sink.host_tensor(), min=0, max=12)
+        sink.to_device()
+        var sink_view = TileView(sink.device_tensor().as_imm())
+        var sink_mask = RelativeLogitsMask[
+            window,
+            type_of(bias),
+            type_of(cache_lengths_view),
+            type_of(row_offsets),
+            type_of(sink_view),
+        ](bias, cache_lengths_view, row_offsets, sink_view)
+
+        var sink_output = HostDeviceTileTensor[dtype](tensor_layout, ctx)
+        flash_attention[ragged=True](
+            sink_output.device_tensor(),
+            q_device,
+            k_cache,
+            v_cache,
+            sink_mask,
+            cache_table.input_row_offsets.device_tile_tensor(),
+            scale,
+            ctx,
+            num_partitions=num_partitions,
+        )
+        sink_output.to_host()
+        var with_sink = sink_output.host_tensor()
+
+        var q_host = q.host_tensor()
+        var kv_host = kv_blocks.host_tensor()
+        var bias_host = rel_logits.host_tensor()
+        var sink_host = sink.host_tensor()
+        var lut_cols = paged_lut.paged_lut.shape[1]
+        var max_sink_effect = Float32(0)
+        var checked = 0
+        var row_start = 0
+        for b in range(batch_size):
+            var rows = valid_lengths[b]
+            for i in range(rows):
+                # Every row of short sequences; a stride, the first rows and
+                # the last rows of long ones.
+                if not (rows <= 64 or i % 7 == 0 or i < 2 or i >= rows - 4):
+                    continue
+                var t = row_start + i
+                var q_pos = cache_lengths[b] + i
+                var first_key = max(0, q_pos - window + 1) if window > 0 else 0
+                for h in range(num_q_heads):
+                    var kv_head = h // group
+                    var scores = List[Float32](capacity=q_pos + 1 - first_key)
+                    var row_max = sink_host[t, h].cast[DType.float32]()
+                    var key_max = Float32(-1.0e30)
+                    for j in range(first_key, q_pos + 1):
+                        var block = Int(
+                            paged_lut.paged_lut.host[
+                                b * lut_cols + j // page_size
+                            ]
+                        )
+                        var dot = Float32(0)
+                        for d in range(head_size):
+                            dot += (
+                                q_host[t, h, d].cast[DType.float32]()
+                                * kv_host[
+                                    block, 0, 0, j % page_size, kv_head, d
+                                ].cast[DType.float32]()
+                            )
+                        var score = dot * scale
+                        if q_pos - j < extent:
+                            score += bias_host[t, h, q_pos - j].cast[
+                                DType.float32
+                            ]()
+                        scores.append(score)
+                        key_max = max(key_max, score)
+                    row_max = max(row_max, key_max)
+                    var sink_mass = exp(
+                        sink_host[t, h].cast[DType.float32]() - row_max
+                    )
+                    var denom = sink_mass
+                    var denom_no_sink = Float32(0)
+                    for p in range(len(scores)):
+                        var e = exp(scores[p] - row_max)
+                        scores[p] = e
+                        denom += e
+                        denom_no_sink += e
+                    for d in range(head_size):
+                        var acc = Float32(0)
+                        for j in range(first_key, q_pos + 1):
+                            var block = Int(
+                                paged_lut.paged_lut.host[
+                                    b * lut_cols + j // page_size
+                                ]
+                            )
+                            acc += (
+                                scores[j - first_key]
+                                * kv_host[
+                                    block, 1, 0, j % page_size, kv_head, d
+                                ].cast[DType.float32]()
+                            )
+                        var want = acc / denom
+                        var want_no_sink = acc / denom_no_sink
+                        assert_almost_equal(
+                            with_sink[t, h, d].cast[DType.float32](),
+                            want,
+                            atol=0.02,
+                        )
+                        max_sink_effect = max(
+                            max_sink_effect, abs(want - want_no_sink)
+                        )
+                checked += 1
+            row_start += rows
+        print(t"  sink effect {max_sink_effect}, {checked} rows checked")
+        # The check must be able to fail: the sink has to matter somewhere.
+        assert_true(max_sink_effect > 0.1)
 
     print(t"PASSED [{label}]")
 
@@ -270,7 +395,7 @@ def main() raises:
         ]([257], [901], "prefill+global+long_prefix", ctx)
 
         # TODO: Investigate MI355
-        comptime if ctx.default_device_info == B200:
+        comptime if ctx.default_device_info == B200.gpu_info():
             execute_rel_logits_flash_attention_test[
                 window=512,
                 num_q_heads=32,
@@ -284,6 +409,15 @@ def main() raises:
                 ctx,
                 num_partitions=8,
             )
+            # A short biased window on a small decode grid picks its own
+            # split: one partition per key tile of the window.
+            execute_rel_logits_flash_attention_test[
+                window=1024,
+                num_q_heads=12,
+                kv_params=KVCacheStaticParams(num_heads=2, head_size=128),
+                page_size=128,
+                extent=1024,
+            ]([1, 1], [2048, 3000], "decode+window1024+auto_splitk", ctx)
 
             execute_rel_logits_flash_attention_test[
                 window=0,
@@ -298,3 +432,103 @@ def main() raises:
                 ctx,
                 num_partitions=4,
             )
+
+            # GQA group 6 (Inkling 2) with per-token sink logits and a split-K
+            # decode. The FA2 route clamps a sink decode to one partition, so a
+            # split with a sink only exists on the FA4 route, which folds the
+            # sink in per partition.
+            execute_rel_logits_flash_attention_test[
+                window=0,
+                num_q_heads=12,
+                kv_params=KVCacheStaticParams(num_heads=2, head_size=128),
+                page_size=128,
+                extent=1024,
+                token_sink=True,
+            ](
+                [1, 1],
+                [2048, 1500],
+                "group6+decode+global+sink+splitk_p4",
+                ctx,
+                num_partitions=4,
+            )
+
+        # Blackwell consumer (GB10) takes the FA2 route, which seeds the
+        # per-token sink in its own prefill and decode kernels.
+        comptime if ctx.default_device_info == B200.gpu_info() or (
+            ctx.default_device_info.compute >= 12.0
+            and ctx.default_device_info.compute < 13.0
+        ):
+            # GQA group 6 (Inkling 2 at TP2) with per-token sink logits: a
+            # prompt past the window and `extent`, and decode rows beside a
+            # prompt.
+            execute_rel_logits_flash_attention_test[
+                window=1024,
+                num_q_heads=12,
+                kv_params=KVCacheStaticParams(num_heads=2, head_size=128),
+                page_size=128,
+                extent=1024,
+                token_sink=True,
+            ]([1150, 37], [0, 0], "group6+prefill+window+sink", ctx)
+
+            # Global prefill rows reaching keys `extent` or more back: the key
+            # tiles behind the biased band run unmasked.
+            execute_rel_logits_flash_attention_test[
+                window=0,
+                num_q_heads=12,
+                kv_params=KVCacheStaticParams(num_heads=2, head_size=128),
+                page_size=128,
+                extent=1024,
+                token_sink=True,
+            ]([1500, 700], [2000, 0], "group6+prefill+global+sink+far", ctx)
+
+            execute_rel_logits_flash_attention_test[
+                window=0,
+                num_q_heads=12,
+                kv_params=KVCacheStaticParams(num_heads=2, head_size=128),
+                page_size=128,
+                extent=200,
+            ]([900, 3], [517, 1300], "group6+prefill+global+extent200", ctx)
+
+            # Production marks global layers with a negative window.
+            execute_rel_logits_flash_attention_test[
+                window=-1,
+                num_q_heads=12,
+                kv_params=KVCacheStaticParams(num_heads=2, head_size=128),
+                page_size=128,
+                extent=1024,
+                token_sink=True,
+            ]([1500, 700], [2000, 0], "group6+prefill+window-1+sink+far", ctx)
+
+            execute_rel_logits_flash_attention_test[
+                window=1024,
+                num_q_heads=12,
+                kv_params=KVCacheStaticParams(num_heads=2, head_size=128),
+                page_size=128,
+                extent=1024,
+                token_sink=True,
+            ](
+                [1, 1, 1, 50],
+                [1400, 1101, 33, 0],
+                "group6+mixed+window+sink",
+                ctx,
+            )
+
+            # Inkling 2 at TP1 (24 query heads over 8 KV heads): a long decode
+            # row, with and without a sink. Its auto partition count is one on
+            # GB10 (`mha_decoding_num_partitions` clamps split-K there).
+            execute_rel_logits_flash_attention_test[
+                window=0,
+                num_q_heads=24,
+                kv_params=KVCacheStaticParams(num_heads=8, head_size=128),
+                page_size=128,
+                extent=1024,
+            ]([1, 1], [2048, 1500], "group3+decode+global", ctx)
+
+            execute_rel_logits_flash_attention_test[
+                window=0,
+                num_q_heads=24,
+                kv_params=KVCacheStaticParams(num_heads=8, head_size=128),
+                page_size=128,
+                extent=1024,
+                token_sink=True,
+            ]([1, 1], [2048, 1500], "group3+decode+global+sink", ctx)

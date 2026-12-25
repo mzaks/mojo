@@ -169,7 +169,7 @@ def ok_one_of[n: Int](x: Int) -> Int
 
 def ok_bounded_quotient[
     n: Int, d: Int
-](p: Pointer[Int, MutUntrackedOrigin], i: Int) -> Int
+](p: Pointer[Int, MutUnsafeUntrackedOrigin], i: Int) -> Int
     requires p._extent() >= 131072 and 0 <= i < 2 * (n // d):
     # A quotient of two parameters: only bounded by a constant, so assumed.
     comptime assert 1 <= n // d <= 65536
@@ -273,6 +273,6 @@ def bad_one_of[n: Int](x: Int) -> Int
 
 def bad_bounded_quotient[
     n: Int, d: Int
-](p: Pointer[Int, MutUntrackedOrigin], i: Int) -> Int
+](p: Pointer[Int, MutUnsafeUntrackedOrigin], i: Int) -> Int
     requires p._extent() >= 131072 and 0 <= i < 2 * (n // d):
     return p[unsafe_offset=i]  # nothing bounds the quotient

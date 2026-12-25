@@ -43,17 +43,17 @@ def _gather_rows_through_lds[
         NUM_CHUNKS * LANE_BYTES,
         UInt8,
         alignment=16,
-        address_space=.SHARED,
+        address_space=.shared,
     ]()
     var lane = Int(lane_id())
-    var src_global = src.unsafe_address_space_cast[.GLOBAL]()
+    var src_global = src.unsafe_address_space_cast[.global]()
     # A wave instruction spans rows: lane chunks 0..35 come from one row and
     # 36..63 from the next, so every lane needs its own source address.
     comptime for r in range(NUM_CHUNKS // WARP_SIZE):
         var chunk = r * WARP_SIZE + lane
         var slot = chunk // CHUNKS_PER_ROW
         var col = chunk % CHUNKS_PER_ROW
-        var row = Int(indices[slot])
+        var row = Int(indices.unsafe_offset(slot)[])
         _global_load_to_lds[width=LANE_BYTES](
             src_global.unsafe_offset(row * ROW_BYTES).unsafe_offset(
                 col * LANE_BYTES
@@ -64,7 +64,7 @@ def _gather_rows_through_lds[
     comptime for r in range(NUM_CHUNKS // WARP_SIZE):
         var offset = (r * WARP_SIZE + lane) * LANE_BYTES
         comptime for i in range(LANE_BYTES):
-            dst[offset + i] = smem[offset + i]
+            dst.unsafe_offset(offset + i)[] = smem.unsafe_offset(offset + i)[]
 
 
 def _value(row: Int, byte: Int) -> UInt8:

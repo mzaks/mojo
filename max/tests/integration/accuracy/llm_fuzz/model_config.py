@@ -111,12 +111,6 @@ MODEL_PROFILES: dict[str, ModelProfile] = {
         tags=["model:hy_v4"],
         description="Hy4 model-specific tests",
     ),
-    "kimi-k2.5": ModelProfile(
-        name="kimi-k2.5",
-        default_port=8200,
-        tags=["model:kimi-k2.5"],
-        description="Kimi K2.5 model-specific tests",
-    ),
     "glm-5.1": ModelProfile(
         name="glm-5.1",
         default_port=8100,
@@ -177,11 +171,29 @@ MODEL_PROFILES: dict[str, ModelProfile] = {
         tags=["model:smollm"],
         description="SmolLM model-specific tests",
     ),
-    "laguna": ModelProfile(
-        name="laguna",
+    "ergo": ModelProfile(
+        name="ergo",
+        default_port=8970,
+        tags=["model:ergo"],
+        description="Ergo model-specific tests",
+    ),
+    "deepseek_v4": ModelProfile(
+        name="deepseek_v4",
         default_port=8091,
-        tags=["model:laguna"],
-        description="Laguna S-2.1 on Mach",
+        tags=["model:deepseek_v4"],
+        description="DeepSeek-V4-Flash-0731",
+    ),
+    "qwen3_vl": ModelProfile(
+        name="qwen3_vl",
+        default_port=8950,
+        tags=["model:qwen3_vl"],
+        description="Qwen3-VL model-specific tests",
+    ),
+    "qwen3_5": ModelProfile(
+        name="qwen3_5",
+        default_port=8960,
+        tags=["model:qwen3_5"],
+        description="Qwen3.5 model-specific tests",
     ),
 }
 

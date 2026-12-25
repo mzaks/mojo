@@ -30,7 +30,6 @@ path is a possible future optimization.
 from max.gpu import block_dim, thread_idx
 from max.gpu.sync import barrier
 from std.math import min
-from std.memory import unsafe_stack_allocation
 
 from nn.topk import TopK_2, _block_reduce_topk, _topk_dead_val
 
@@ -86,14 +85,16 @@ def block_select_topk[
 
     # 1-element shared scratch to broadcast the winner index so every thread
     # reaches the same control-flow decision (and thus the same barriers).
-    var winner_sram = unsafe_stack_allocation[1, Int, address_space=.SHARED]()
+    @__address_space(.shared)
+    var winner_sram_storage = Array[Int, 1](uninitialized=True)
+    var winner_sram = winner_sram_storage.unsafe_ptr()
 
     var n_written = k_batch
     for kk in range(k_batch):
         # Every thread's best over its strided slice of the row.
         var partial = TopK_2[T, largest]()
         for i in range(tid, num_blocks, bsize):
-            partial.insert(scores[i], i)
+            partial.insert(scores.unsafe_offset(i)[], i)
 
         # Block-wide best (valid at thread 0); ties broken by smallest index.
         var total = _block_reduce_topk[ascending=largest](partial)
@@ -102,26 +103,26 @@ def block_select_topk[
             # both all-evicted and all-NaN rows, since NaN never beats dead_val
             # in insert() and p stays at its 0 default).
             if total.u == _topk_dead_val[T, largest]():
-                winner_sram[0] = -1
+                winner_sram[] = -1
             else:
-                winner_sram[0] = total.p
+                winner_sram[] = total.p
         barrier()
 
         # `p < 0` means no selectable value remains in the row (all evicted, or
         # the live values are non-finite and never beat the dead sentinel).
         # Stop uniformly across the block and `-1`-pad the remaining outputs.
-        var winner_p = winner_sram[0]
+        var winner_p = winner_sram[]
         if winner_p < 0:
             n_written = kk
             break
 
         if tid == 0:
-            out_idxs[kk] = Int(winner_p).cast[out_idx_type]()
+            out_idxs.unsafe_offset(kk)[] = Int(winner_p).cast[out_idx_type]()
             # Evict the winner so the next iteration cannot reselect it.
-            scores[winner_p] = _topk_dead_val[T, largest]()
+            scores.unsafe_offset(winner_p)[] = _topk_dead_val[T, largest]()
         # Make the eviction visible before any thread re-reads `scores`.
         barrier()
 
     # Sentinel-fill the unused tail [n_written, k) with -1, in parallel.
     for rem in range(n_written + tid, k, bsize):
-        out_idxs[rem] = Scalar[out_idx_type](-1)
+        out_idxs.unsafe_offset(rem)[] = Scalar[out_idx_type](-1)

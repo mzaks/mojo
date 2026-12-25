@@ -24,15 +24,16 @@
 //                                       ...
 //
 // 2. `mogg-rowwise-bind-monoids`: each fold names its monoid's fields and
-//    parameters:
+//    parameters, and the call gets `accum`, a type that holds every fold's
+//    contribution exactly:
 //
 //      %acc = reduce @ReduceSum (%i) -> f32 { ... }
 //        =>  %acc = reduce @ReduceSum (%i) -> f32 { ... }
 //                       {fields = ["acc"], params = {dtype = f32}}
 //
 // 3. `mogg-rowwise-group-row-stores`: the per-row stores, and the row-level
-//    ops only they read, move into one emit; a load at the row index outside
-//    it becomes a `mogg.rowwise.load_lane` spread by a
+//    ops only they read, move into one emit before the map phases; a load at
+//    the row index outside it becomes a `mogg.rowwise.load_lane` spread by a
 //    `mogg.rowwise.splat_lane`:
 //
 //      %b = load %b[%row]               emit {
@@ -43,7 +44,9 @@
 //
 // 4. `mogg-rowwise-set-launch-params`: the Row API's launch parameters,
 //    `num_phases`, `dtype_size` and `computationally_expensive` among them,
-//    set as the hand-written kernels set them.
+//    set as the hand-written kernels set them. A fold that reads a
+//    `mogg.rowwise.cache` doesn't count as a phase, and a cache or an emit
+//    next to a map phase keeps the row whole (`dtype_size = 0`).
 //
 //===----------------------------------------------------------------------===//
 
@@ -52,14 +55,18 @@
 #include "GraphCompiler/MODialect/MOTypes.h"
 #include "GraphCompiler/MOGGDialect/MOGGOps.h"
 #include "GraphCompiler/MOGGDialect/MOGGPasses.h"
+#include "GraphCompiler/MOGGDialect/Support/TypeTraits.h"
 #include "GraphCompiler/MOSHDialect/MOSHAttrs.h"
 #include "Mojo/KGENDialect/KGENAttrs.h"
 #include "Mojo/LITDialect/LITAttrs.h"
 #include "Support/AssertStream.h"
 
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/IRMapping.h"
 #include "mlir/IR/SymbolTable.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/PassManager.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/StringMap.h"
 
 using namespace M;
@@ -93,11 +100,18 @@ auto phases(CallRowwiseOp op) {
   return op.getBody().front().getOps<RowwisePhaseOpInterface>();
 }
 
+bool hasCache(CallRowwiseOp op) {
+  return !op.getBody().front().getOps<RowwiseCacheOp>().empty();
+}
+
 // Loads of `tensor` at `phase`'s own index.
 SmallVector<TensorLoadOp> elementLoads(RowwisePhaseOpInterface phase,
                                        Value tensor) {
-  Value index = phase.getIndexArg();
   SmallVector<TensorLoadOp> loads;
+  // A phase that reads a cache gets the cache, not the tile.
+  if (phase.getReadCache())
+    return loads;
+  Value index = phase.getIndexArg();
   phase->getRegion(0).walk([&](TensorLoadOp load) {
     if (load.getTensor() == tensor && load.getIndex() == index)
       loads.push_back(load);
@@ -105,25 +119,35 @@ SmallVector<TensorLoadOp> elementLoads(RowwisePhaseOpInterface phase,
   return loads;
 }
 
-// Without a `mogg.rowwise.tile` from MAP, the row's tile loads the input its
-// first fold reads at the element index, and each phase's load of it there
-// becomes `mogg.rowwise.tile.load`.
-LogicalResult createPlainTile(CallRowwiseOp op) {
-  if (folds(op).empty())
-    return op.emitOpError("has no fold");
-  RowwiseReduceOp first = *folds(op).begin();
-  TensorLoadOp firstLoad;
+// The two values a row's tile can hold, both read by its first fold at the
+// element index: a captured tensor's load, or a concat select over its inputs.
+TensorLoadOp capturedLoadAt(CallRowwiseOp op, RowwiseReduceOp first) {
+  TensorLoadOp found;
   first.getBody().walk([&](TensorLoadOp load) {
     if (load.getIndex() != first.getIndexArg() ||
         !llvm::is_contained(captureArgs(op), load.getTensor()))
       return WalkResult::advance();
-    firstLoad = load;
+    found = load;
     return WalkResult::interrupt();
   });
-  if (!firstLoad)
-    return op.emitOpError("has no input its first fold loads at the element "
-                          "index");
+  return found;
+}
 
+IndexConcatSelectOp concatSelectAt(RowwiseReduceOp first) {
+  IndexConcatSelectOp found;
+  first.getBody().walk([&](IndexConcatSelectOp select) {
+    if (select.getIndex() != first.getIndexArg())
+      return WalkResult::advance();
+    found = select;
+    return WalkResult::interrupt();
+  });
+  return found;
+}
+
+// Makes `load`'s tensor the row's tile: each phase's load of it at its own
+// index becomes `mogg.rowwise.tile.load`.
+LogicalResult createLoadTile(CallRowwiseOp op, RowwiseReduceOp first,
+                             TensorLoadOp firstLoad) {
   Value tensor = firstLoad.getTensor();
   auto type = cast<SimdType>(firstLoad.getType());
   OpBuilder builder = OpBuilder::atBlockBegin(&op.getBody().front());
@@ -147,6 +171,76 @@ LogicalResult createPlainTile(CallRowwiseOp op) {
   return success();
 }
 
+// Makes `select` the row's tile: the Row's load closure then reads each
+// element from the input holding it. The tile runs ahead of the body, so of the
+// body's own values the select may read only those free to recompute (a
+// constant input of the concat), which are cloned into the tile.
+LogicalResult createSelectTile(CallRowwiseOp op, RowwiseReduceOp first,
+                               IndexConcatSelectOp select) {
+  // Captures, the select's own values, and values from outside the call (such
+  // as a dynamic select's run-time shapes) are all in scope for the tile.
+  auto available = [&](Value v) {
+    Operation *owner = v.getParentRegion()->getParentOp();
+    return v == first.getIndexArg() || llvm::is_contained(captureArgs(op), v) ||
+           select->isAncestor(owner) || !op->isAncestor(owner);
+  };
+  auto recomputable = [](Value v) {
+    Operation *def = v.getDefiningOp();
+    return def && def->getNumOperands() == 0 && def->getNumRegions() == 0 &&
+           isMemoryEffectFree(def);
+  };
+  llvm::SetVector<Operation *> copied;
+  WalkResult outside = select->walk([&](Operation *inner) {
+    for (Value operand : inner->getOperands()) {
+      if (available(operand))
+        continue;
+      if (!recomputable(operand))
+        return WalkResult::interrupt();
+      copied.insert(operand.getDefiningOp());
+    }
+    return WalkResult::advance();
+  });
+  if (outside.wasInterrupted())
+    return select.emitOpError("reads a value of the row body, which the row "
+                              "tile can't");
+
+  auto type = cast<SimdType>(select.getResult().getType());
+  OpBuilder builder = OpBuilder::atBlockBegin(&op.getBody().front());
+  auto tile = RowwiseTileOp::create(builder, op.getLoc(), type);
+  Block *block = builder.createBlock(&tile.getBody());
+  IRMapping mapping;
+  mapping.map(first.getIndexArg(),
+              block->addArgument(first.getIndexArg().getType(), op.getLoc()));
+  for (Operation *def : copied)
+    builder.clone(*def, mapping);
+  YieldOp::create(builder, op.getLoc(),
+                  builder.clone(*select, mapping)->getResult(0));
+
+  OpBuilder foldBuilder(select);
+  select.getResult().replaceAllUsesWith(
+      RowwiseTileLoadOp::create(foldBuilder, select.getLoc(), type)
+          .getResult());
+  select.erase();
+  return success();
+}
+
+// Without a `mogg.rowwise.tile` from MAP, the row's tile holds what its first
+// fold reads at the element index. A captured tensor's load comes first, as a
+// fold reading one beside a concat (`sum(concat(a, b) + c)`) keeps `c` in the
+// tile.
+LogicalResult createPlainTile(CallRowwiseOp op) {
+  if (folds(op).empty())
+    return op.emitOpError("has no fold");
+  RowwiseReduceOp first = *folds(op).begin();
+  if (TensorLoadOp load = capturedLoadAt(op, first))
+    return createLoadTile(op, first, load);
+  if (IndexConcatSelectOp select = concatSelectAt(first))
+    return createSelectTile(op, first, select);
+  return op.emitOpError("has a first fold reading neither a captured tensor "
+                        "nor a concat select at its element index, the values "
+                        "a row's tile can hold");
+}
+
 LogicalResult createTile(CallRowwiseOp op) {
   if (!op.getTile() && failed(createPlainTile(op)))
     return failure();
@@ -155,7 +249,9 @@ LogicalResult createTile(CallRowwiseOp op) {
         .walk([](RowwiseTileLoadOp) { return WalkResult::interrupt(); })
         .wasInterrupted();
   });
-  op.setKeepTile(readers > 1);
+  // `Row.cache` computes from the kept tile; without it, every read of the
+  // cache computes it again.
+  op.setKeepTile(readers > 1 || hasCache(op));
   return success();
 }
 
@@ -211,27 +307,43 @@ LogicalResult bindMonoid(RowwiseReduceOp fold) {
 }
 
 LogicalResult bindMonoids(CallRowwiseOp op) {
-  Type accum;
+  SmallVector<Type> contributions;
   for (RowwiseReduceOp fold : folds(op)) {
     if (failed(bindMonoid(fold)))
       return failure();
     auto yield = cast<YieldOp>(fold.getBody().front().getTerminator());
-    for (Type yieldType : yield.getOperandTypes()) {
-      Type type = cast<SimdType>(yieldType).getElementType();
-      if (!accum ||
-          type.getIntOrFloatBitWidth() > accum.getIntOrFloatBitWidth())
-        accum = type;
+    for (Type yieldType : yield.getOperandTypes())
+      contributions.push_back(cast<SimdType>(yieldType).getElementType());
+  }
+  if (contributions.empty())
+    return success();
+  // The narrowest of the contribution types, f32 and f64 that holds every
+  // contribution exactly: f32 for bf16 with f16, as no 16-bit type does.
+  SmallVector<Type> candidates(contributions);
+  candidates.push_back(Float32Type::get(op.getContext()));
+  candidates.push_back(Float64Type::get(op.getContext()));
+  llvm::stable_sort(candidates, [](Type a, Type b) {
+    return a.getIntOrFloatBitWidth() < b.getIntOrFloatBitWidth();
+  });
+  for (Type candidate : candidates) {
+    if (llvm::all_of(contributions, [&](Type contribution) {
+          return convertsExactly(contribution, candidate);
+        })) {
+      op.setAccum(candidate);
+      return success();
     }
   }
-  if (accum)
-    op.setAccum(accum);
-  return success();
+  // TODO(GEX-4673): the mapreduce API gives each fold its own type, which
+  // lifts this limit.
+  return op.emitOpError("has fold contributions that no type holds exactly, "
+                        "which rowwise kernels do not support yet");
 }
 
 // Moves the stores at the row index, and the row-level ops only they read, into
-// one emit at the end of the body, which prints them one lane per output. A
-// load at the row index left in the body feeds a value a phase reads, so it
-// becomes a `mogg.rowwise.load_lane` spread by a `mogg.rowwise.splat_lane`.
+// one emit, which prints them one lane per output. The emit goes before the map
+// phases, which stay last. A load at the row index left in the body feeds a
+// value a phase reads, so it becomes a `mogg.rowwise.load_lane` spread by a
+// `mogg.rowwise.splat_lane`.
 LogicalResult groupRowStores(CallRowwiseOp op) {
   Block &body = op.getBody().front();
   SmallVector<TensorStoreOp> stores;
@@ -239,7 +351,9 @@ LogicalResult groupRowStores(CallRowwiseOp op) {
     if (store.getIndex() == rowArg(op))
       stores.push_back(store);
   if (!stores.empty()) {
-    OpBuilder builder = OpBuilder::atBlockEnd(&body);
+    auto maps = body.getOps<RowwiseMapOp>();
+    OpBuilder builder =
+        maps.empty() ? OpBuilder::atBlockEnd(&body) : OpBuilder(*maps.begin());
     auto emit = RowwiseEmitOp::create(builder, op.getLoc());
     Block *emitBody = builder.createBlock(&emit.getBody());
     for (TensorStoreOp store : stores)
@@ -307,29 +421,38 @@ LogicalResult setLaunchParams(CallRowwiseOp op,
     addCost(fold.getBody());
 
   // The Row API's launch parameters, set as the hand-written kernels set
-  // them (rowwise_reductions.mojo and rowwise_normalization.mojo):
+  // them (rowwise_normalization.mojo):
   //
-  //   body writes              num_phases  dtype_size       expensive
-  //   one value per row (sum)  1           0                cost >= threshold
-  //   every element (rms_norm) folds + 1   row bytes or 0   true
+  //   body writes     num_phases      dtype_size      expensive
+  //   one per row     1               0               cost >= threshold,
+  //                                                   or a multi-field fold
+  //   every element   tile folds + 1  row bytes or 0  true
   //
-  // `dtype_size` > 0 lets a long row split across blocks. rms_norm and
-  // softmax, whose folds keep one field, opt in; layer_norm, whose Welford
-  // fold keeps three, doesn't, so neither does a body with a multi-field
-  // fold. Every hand-written body that writes every element is expensive:
-  // it reads the row once per fold and writes it once.
+  // A fold of a cache isn't a phase of its own: the Row reads the cache
+  // back from registers. `dtype_size` > 0 lets a long row split across
+  // blocks. rms_norm and softmax, whose folds keep one field, opt in;
+  // layer_norm, whose Welford fold keeps three, doesn't, so neither does a
+  // body with a multi-field fold, nor one with a cache or per-row stores,
+  // which can't split.
+  // Every hand-written body that writes every element is expensive: it
+  // reads the row once per fold and writes it once. A fold with several
+  // fields (argmax's value and index) updates each of them per element.
   bool writesEveryElement = !body.getOps<RowwiseMapOp>().empty();
   bool oneFieldFolds = llvm::all_of(
       rowFolds, [](RowwiseReduceOp fold) { return fold.getNumResults() == 1; });
-  op.setNumPhases(writesEveryElement ? rowFolds.size() + 1 : 1);
+  unsigned tileFolds = llvm::count_if(rowFolds, [](RowwiseReduceOp fold) {
+    return !cast<RowwisePhaseOpInterface>(*fold).getReadCache();
+  });
+  op.setNumPhases(writesEveryElement ? tileFolds + 1 : 1);
   op.setDtypeSize(0);
-  if (writesEveryElement && oneFieldFolds) {
+  if (writesEveryElement && oneFieldFolds && !hasCache(op) &&
+      body.getOps<RowwiseEmitOp>().empty()) {
     ASSERT_STREAM(op.getTile(), << "the tile is created first");
     op.setDtypeSize(
         (op.getTile().getType().getElementType().getIntOrFloatBitWidth() + 7) /
         8);
   }
-  op.setComputationallyExpensive(writesEveryElement ||
+  op.setComputationallyExpensive(writesEveryElement || !oneFieldFolds ||
                                  elementCost >= expensiveCostThreshold);
   op.setSimdMonoidAttr(widest.getMonoidAttr());
   if (auto shape = op.getShape().getDefiningOp<ShapeCreateOp>())

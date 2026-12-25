@@ -78,14 +78,14 @@ def _mfma_format[fmt: FP6Format]() -> CDNA4F8F6F4MatrixFormat:
 # ===----------------------------------------------------------------------=== #
 
 
-def _fill_random_bytes(buf: HostBuffer[.uint8], n: Int):
+def _fill_random_bytes(mut buf: HostBuffer[.uint8], n: Int):
     """Every 6-bit code is a finite number in both FP6 encodings, so random
     bytes need no NaN/Inf filtering."""
     for i in range(n):
         buf[i] = UInt8(random_ui64(0, 255))
 
 
-def _fill_random_e8m0(buf: HostBuffer[.float8_e8m0fnu], n: Int):
+def _fill_random_e8m0(mut buf: HostBuffer[.float8_e8m0fnu], n: Int):
     """Scales clamped to E8M0 byte range [125..129] = magnitudes [0.25..4],
     keeping f32 accumulators in range while still exercising scale-dequant."""
     for i in range(n):
@@ -93,8 +93,8 @@ def _fill_random_e8m0(buf: HostBuffer[.float8_e8m0fnu], n: Int):
 
 
 def _build_routing(
-    a_offsets_host: HostBuffer[.uint32],
-    expert_ids_host: HostBuffer[.int32],
+    mut a_offsets_host: HostBuffer[.uint32],
+    mut expert_ids_host: HostBuffer[.int32],
     num_tokens_by_expert: List[Int],
     expert_ids_list: List[Int],
 ):
@@ -123,14 +123,20 @@ def _build_routing(
     MAX_THREADS_PER_BLOCK_METADATA=StaticTuple[Int32, 1](Int32(256))
 )
 def _mxfp6_matmul_ref[
-    fmt: FP6Format
+    fmt: FP6Format,
+    a_origin: ImmOrigin,
+    b_origin: ImmOrigin,
+    a_sf_origin: ImmOrigin,
+    b_sf_origin: ImmOrigin,
+    c_origin: MutOrigin,
+    mag_origin: MutOrigin,
 ](
-    a_ptr: ImmPointer[UInt8, ImmutAnyOrigin],
-    b_ptr: ImmPointer[UInt8, ImmutAnyOrigin],
-    a_sf_ptr: ImmPointer[Float8_e8m0fnu, ImmutAnyOrigin],
-    b_sf_ptr: ImmPointer[Float8_e8m0fnu, ImmutAnyOrigin],
-    c_ptr: MutPointer[Float32, MutAnyOrigin],
-    mag_ptr: MutPointer[Float32, MutAnyOrigin],
+    a_ptr: ImmPointer[UInt8, a_origin],
+    b_ptr: ImmPointer[UInt8, b_origin],
+    a_sf_ptr: ImmPointer[Float8_e8m0fnu, a_sf_origin],
+    b_sf_ptr: ImmPointer[Float8_e8m0fnu, b_sf_origin],
+    c_ptr: MutPointer[Float32, c_origin],
+    mag_ptr: MutPointer[Float32, mag_origin],
     M_dev: Int32,
     N_dev: Int32,
     K_dev: Int32,
@@ -154,8 +160,12 @@ def _mxfp6_matmul_ref[
     var magnitude = Float32(0)
 
     for ko in range(k_groups):
-        var a_scale = a_sf_ptr[unsafe_offset=m * k_groups + ko].cast[.float32]()
-        var b_scale = b_sf_ptr[unsafe_offset=n * k_groups + ko].cast[.float32]()
+        var a_scale = a_sf_ptr.unsafe_offset(m * k_groups + ko)[].cast[
+            .float32
+        ]()
+        var b_scale = b_sf_ptr.unsafe_offset(n * k_groups + ko)[].cast[
+            .float32
+        ]()
 
         # 32 elements is one MX block = 24 packed bytes, always 8-byte aligned
         # because k_bytes is a multiple of 24 whenever K is a multiple of 32.
@@ -178,8 +188,8 @@ def _mxfp6_matmul_ref[
         accum += prod.reduce_add()
         magnitude += abs(prod).reduce_add()
 
-    c_ptr[unsafe_offset=m * Int(c_row_stride) + n] = accum
-    mag_ptr[unsafe_offset=m * Int(c_row_stride) + n] = magnitude
+    c_ptr.unsafe_offset(m * Int(c_row_stride) + n)[] = accum
+    mag_ptr.unsafe_offset(m * Int(c_row_stride) + n)[] = magnitude
 
 
 def _per_expert_reference[
@@ -208,7 +218,17 @@ def _per_expert_reference[
         if num_tokens <= 0 or expert_id < 0:
             continue
 
-        ctx.enqueue_function[_mxfp6_matmul_ref[fmt]](
+        ctx.enqueue_function[
+            _mxfp6_matmul_ref[
+                fmt,
+                ImmOrigin(origin_of(a_dev)),
+                ImmOrigin(origin_of(b_dev)),
+                ImmOrigin(origin_of(a_scales_dev)),
+                ImmOrigin(origin_of(b_scales_dev)),
+                origin_of(c_ref_dev),
+                origin_of(mag_dev),
+            ]
+        ](
             a_dev.unsafe_ptr().unsafe_offset(token_start * K_BYTES),
             b_dev.unsafe_ptr().unsafe_offset(expert_id * N * K_BYTES),
             a_scales_dev.unsafe_ptr().unsafe_offset(token_start * scale_K),

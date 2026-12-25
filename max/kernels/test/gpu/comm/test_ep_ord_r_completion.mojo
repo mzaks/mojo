@@ -15,7 +15,7 @@
 Rank-level completion lets a fused consumer acquire ONCE per source rank
 instead of checking each expert's word. That is only sound if the elected
 producer's single system-scope release carries every other producer's state --
-which the `ACQUIRE_RELEASE` election chain establishes. This test runs the
+which the `acquire_release` election chain establishes. This test runs the
 protocol across REAL peer-mapped memory on two GPUs, both directions:
 
   - producers on the SOURCE GPU write payload markers and per-expert count
@@ -25,7 +25,7 @@ protocol across REAL peer-mapped memory on two GPUs, both directions:
     frozen sentinel discipline (flag value == n_experts_per_device);
   - the consumer on the DESTINATION GPU spins with system-scope ACQUIRE on the
     rank flag only, then validates every count word and payload marker with no
-    further acquire, and restores the `MAX_FINITE` sentinel -- the
+    further acquire, and restores the `max_finite` sentinel -- the
     destination-restore rule of the frozen protocol;
   - repeated back-to-back generations reuse the counter without host resets
     between generations (the elected producer restores it).
@@ -43,16 +43,16 @@ from std.testing import assert_equal, assert_true
 comptime N_EXPERTS = 16  # producers per direction = destination local experts
 comptime PAYLOAD_PER_EXPERT = 32
 comptime RANK_FLAG_OFFSET = N_EXPERTS  # dedicated tail word past the grid
-comptime SENTINEL = UInt64.MAX_FINITE
+comptime SENTINEL = UInt64.max_finite
 comptime FLAG_VALUE = UInt64(N_EXPERTS)  # frozen: n_experts_per_device
 comptime N_GENERATIONS = 8
 
 
 def producer_kernel(
-    peer_recv_count: MutPointer[UInt64, MutUntrackedOrigin],
-    peer_payload: MutPointer[UInt64, MutUntrackedOrigin],
-    rank_completion_counter: MutPointer[Int32, MutUntrackedOrigin],
-    tickets: MutPointer[Int32, MutUntrackedOrigin],
+    peer_recv_count: MutPointer[UInt64, MutUnsafeUntrackedOrigin],
+    peer_payload: MutPointer[UInt64, MutUnsafeUntrackedOrigin],
+    rank_completion_counter: MutPointer[Int32, MutUnsafeUntrackedOrigin],
+    tickets: MutPointer[Int32, MutUnsafeUntrackedOrigin],
     generation: UInt64,
 ):
     """One single-thread block per expert on the SOURCE GPU (peer writes).
@@ -67,17 +67,17 @@ def producer_kernel(
     # Unique per-(generation, expert, slot) payload markers, stored directly
     # into the destination GPU's buffer, BEFORE the election.
     for i in range(PAYLOAD_PER_EXPERT):
-        peer_payload[expert * PAYLOAD_PER_EXPERT + i] = (
+        peer_payload.unsafe_offset(expert * PAYLOAD_PER_EXPERT + i)[] = (
             generation * 100_000 + UInt64(expert) * 100 + UInt64(i)
         )
 
     if thread_idx.x == 0:
-        var ptrs = Array[MutPointer[UInt64, MutUntrackedOrigin], 1](
+        var ptrs = Array[MutPointer[UInt64, MutUnsafeUntrackedOrigin], 1](
             fill=peer_recv_count
         )
         # The 1-entry peer array already points AT the peer, so index 0 is
         # the true remote buffer.
-        tickets[expert] = ep_signal_completion[
+        tickets.unsafe_offset(expert)[] = ep_signal_completion[
             False,
             n_experts_per_device=N_EXPERTS,
             has_rank_flag=True,
@@ -94,9 +94,9 @@ def producer_kernel(
 
 
 def consumer_kernel(
-    recv_count: MutPointer[UInt64, MutUntrackedOrigin],
-    payload: MutPointer[UInt64, MutUntrackedOrigin],
-    result: MutPointer[Int32, MutUntrackedOrigin],
+    recv_count: MutPointer[UInt64, MutUnsafeUntrackedOrigin],
+    payload: MutPointer[UInt64, MutUnsafeUntrackedOrigin],
+    result: MutPointer[Int32, MutUnsafeUntrackedOrigin],
     generation: UInt64,
 ):
     """Destination GPU: one system-scope ACQUIRE on the rank flag only."""
@@ -105,11 +105,11 @@ def consumer_kernel(
 
     # Spin exactly as the fused activation gate does: sentinel until the
     # elected producer's release lands from the peer GPU.
-    var flag = Atomic[UInt64].load[ordering=Ordering.ACQUIRE](
+    var flag = Atomic[UInt64].load[ordering=.acquire](
         recv_count.unsafe_offset(RANK_FLAG_OFFSET)
     )
     while flag == SENTINEL:
-        flag = Atomic[UInt64].load[ordering=Ordering.ACQUIRE](
+        flag = Atomic[UInt64].load[ordering=.acquire](
             recv_count.unsafe_offset(RANK_FLAG_OFFSET)
         )
 
@@ -121,18 +121,18 @@ def consumer_kernel(
     # payload byte must be visible -- with NO further acquire and NO wait on
     # any per-expert word (progress data, never eligibility).
     for e in range(N_EXPERTS):
-        if recv_count[e] != generation * 100_000 + UInt64(e):
+        if recv_count.unsafe_offset(e)[] != generation * 100_000 + UInt64(e):
             bad += 1
         for i in range(PAYLOAD_PER_EXPERT):
             var want = generation * 100_000 + UInt64(e) * 100 + UInt64(i)
-            if payload[e * PAYLOAD_PER_EXPERT + i] != want:
+            if payload.unsafe_offset(e * PAYLOAD_PER_EXPERT + i)[] != want:
                 bad += 1
-    result[0] = bad
+    result[] = bad
 
     # Destination-restore rule (frozen protocol): the CONSUMER restores the
     # sentinel after consuming the dispatch, so a stale flag can never satisfy
     # the next generation's wait.
-    Atomic[UInt64].store[ordering=Ordering.RELEASE](
+    Atomic[UInt64].store[ordering=.release](
         recv_count.unsafe_offset(RANK_FLAG_OFFSET), SENTINEL
     )
 

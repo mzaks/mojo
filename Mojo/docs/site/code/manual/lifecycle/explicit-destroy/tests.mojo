@@ -101,11 +101,11 @@ from std.testing import assert_equal, assert_raises
 
 # --- Recording helper: an origin-erased handle to a list of events ---
 
-comptime Recorder = Pointer[List[String], MutUntrackedOrigin]
+comptime Recorder = Pointer[List[String], MutUnsafeUntrackedOrigin]
 
 
 def recorder(mut events: List[String]) -> Recorder:
-    return Pointer(to=events).unsafe_origin_cast[MutUntrackedOrigin]()
+    return Pointer(to=events).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
 
 
 def record(into: Recorder, var event: String):
@@ -202,9 +202,9 @@ def test_cleanup_order_with_a_guard() raises:
     var events = List[String]()
     var log = recorder(events)
 
-    var guard = MutexGuard(log)
+    var guard_value = MutexGuard(log)
     record(log, "critical section")
-    guard^.unlock()  # the lock releases exactly here
+    guard_value^.unlock()  # the lock releases exactly here
 
     var expected = ["locked", "critical section", "unlocked"]
     for i in range(len(expected)):

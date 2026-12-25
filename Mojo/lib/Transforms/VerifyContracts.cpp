@@ -43,6 +43,7 @@
 #include "Mojo/KGENDialect/KGENAttrs.h"
 #include "Mojo/KGENDialect/KGENOps.h"
 #include "Mojo/LITDialect/LITOps.h"
+#include "Mojo/LITDialect/LITUtils.h"
 #include "Mojo/POPDialect/POPAttrs.h"
 #include "Mojo/TransformUtils/ContractUtils.h"
 #include "mlir/IR/AttrTypeSubElements.h"
@@ -236,6 +237,12 @@ std::optional<int64_t> comptimeIntValue(StringRef type) {
   return n;
 }
 
+/// Whether a printed mode type of a layout's shape or strides is an extent
+/// known only at run time: an integer (`Int`, `Scalar[dtype]`).
+bool isRuntimeExtent(StringRef type) {
+  return type.starts_with("@std::@simd::@SIMD<");
+}
+
 /// Whether printed parameter or type text names SIMD width 1.
 bool isWidthOne(StringRef text) {
   return text.contains("{1}") || text.contains("_mlir_value = 1}");
@@ -323,6 +330,21 @@ LIT::StructType closureTypeOf(Type type) {
   return st;
 }
 
+/// The type value `attr` is a view of: a type passed where a wider trait is
+/// expected (`upcast`), or given conformances it does not declare itself
+/// (`extension`, how a closure whose convention differs from the trait's is
+/// passed), is the same type.
+TypedAttr stripTypeViews(TypedAttr attr) {
+  while (true) {
+    if (auto upcast = dyn_cast<UpcastAttr>(attr))
+      attr = upcast.getInputTypeValue();
+    else if (auto extension = dyn_cast<ExtensionAttr>(attr))
+      attr = extension.getAnchor();
+    else
+      return attr;
+  }
+}
+
 /// A capture of a local closure the closure writes: the parameter of its
 /// storage struct (printed) is a mutable origin.
 bool mutableCapture(StringRef param) {
@@ -338,6 +360,20 @@ struct UnreachedClosures {
   DenseSet<Operation *> closures;
 };
 
+/// The traits of functions to call, one per convention of the closure's
+/// `self` (a closure conforms to those its own convention allows).
+constexpr StringRef closureTraits[] = {UNI_CLOSURE_TRAIT_IMM_NAME,
+                                       UNI_CLOSURE_TRAIT_MUT_NAME,
+                                       UNI_CLOSURE_TRAIT_DEINIT_NAME};
+
+/// Whether `type` is a parameter of a closure trait, or names one.
+bool namesClosureTrait(Type type) {
+  std::string text = printed(type);
+  return llvm::any_of(closureTraits, [&](StringRef name) {
+    return StringRef(text).contains(name);
+  });
+}
+
 /// Whether `callee` takes its argument `index` as a function to call (a
 /// parameter of the closure trait, `func: Some[def(Int)]` or `F:
 /// def(var T)`): a local closure passed there is handed to be called, not
@@ -351,7 +387,7 @@ bool closureParam(LIT::FnOp callee, unsigned index) {
   Type type = entry.getArgument(index).getType();
   if (auto ref = dyn_cast<LIT::RefType>(type))
     type = ref.getElementType();
-  return StringRef(printed(type)).contains("##__mojo_closure__##");
+  return namesClosureTrait(type);
 }
 
 /// The source file of a location, when it has one.
@@ -440,7 +476,7 @@ static std::optional<Sort> layoutIndexType(StringRef text) {
     rest = rest.drop_front(open + 1);
     for (StringRef element : listElements(rest)) {
       int64_t size;
-      if (element.starts_with("@std::@utils::@coord::@RuntimeInt<")) {
+      if (isRuntimeExtent(element)) {
         known = false;
       } else if (element.starts_with("@std::@utils::@coord::@ComptimeInt<") &&
                  sizeRe.match(element, &m) && !m[1].getAsInteger(10, size)) {
@@ -2143,10 +2179,11 @@ struct MatchFrame {
   SmallVector<State> nexts, completes;
 };
 
-/// A `lit.try` being walked: the paths that raise into its `except` region.
+/// A `lit.try` being walked: the paths that raise into each of its `except`
+/// regions.
 struct TryFrame {
   StringRef label;
-  SmallVector<State> raises;
+  SmallVector<SmallVector<State>> raises;
 };
 
 /// A candidate loop invariant: `lhs op rhs`, where `lhs` is a place and
@@ -2246,7 +2283,9 @@ bool leavesMemory(Operation *op) {
            name.starts_with("variant.");
   }
   if (name.consume_front("lit.")) {
-    static const llvm::StringSet<> lit({"alias.decl",
+    static const llvm::StringSet<> lit({"access.scope",
+                                        "access.yield",
+                                        "alias.decl",
                                         "bind_params",
                                         "break",
                                         "continue",
@@ -2260,6 +2299,7 @@ bool leavesMemory(Operation *op) {
                                         "loop.continue",
                                         "loop.yield",
                                         "raise",
+                                        "ref.assume_referent_lifetime",
                                         "ref.from_kgen_ptr",
                                         "ref.from_pointer",
                                         "ref.immut",
@@ -2268,8 +2308,8 @@ bool leavesMemory(Operation *op) {
                                         "ref.pack.create",
                                         "ref.pack.extract",
                                         "ref.struct.ger",
-                                        "ref.to_kgen_ptr",
                                         "ref.to_pointer",
+                                        "ref.union.cast",
                                         "ref.upcast",
                                         "return",
                                         "struct.decl",
@@ -2335,8 +2375,6 @@ bool leavesMemory(Operation *op) {
                                         "stack_alloc.lifetime.end",
                                         "stack_alloc.lifetime.start",
                                         "stack_allocation",
-                                        "string.address",
-                                        "string.size",
                                         "sub",
                                         "trunc",
                                         "union.bitcast",
@@ -2669,6 +2707,11 @@ public:
     if (auto sugar = dyn_cast<SugarAttr>(attr))
       if (auto canonical = dyn_cast<TypedAttr>(sugar.getCanonical()))
         return finiteChoice(canonical, unknown, choices, depth + 1);
+    if (auto chain = dyn_cast<PropositionChainAttr>(attr))
+      return chain.getKind() == PropositionChainKind::Or &&
+             llvm::all_of(chain.getOperands(), [&](TypedAttr op) {
+               return finiteChoice(op, unknown, choices, depth + 1);
+             });
     auto expr = dyn_cast<ParamOperatorAttr>(attr);
     auto identical = dyn_cast<ParamIdenticalAttr>(attr);
     if (!expr && !(identical && identical.getOperands().size() == 2))
@@ -2752,8 +2795,7 @@ public:
       SmallVector<std::string> open;
       for (auto &entry : instanceFrames[k].values) {
         TypedAttr value = entry.second;
-        while (auto upcast = dyn_cast<UpcastAttr>(value))
-          value = upcast.getInputTypeValue();
+        value = stripTypeViews(value);
         if (auto ref = dyn_cast<ParamDeclRefAttr>(value);
             ref && !bound(next, ref.getName()))
           open.push_back(entry.first().str());
@@ -2984,6 +3026,9 @@ private:
   DenseMap<Value, Loc> refArgs; // Contract block arguments bound to places.
   /// The function's reference arguments and local variables.
   SmallVector<Value> roots;
+  /// The references made with an origin of their own (their origins' names,
+  /// quoted): the origin is not the only one of the storage.
+  SmallVector<std::pair<std::string, Value>> freshOrigins;
   /// The local variables that are never borrowed (see `encode`).
   DenseSet<Value> unborrowed;
   /// What the last `writtenRoots` found written by name, also where the
@@ -3791,7 +3836,8 @@ private:
     if (isa<LIT::VarDeclOp>(def))
       return Loc{ref, ""};
     // The same place, seen as immutable, rebound, or with a wider origin.
-    if (isa<LIT::RefImmutOp, RebindOp, LIT::RefUpcastOp>(def))
+    if (isa<LIT::RefImmutOp, RebindOp, LIT::RefUpcastOp,
+            LIT::RefAssumeReferentLifetimeOp>(def))
       return placeOf(def->getOperand(0));
     // A reference taken apart into its pointer and put together again (how
     // a tuple pattern takes the elements out of the tuple): the same place.
@@ -4147,6 +4193,17 @@ private:
       std::string name = quotedOriginName(root);
       if (!name.empty() && origin.contains(name))
         named.push_back(root);
+    }
+    // An origin an op declared for storage that has others too: the place the
+    // reference denotes, or any if that is not known.
+    for (const auto &[name, ref] : freshOrigins) {
+      if (!origin.contains(name))
+        continue;
+      std::optional<Loc> place = placeOf(ref);
+      if (!place)
+        return std::nullopt;
+      if (!llvm::is_contained(named, place->root))
+        named.push_back(place->root);
     }
     // The arguments of the bodies walked inline, innermost first.
     bool matched = false;
@@ -4659,7 +4716,6 @@ private:
           op.starts_with("lit.var.lifetime.") ||
           op.starts_with("lit.ownership.") || op.starts_with("debuginfo.") ||
           op == "kgen.contract.entry" || op == "lit.ref.to_pointer" ||
-          op == "lit.ref.to_kgen_ptr" ||
           (isa<LIT::MemcpyOp>(user) && use.getOperandNumber() == 0))
         continue;
       if (isa<RebindOp, LIT::RefUpcastOp, LIT::RefStructGEROp>(user)) {
@@ -4778,7 +4834,8 @@ private:
   /// Calls that leave memory as it is, although their bodies are not
   /// followed: the contract checks, which return or abort, and `index(i)`,
   /// the value of an `Indexer` (assumed of every implementation of
-  /// `__mlir_index__`, which the call's generic body does not name).
+  /// `__mlir_index__`, which the call's generic body does not name). And
+  /// `rebind(x)`, which gives a value (or a reference) another type.
   static bool leavesMemory(LIT::CallOp call) {
     // (By the symbol's parts: printing the callee of every call looked at
     // took a quarter more time than the verification without this.)
@@ -4790,13 +4847,28 @@ private:
       return false;
     return nested[1].getValue() == "_verification" ||
            (nested[1].getValue() == "int" && nested.size() == 3 &&
-            nested[2].getValue().starts_with("index["));
+            nested[2].getValue().starts_with("index[")) ||
+           (nested[1].getValue() == "rebind" && nested.size() == 3 &&
+            nested[2].getValue().starts_with("rebind["));
+  }
+
+  /// `Pointer(to=x)`: takes the address of `x` and touches nothing. What is
+  /// later written through the pointer is found where that is done.
+  static bool takesAddress(LIT::CallOp call) {
+    SymbolRefAttr symbol = call.getDirectCallee();
+    if (!symbol || symbol.getRootReference().getValue() != "std")
+      return false;
+    ArrayRef<FlatSymbolRefAttr> nested = symbol.getNestedReferences();
+    return nested.size() == 4 && nested[0].getValue() == "memory" &&
+           nested[1].getValue() == "pointer" &&
+           nested[2].getValue() == "Pointer" &&
+           nested[3].getValue().starts_with("__init__(to:");
   }
 
   /// Mode `k` of a concrete layout's shape (or of its strides), for the
   /// type expression `LayoutType._shape_types[k]` (`TileTensor.dim[k]`
   /// reads its extent through it) with `LayoutType` bound by the frames to a
-  /// `Layout` and `k` a constant: `ComptimeInt[n]`, `RuntimeInt[dtype]` or a
+  /// `Layout` and `k` a constant: `ComptimeInt[n]`, `Scalar[dtype]` or a
   /// nested `Coord`, and in `scope` the frame its own parameters belong to.
   /// Null for anything else.
   TypedAttr shapeElement(TypedAttr attr, ParamFrame **scope) {
@@ -5025,7 +5097,7 @@ private:
           // Given a reference to memory that is not a local or an argument
           // of this function, which it may write.
           for (auto [index, operand] : llvm::enumerate(call.getOperands()))
-            if (!localOrArgument(operand) &&
+            if (!localOrArgument(operand) && !takesAddress(call) &&
                 (operandWritten(callee, operand, index) ||
                  (reads && operandUsed(callee, operand, index))))
               callee = {};
@@ -5668,6 +5740,21 @@ private:
             if (!name)
               return;
             field = "/" + name.getValue().str() + field;
+          } else if (isa<LIT::VarDeclOp>(def)) {
+            // The clause's own local, which holds an argument passed by
+            // value.
+            Value held;
+            for (Operation *user : pointer.getUsers())
+              if (isa<LIT::RefStoreOp>(user) &&
+                  user->getOperand(1) == pointer) {
+                if (held)
+                  return;
+                held = user->getOperand(0);
+              }
+            if (!held)
+              return;
+            pointer = held;
+            continue;
           } else if (!isa<LIT::RefImmutOp, RebindOp, LIT::RefUpcastOp,
                           LIT::RefLoadOp>(def))
             return;
@@ -5802,7 +5889,8 @@ private:
       if (auto formal = dyn_cast<BlockArgument>(place.formal))
         if (formal.getArgNumber() < conventions.size() &&
             (conventions[formal.getArgNumber()] == ArgConvention::OwnedMem ||
-             conventions[formal.getArgNumber()] == ArgConvention::DeinitMem))
+             isDeinitArgument(conventions[formal.getArgNumber()]) ||
+             isOwnedRegisterArgument(conventions[formal.getArgNumber()])))
           continue;
       MaybeTerm pointer = clausePointer(place.formal, place.path, state);
       if (!pointer)
@@ -6215,11 +6303,10 @@ private:
     auto handlePointer = [&](const char *field) -> std::optional<Allocation> {
       if (ops.empty())
         return std::nullopt;
-      std::optional<Loc> self = placeOf(ops[0]);
-      if (!self)
+      MaybeTerm pointer = clausePointer(ops[0], field, state);
+      if (!pointer)
         return std::nullopt;
-      auto it = pointerBases.find(load(Loc{self->root, self->path + field},
-                                       state, Sort{false, 64, false}));
+      auto it = pointerBases.find(*pointer);
       if (it == pointerBases.end())
         return std::nullopt;
       return it->second;
@@ -6326,10 +6413,10 @@ private:
       checkAlive(at, "Pointer.__getitem__", *a, state);
     } else if (path.starts_with("unsafe_write(") ||
                path.starts_with("unsafe_write[") ||
-               path.starts_with("unsafe_write_move_from(")) {
+               path.starts_with("unsafe_write_move_from")) {
       checkAlive(at, "Pointer.unsafe_write", *a, state);
       // The source of a move is left uninitialized.
-      if (path.starts_with("unsafe_write_move_from(") && ops.size() >= 2)
+      if (path.starts_with("unsafe_write_move_from") && ops.size() >= 2)
         if (std::optional<Allocation> src = allocationOf(ops[1], state);
             src && src->storage.empty()) {
           checkInitialized(at, "Pointer.unsafe_write_move_from", *src,
@@ -6452,10 +6539,7 @@ private:
     auto fieldBefore = [&](const char *field) -> MaybeTerm {
       if (ops.empty())
         return std::nullopt;
-      std::optional<Loc> self = placeOf(ops[0]);
-      if (!self)
-        return std::nullopt;
-      return load(Loc{self->root, self->path + field}, before, handle);
+      return clausePointer(ops[0], field, before);
     };
     if (path.starts_with("std::memory::alloc::Allocation::into_managed(")) {
       if (MaybeTerm pointer = fieldBefore("/_alloc/_ptr"))
@@ -6541,7 +6625,8 @@ private:
       at.offset = define(i64, "(bvadd " + a->offset + " " + *k + ")");
       return at;
     };
-    if ((path.starts_with("__add__[") || path.starts_with("unsafe_offset[")) &&
+    if ((path.starts_with("unsafe_offset(") ||
+         path.starts_with("unsafe_offset[")) &&
         ops.size() == 2) {
       if (std::optional<Allocation> at = moved(ops[1]))
         pointerBases[term(result, state)] = *at;
@@ -6552,7 +6637,9 @@ private:
       pointerBases[term(result, state)] = *a;
     } else if (path.starts_with("__getitem__(") && ops.size() == 1) {
       pointeeRefs[result] = *a;
-    } else if (path.starts_with("__getitem__[") && ops.size() == 2) {
+    } else if ((path.starts_with("__getitem__(") ||
+                path.starts_with("__getitem__[")) &&
+               ops.size() == 2) {
       if (std::optional<Allocation> at = moved(ops[1]))
         pointeeRefs[result] = *at;
     }
@@ -6631,7 +6718,7 @@ private:
           (path.consume_front("std::memory::pointer::Pointer::") &&
            (path.contains("take_pointee") || path.contains("deinit_pointee") ||
             path.contains("swap_pointees") ||
-            path.starts_with("unsafe_write_move_from("))))
+            path.starts_with("unsafe_write_move_from"))))
         destroys = true;
     });
     return destroys;
@@ -7029,7 +7116,7 @@ private:
       state.alive = false;
       return;
     }
-    if (opName == "hlcf.comptime.yield") {
+    if (opName == "hlcf.comptime.yield" || isa<LIT::AccessYieldOp>(op)) {
       state.yields.clear();
       for (Value operand : op->getOperands())
         state.yields.push_back(term(operand, state));
@@ -7084,13 +7171,13 @@ private:
       walkMatch(matchOp, state);
       return;
     }
-    if (isa<LIT::TryRaiseOp>(op)) {
+    if (auto raise = dyn_cast<LIT::TryRaiseOp>(op)) {
       TryFrame *frame = findFrame(tries, labelOf(op));
       if (!frame) {
         state.alive = false; // Raised out of the function.
         return;
       }
-      frame->raises.push_back(state);
+      frame->raises[raise.getHandlerIndex()].push_back(state);
       state.alive = false;
       return;
     }
@@ -7108,6 +7195,10 @@ private:
     }
     if (auto tryOp = dyn_cast<LIT::TryOp>(op)) {
       walkTry(tryOp, state);
+      return;
+    }
+    if (auto scope = dyn_cast<LIT::AccessScopeOp>(op)) {
+      walkAccessScope(scope, state);
       return;
     }
     if (op->getNumRegions()) {
@@ -7273,6 +7364,22 @@ private:
     state = std::move(joined);
   }
 
+  /// `lit.access.scope`: its body runs once, and what it yields are its
+  /// results. The restriction on accesses is the lifetime checker's.
+  void walkAccessScope(LIT::AccessScopeOp scope, State &state) {
+    SmallVector<std::string> outer = state.yields;
+    state.yields.clear();
+    walkBlock(scope.getBody().front(), state);
+    SmallVector<std::string> results = state.yields;
+    if (scope->getNumResults()) {
+      // A body that does not reach its yield gives unknowns.
+      if (results.size() != scope->getNumResults())
+        results.clear();
+      bindResults(scope, results);
+    }
+    state.yields = std::move(outer);
+  }
+
   /// `hlcf.comptime.if`: elaboration keeps the first arm whose condition (a
   /// parameter expression in `conds`) is true, or the else arm (the last
   /// region). Conditions are evaluated with `paramTerm`, so a literal or an
@@ -7404,26 +7511,30 @@ private:
   std::set<std::string> iterationTerms;
 
   void walkTry(LIT::TryOp tryOp, State &state) {
-    if (tryOp->getNumRegions() < 2 || tryOp->getNumResults()) {
+    // (A `finally` is gone by now: lowering copied it to where it runs.)
+    if (tryOp.hasFinally() || tryOp->getNumResults()) {
       notAnalyzed(tryOp, state);
       return;
     }
     TryFrame frame{labelOf(tryOp), {}};
+    frame.raises.resize(tryOp.getExceptRegions().size());
     tries.push_back(&frame);
     State body = state;
-    walkBlock(tryOp->getRegion(0).front(), body);
+    walkBlock(tryOp.getTryRegion().front(), body);
     tries.pop_back();
     SmallVector<State> after;
-    // The paths that raised run the `except` region.
-    State raised = merge(frame.raises);
-    if (raised.alive) {
-      walkBlock(tryOp->getRegion(1).front(), raised);
+    // The paths that raised run the `except` region they raise into.
+    for (auto [region, raises] :
+         llvm::zip_equal(tryOp.getExceptRegions(), frame.raises)) {
+      State raised = merge(raises);
+      if (!raised.alive)
+        continue;
+      walkBlock(region.front(), raised);
       after.push_back(std::move(raised));
     }
-    // The paths that completed run the `else` region, if there is one.
+    // The paths that completed run the `else` region.
     if (body.alive) {
-      if (tryOp->getNumRegions() > 2 && !tryOp->getRegion(2).empty())
-        walkBlock(tryOp->getRegion(2).front(), body);
+      walkBlock(tryOp.getElseRegion().front(), body);
       after.push_back(std::move(body));
     }
     State joined = merge(after);
@@ -7814,8 +7925,9 @@ private:
                   addOrigin(origin);
           confined = false;
         } else if (op->getNumRegions() && !seen.count(op) &&
-                   !isa<HLCF::IfOp, HLCF::LoopOp, LIT::TryOp, RequiresOp,
-                        EnsuresOp, OldOp, ForallOp>(op) &&
+                   !isa<HLCF::IfOp, HLCF::LoopOp, LIT::TryOp,
+                        LIT::AccessScopeOp, RequiresOp, EnsuresOp, OldOp,
+                        ForallOp>(op) &&
                    op->getName().getStringRef() != "hlcf.comptime.if" &&
                    op->getName().getStringRef() != "hlcf.comptime.for") {
           all = true;
@@ -8081,7 +8193,7 @@ private:
       // At the loop's own index (`xs[v]`, not `xs[base + v]`).
       auto index =
           symbol && boundParamValues(symbol).size() >= 3
-              ? dyn_cast<ParamOperatorAttr>(boundParamValues(symbol)[2])
+              ? dyn_cast<ParamOperatorAttr>(boundParamValues(symbol).back())
               : ParamOperatorAttr();
       candidate = candidate ||
                   (ref && !ref.isMutableKnown(false) && index &&
@@ -9774,7 +9886,10 @@ private:
            {"tile[", "vectorize[", "dim[", "_valid_dim[", "__getitem__",
             "__setitem__", "load[", "store[", "_indices_in_bounds",
             "_access_in_bounds", "_vectorize_in_bounds", "_tile_in_bounds",
-            "_tile_coords_in_bounds", "_tile_shape_in_bounds"})
+            "_tile_coords_in_bounds", "_tile_shape_in_bounds",
+            // (A copy is the same tile: see `evalTileTensor`; dropping one
+            // reads no element.)
+            "__init__(copy:", "__init__(move:", "__deinit__("})
         if (path.starts_with(method))
           return;
     for (Value operand : call.getOperands()) {
@@ -10050,7 +10165,7 @@ private:
           if (auto st = structTypeOf(mode.getTypeValue())) {
             std::string symbol = printed(st.getSymbol());
             if (symbol == "@std::@utils::@coord::@ComptimeInt" ||
-                symbol == "@std::@utils::@coord::@RuntimeInt")
+                symbol == "@std::@simd::@SIMD")
               return "false";
           }
     if (auto witness = dyn_cast<GetWitnessAttr>(attr);
@@ -10060,18 +10175,20 @@ private:
       return layoutWitness(witness.getWitnessName(),
                            layoutKey(witness.getTypeValue()));
     // `TileTensor.flat_rank`: `_Flattened[*Self.LayoutType._shape_types]
-    // .length`, a `param_list.size` of lists built from the layout's
-    // `_shape_types` witness alone, which is what the layout's `flat_rank`
+    // .length`, the size of the list a `type_tree.rec` folds the layout's
+    // `_shape_types` witness into, which is what the layout's `flat_rank`
     // witness counts: the same term, so `comptime assert t.flat_rank == 2`
     // reaches a clause on `t.LayoutType.flat_rank`.
     if (auto size = dyn_cast<ParamListSizeAttr>(attr);
-        size && !sort.isBool && sort.width == 64) {
+        size && !sort.isBool && sort.width == 64 &&
+        isa<TypeTreeRecAttr>(unwrapValue(size.getParamList()))) {
       std::optional<std::string> layout;
       bool other = false;
       attr.walk([&](GetWitnessAttr witness) {
         StringRef name = witness.getWitnessName();
-        // The element types `_Flattened` recurses through.
-        if (name == "_ParamListType")
+        // What the fold asks of each mode: a tuple's leaves are its
+        // elements', any other mode is one leaf.
+        if (name == "is_tuple")
           return;
         if (name != "_shape_types" && name != "__shape_types") {
           other = true;
@@ -10089,10 +10206,11 @@ private:
     // that is known only at run time.
     if (auto bind = dyn_cast<BindParamsAttr>(attr);
         bind && !sort.isBool && sort.width == 64 &&
-        bind.getParamValues().size() == 1)
+        bind.getParams().isFullyBound() && bind.getParams().size() == 1)
       if (auto witness = dyn_cast<GetWitnessAttr>(bind.getGenerator());
           witness && witness.getWitnessName() == "static_shape") {
-        std::string k = paramTerm(bind.getParamValues()[0], sort, depth + 1);
+        std::string k =
+            paramTerm(bind.getParams().getBoundValues()[0], sort, depth + 1);
         static llvm::Regex constRe("^\\(_ bv([0-9]+) 64\\)$");
         SmallVector<StringRef> m;
         int64_t index;
@@ -10112,10 +10230,11 @@ private:
     // which `_access_in_bounds` of a tile of the layout reads too.
     if (auto bind = dyn_cast<BindParamsAttr>(attr);
         bind && !sort.isBool && sort.width == 64 &&
-        bind.getParamValues().size() == 1)
+        bind.getParams().isFullyBound() && bind.getParams().size() == 1)
       if (auto witness = dyn_cast<GetWitnessAttr>(bind.getGenerator());
           witness && witness.getWitnessName() == "static_stride") {
-        std::string k = paramTerm(bind.getParamValues()[0], sort, depth + 1);
+        std::string k =
+            paramTerm(bind.getParams().getBoundValues()[0], sort, depth + 1);
         static llvm::Regex constRe("^\\(_ bv([0-9]+) 64\\)$");
         SmallVector<StringRef> m;
         int64_t index;
@@ -10201,6 +10320,15 @@ private:
           isScalar(extract.getStructValue().getType()) &&
           sortOf(extract.getStructValue().getType()).width == 64)
         return paramTerm(extract.getStructValue(), sort, depth + 1);
+    // `a and b` and `a or b` of a constraint.
+    if (auto chain = dyn_cast<PropositionChainAttr>(attr);
+        chain && sort.isBool && chain.getNumOperands() != 0) {
+      std::string all =
+          chain.getKind() == PropositionChainKind::And ? "(and" : "(or";
+      for (TypedAttr op : chain.getOperands())
+        all += " " + paramTerm(op, sort, depth + 1);
+      return define(sort, all + ")");
+    }
     // "All operands denote the same value": for integers and Booleans,
     // equality; anything else (types, structs) stays unknown.
     if (auto identical = dyn_cast<ParamIdenticalAttr>(attr);
@@ -10669,6 +10797,12 @@ private:
   void registerLocals(Operation *scope) {
     if (!localsRegistered.insert(scope).second)
       return;
+    scope->walk([&](Operation *op) {
+      if (!isa<LIT::RefFromPointerOp, LIT::RefAssumeReferentLifetimeOp>(op))
+        return;
+      if (std::string name = quotedOriginName(op->getResult(0)); !name.empty())
+        freshOrigins.push_back({name, op->getResult(0)});
+    });
     scope->walk([&](LIT::VarDeclOp decl) {
       Value root = decl->getResult(0);
       roots.push_back(root);
@@ -10743,7 +10877,17 @@ private:
          llvm::enumerate(entry.getArguments(), call.getOperands())) {
       auto ref = dyn_cast<LIT::RefType>(arg.getType());
       if (!ref) {
-        values[arg] = term(operand, state);
+        // A closure that takes its argument by value, called through a trait
+        // whose functions take a reference to it (`def(var T)`).
+        std::optional<Loc> from =
+            isa<LIT::RefType>(operand.getType()) ? placeOf(operand)
+                                                 : std::nullopt;
+        if (from)
+          values[arg] = load(*from, state, arg.getType());
+        else if (isa<LIT::RefType>(operand.getType()))
+          values[arg] = declare(sortOf(arg.getType()), "a");
+        else
+          values[arg] = term(operand, state);
         continue;
       }
       refArgs.erase(arg);
@@ -10825,7 +10969,9 @@ private:
     Attribute callee = call.getCallee();
     ArrayRef<TypedAttr> own;
     if (auto bind = dyn_cast<BindParamsAttr>(callee)) {
-      own = bind.getParamValues();
+      if (!bind.getParams().isFullyBound())
+        return false;
+      own = bind.getParams().getBoundValues();
       callee = bind.getGenerator();
     }
     auto witness = dyn_cast<GetWitnessAttr>(callee);
@@ -10843,10 +10989,10 @@ private:
       return false;
     LIT::FnOp impl;
     for (auto conformance : decl.getBody()->getOps<ConformanceOp>()) {
-      if (conformance.getTraitSymbol()
-              .getSymbol()
-              .getLeafReference()
-              .getValue() != "##__mojo_closure__##")
+      if (!llvm::is_contained(closureTraits, conformance.getTraitSymbol()
+                                                 .getSymbol()
+                                                 .getLeafReference()
+                                                 .getValue()))
         continue;
       for (auto member : conformance.getBody().getOps<WitnessOp>())
         if (member.getSymName() == "__call__")
@@ -10862,7 +11008,9 @@ private:
     frame.scope = printed(closure) + "|" + (params ? params->scope : "");
     SmallVector<ParamDeclAttr> decls(decl.getParams());
     ArrayRef<ParamDeclAttr> implParams = impl.getParams();
-    size_t implicit = call.getImplicitOrigins().size();
+    // The closure's own implicit origins, not the call's: one that takes by
+    // value what the trait's function takes by reference has fewer.
+    size_t implicit = impl.getFuncTypeGenerator().getNumImplicitOriginDecls();
     if (implicit > implParams.size())
       return false;
     llvm::append_range(decls, implParams.drop_back(implicit));
@@ -10884,7 +11032,20 @@ private:
         for (TypedAttr param : closure.getParamValues())
           if (std::string origin = printed(param); mutableCapture(origin))
             havocOrigin(origin, state, confined);
+    // A function to call whose closure is not known here may be any of
+    // those handed to the bodies being walked.
+    if (handedCaptures.empty() ||
+        llvm::none_of(call.getOperands(), [&](Value operand) {
+          return namesClosureTrait(operand.getType()) &&
+                 !closureTypeOfValue(operand);
+        }))
+      return;
+    for (const std::string &origin : handedCaptures)
+      havocOrigin(origin, state, confined);
   }
+
+  /// The origins the closures handed to the bodies being walked write.
+  SmallVector<std::string> handedCaptures;
 
   /// An `Optional` method that takes a closure and is modelled by the pass
   /// (`Optional(init_with=f)`, `o^.map(f)`): what it returns is known
@@ -10946,10 +11107,17 @@ private:
       obligations.push_back(ob);
       return false;
     }
+    size_t outerCaptures = handedCaptures.size();
+    for (Value operand : call.getOperands())
+      if (LIT::StructType closure = closureTypeOfValue(operand))
+        for (TypedAttr param : closure.getParamValues())
+          if (std::string origin = printed(param); mutableCapture(origin))
+            handedCaptures.push_back(std::move(origin));
     State before = state;
     ++trusted;
     bool done = inlineBody(call, callee, frame, state);
     --trusted;
+    handedCaptures.truncate(outerCaptures);
     // A body the walk cannot follow to a return (a `while case` loop,
     // `hlcf.match`, leaves no exit): its effects are any call's.
     if (done && before.alive && !state.alive) {
@@ -12256,13 +12424,15 @@ private:
       return false;
     std::string index;
     // `xs[v]` with a comptime `v` (`__getitem_param__[v]`): the index is the
-    // method's first parameter, after the array's two.
+    // method's last parameter, after the array's two and its reference's
+    // origin and address space.
     if (path.contains("::__getitem_param__[")) {
       auto symbol = FuncSymbolGenerator::dynCast(call.getCallee());
       if (!symbol || boundParamValues(symbol).size() < 3 ||
           call.getNumOperands() != 1)
         return false;
-      index = paramTerm(boundParamValues(symbol)[2], Sort{false, 64, true});
+      index =
+          paramTerm(boundParamValues(symbol).back(), Sort{false, 64, true});
       if (sortOfTerm(index).isBool || sortOfTerm(index).width != 64)
         return false;
       Value result = call->getResult(0);
@@ -12795,7 +12965,7 @@ private:
         if (!shape.empty() && llvm::all_of(shape, [](StringRef element) {
               return element.starts_with(
                          "@std::@utils::@coord::@ComptimeInt<") ||
-                     element.starts_with("@std::@utils::@coord::@RuntimeInt<");
+                     isRuntimeExtent(element);
             }))
           facts.push_back("(= " + it->second + " " + bvConst(shape.size(), 64) +
                           ")");
@@ -12838,9 +13008,10 @@ private:
     auto witness =
         bind ? dyn_cast<GetWitnessAttr>(bind.getGenerator()) : GetWitnessAttr();
     if (!witness || witness.getWitnessName() != "_NestedTileLayout" ||
-        bind.getParamValues().empty())
+        !bind.getParams().isFullyBound() || !bind.getParams().size())
       return text;
-    std::string list = printed(resolveParam(bind.getParamValues()[0]));
+    std::string list =
+        printed(resolveParam(bind.getParams().getBoundValues()[0]));
     StringRef rest = list;
     if (!rest.consume_front("#kgen.param_list<"))
       return text;
@@ -13096,11 +13267,9 @@ private:
         return true;
       }
     }
-    // `t.ptr` (and any other field read through `__getattr_param__`): a
-    // function of the tensor's value and the field, so a clause's
-    // `t.ptr._extent()` is about the pointer the body reads.
-    if (path.starts_with(
-            "layout::tile_tensor::TileTensor::__getattr_param__[") &&
+    // `t.unsafe_ptr()`: a function of the tensor's value, so a clause's
+    // `t.unsafe_ptr()._extent()` is about the pointer the body reads.
+    if (path.starts_with("layout::tile_tensor::TileTensor::unsafe_ptr(") &&
         call.getNumOperands() == 1) {
       std::string tensor = tensorTerm(call.getOperands()[0], state);
       Sort field = sortOf(result.getType());
@@ -13113,8 +13282,8 @@ private:
         values[result] = built->second;
         return true;
       }
-      // `ptr` is the one field this getter reads, whatever the tensor's
-      // type parameters are spelled as (a kernel's and its launcher's).
+      // One pointer per tensor, whatever its type parameters are spelled
+      // as (a kernel's and its launcher's).
       auto [it, inserted] = tensorFields.try_emplace({tensor, "ptr"}, "");
       if (inserted)
         it->second = declare(field);
@@ -13189,13 +13358,24 @@ private:
         return true;
       }
     }
+    // A copy or a move of a tensor: the same tensor, in another place.
+    if ((path.starts_with("layout::tile_tensor::TileTensor::__init__(copy:") ||
+         path.starts_with("layout::tile_tensor::TileTensor::__init__(move:")) &&
+        call.getNumOperands() == 2 &&
+        isa<LIT::RefType>(call.getOperands()[1].getType())) {
+      std::optional<Loc> out = placeOf(call.getOperands()[1]);
+      if (!out)
+        return false;
+      store(*out, state, tensorTerm(call.getOperands()[0], state));
+      setResultsUnknown(call);
+      return true;
+    }
     // The implicit conversion of a mutable tensor to an immutable one, and
     // `t.as_imm()`: the same tensor (layout and storage), so the same
     // dimensions.
     if (path.starts_with("layout::tile_tensor::TileTensor::__init__[") &&
-        path.contains("](::TileTensor[") && call.getNumOperands() == 1 &&
-        !isa<LIT::RefType>(call.getOperands()[0].getType())) {
-      values[result] = term(call.getOperands()[0], state);
+        path.contains("](::TileTensor[") && call.getNumOperands() == 1) {
+      values[result] = tensorTerm(call.getOperands()[0], state);
       return true;
     }
     if (path.starts_with("layout::tile_tensor::TileTensor::as_imm(") &&
@@ -13982,12 +14162,16 @@ private:
         call.getNumOperands() != 2 || call->getNumResults() != 1 ||
         !StringRef(printed(witness.getTraitSymbol())).contains("TensorLayout"))
       return;
-    auto extract = call.getOperands()[0].getDefiningOp<LIT::StructExtractOp>();
-    auto field =
-        extract ? extract->getAttrOfType<StringAttr>("field") : StringAttr();
+    // The field, of a tensor value or through a reference to one.
+    Operation *access = call.getOperands()[0].getDefiningOp();
+    while (isa_and_nonnull<LIT::RefImmutOp, RebindOp>(access))
+      access = access->getOperand(0).getDefiningOp();
+    if (!isa_and_nonnull<LIT::StructExtractOp, LIT::RefStructGEROp>(access))
+      return;
+    auto field = access->getAttrOfType<StringAttr>("field");
     if (!field || field.getValue() != "layout")
       return;
-    Value tensor = extract.getContainer();
+    Value tensor = access->getOperand(0);
     Type tensorType = tensor.getType();
     if (auto ref = dyn_cast<LIT::RefType>(tensorType))
       tensorType = ref.getElementType();
@@ -14033,12 +14217,13 @@ private:
     auto witness =
         bind ? dyn_cast<GetWitnessAttr>(bind.getGenerator()) : GetWitnessAttr();
     if (!witness || !witness.getWitnessName().getValue().starts_with("shape[") ||
-        bind.getParamValues().size() != 1 || call.getNumOperands() != 1 ||
+        !bind.getParams().isFullyBound() || bind.getParams().size() != 1 ||
+        call.getNumOperands() != 1 ||
         call->getNumResults() != 1 ||
         !StringRef(printed(witness.getTraitSymbol())).contains("TensorLayout"))
       return;
     Sort i64{false, 64, true};
-    std::string k = paramTerm(bind.getParamValues()[0], i64);
+    std::string k = paramTerm(bind.getParams().getBoundValues()[0], i64);
     if (!StringRef(k).starts_with("(_ bv"))
       return;
     Value layout = call.getOperands()[0];
@@ -14499,7 +14684,8 @@ private:
       values[result] = span;
       return true;
     }
-    if (path.starts_with("std::collections::array::Array::unsafe_ptr[") &&
+    if ((path.starts_with("std::collections::array::Array::unsafe_ptr[") ||
+         path.starts_with("std::collections::array::Array::ptr[")) &&
         call.getNumOperands() == 1) {
       std::optional<Loc> loc = placeOf(call.getOperands()[0]);
       MaybeTerm n;
@@ -14962,12 +15148,20 @@ private:
             StringRef(made->path).starts_with(
                 "std::collections::optional::OptionalReg::__init__($0)")) {
           // Of an `Int`: `func_attribute=` is an optional too.
-          std::string bytes = term(init.getOperands()[0], state);
-          if (isInt(init.getOperands()[0].getType()) &&
+          std::string bytes = valueOf(init.getOperands()[0]);
+          Type type = init.getOperands()[0].getType();
+          if (auto ref = dyn_cast<LIT::RefType>(type))
+            type = ref.getElementType();
+          if (isInt(type) &&
               !sortOfTerm(bytes).isBool && sortOfTerm(bytes).width == 64)
             dims["shared_mem_bytes"] = bytes;
         }
-    ParamFrame frame = paramFrame(kernelSymbol, kernel, 0, ParamFrame{});
+    // (The launch does not bind the implicit origins of the arguments the
+    // kernel takes by reference.)
+    ParamFrame frame = paramFrame(
+        kernelSymbol, kernel,
+        kernel.getFuncTypeGenerator().getNumImplicitOriginDecls(),
+        ParamFrame{});
     frame.parent = params;
     // A launch whose instantiation is not verified (`opaqueParameter`,
     // reported where the instantiations are): its clauses, over the same
@@ -15209,7 +15403,7 @@ private:
     return symbol;
   }
 
-  /// `external_memory[T, address_space=.SHARED, ...]()`: the dynamic shared
+  /// `external_memory[T, address_space=.shared, ...]()`: the dynamic shared
   /// memory of the launch (`shared_mem_bytes=`), so a pointer to as many
   /// `T` as fit in it. In a kernel that is one unknown number of bytes, not
   /// negative; in a kernel's clause at its launch it is the launch's (0 if
@@ -15224,7 +15418,7 @@ private:
     Value result = call->getResult(0);
     auto pointer = structTypeOf(result.getType());
     if (!pointer || pointer.getParamValues().size() < 3 ||
-        !StringRef(printed(result.getType())).contains("\"SHARED\""))
+        !StringRef(printed(result.getType())).contains("\"shared\""))
       return false;
     std::string bytes;
     if (launchDims) {
@@ -15558,7 +15752,8 @@ private:
     }
     // `Span(list)`: a span of the list's length over its storage (which
     // the constructor reads, and does not write).
-    if (path.starts_with("std::collections::span::Span::__init__(::List[") &&
+    if (path.starts_with("std::collections::span::Span::__init__[") &&
+        path.contains("](::List[") &&
         call.getNumOperands() == 1 && call->getNumResults() == 1 &&
         isa<LIT::RefType>(call.getOperands()[0].getType())) {
       Value list = call.getOperands()[0];
@@ -16009,14 +16204,12 @@ private:
   /// values their calls bind, as far as they are known.
   TypedAttr resolveParam(TypedAttr attr, ParamFrame **scope = nullptr) {
     // A type passed where a wider trait is expected: the type itself.
-    while (auto upcast = dyn_cast<UpcastAttr>(attr))
-      attr = upcast.getInputTypeValue();
+    attr = stripTypeViews(attr);
     // The frame the result's own parameter references belong to.
     if (scope)
       *scope = params;
     for (ParamFrame *frame = params; frame; frame = frame->parent) {
-      while (auto upcast = dyn_cast<UpcastAttr>(attr))
-        attr = upcast.getInputTypeValue();
+      attr = stripTypeViews(attr);
       auto ref = dyn_cast<ParamDeclRefAttr>(attr);
       if (!ref)
         break;
@@ -16038,9 +16231,7 @@ private:
       if (scope)
         *scope = frame->parent;
     }
-    while (auto upcast = dyn_cast<UpcastAttr>(attr))
-      attr = upcast.getInputTypeValue();
-    return attr;
+    return stripTypeViews(attr);
   }
 
   /// `resolveParam` also inside an expression, and through aliases: a
@@ -16212,7 +16403,16 @@ private:
                                               : isSlice  ? slice
                                                          : strided));
     ValueRange ops = call.getOperands();
-    auto place = [&](Value v) { return placeOf(v); };
+    // An operand passed by value (an `Optional` that fits a register) has no
+    // place: it gets one of its own, which holds it.
+    auto place = [&](Value v) -> std::optional<Loc> {
+      if (isa<LIT::RefType>(v.getType()))
+        return placeOf(v);
+      Loc held{v, ""};
+      if (!state.env.count(held))
+        store(held, state, term(v, state), v);
+      return held;
+    };
     Sort flag{true, 1, false};
     // The element sort, from `Optional[Int]`'s parameter.
     Sort valueSort{false, 64, true};
@@ -17174,8 +17374,10 @@ struct VerifyContractsPass
               // called, and the closure's where the body calls it.
               if (closureStructOf(callee))
                 return;
+              // (A closure's own `copy` calls `Copyable.copy` of itself.)
               for (auto [index, operand] : llvm::enumerate(call.getOperands()))
-                if (Operation *closure = closureOf(operand.getType()))
+                if (Operation *closure = closureOf(operand.getType());
+                    closure && closure != owner)
                   (closureParam(callee, index) ? handed : escaping)
                       .insert(closure);
               return;

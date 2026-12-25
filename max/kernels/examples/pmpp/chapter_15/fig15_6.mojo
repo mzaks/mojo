@@ -20,9 +20,9 @@ comptime tN = 4
 @inline(.always)
 def mm(
     k: Int,
-    a: Pointer[Float32, _, address_space=.SHARED],
+    a: Pointer[Float32, _, address_space=.shared],
     lda: Int,
-    b: Pointer[Float32, _, address_space=.SHARED],
+    b: Pointer[Float32, _, address_space=.shared],
     ldb: Int,
     c: SIMD[.float32, tM * tN],
 ) -> SIMD[.float32, tM * tN]:
@@ -43,9 +43,9 @@ def mm(
     for row in range(tM):
         for col in range(tN):
             for i in range(k):
-                result[row * tN + col] += Float32(a[row * lda + i]) * Float32(
-                    b[i * ldb + col]
-                )
+                result[row * tN + col] += Float32(
+                    a.unsafe_offset(row * lda + i)[]
+                ) * Float32(b.unsafe_offset(i * ldb + col)[])
     return result
 
 

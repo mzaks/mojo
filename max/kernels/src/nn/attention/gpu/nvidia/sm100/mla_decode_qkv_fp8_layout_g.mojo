@@ -73,7 +73,7 @@ from nn.attention.gpu.nvidia.common import (
     OptionalPointer,
     KVTMATile,
 )
-from nn.attention.mha_mask import MHAMask
+from nn.attention.mha_mask import CausalMask, MHAMask, NullMask
 from nn.attention.mha_operand import MHAOperand
 from std.utils.numerics import get_accum_type, min_or_neg_inf
 from std.utils.static_tuple import StaticTuple
@@ -367,7 +367,7 @@ struct MLA_SM100_Decode_QKV_FP8_Layout_G[
             Self.AccumType,
             type_of(smem_1d_layout),
             MutAnyOrigin,
-            address_space=.SHARED,
+            address_space=.shared,
         ](li_smem, smem_1d_layout)
 
         var corr_scale_tmem = tmem_addr + UInt32(Self.config.tmem_corr_scale)
@@ -432,7 +432,7 @@ struct MLA_SM100_Decode_QKV_FP8_Layout_G[
 
             # Load S TMEM -> registers (16 fp32/lane, lane_id == row).
             var s_row = tt_stack_allocation[
-                dtype=Self.AccumType, address_space=.LOCAL
+                dtype=Self.AccumType, address_space=.local
             ](row_major[half_load]())
             var s_row_val = tcgen05_ld[
                 datapaths=32,
@@ -513,7 +513,7 @@ struct MLA_SM100_Decode_QKV_FP8_Layout_G[
                 Self.AccumType,
                 type_of(smem_1d_layout),
                 MutAnyOrigin,
-                address_space=.SHARED,
+                address_space=.shared,
             ](max_smem.unsafe_offset(buf_offset), smem_1d_layout)
             max_buf[lane_id] = current_max
             named_barrier[Int32(WARPGROUP_SIZE)](2)
@@ -642,7 +642,7 @@ struct MLA_SM100_Decode_QKV_FP8_Layout_G[
                     var lse_ptr = rebind[
                         MutPointer[Scalar[Self.AccumType], origin=MutAnyOrigin]
                     ](lse_accum_split_ptr.value())
-                    lse_ptr[lse_offset] = partial_lse
+                    lse_ptr.unsafe_offset(lse_offset)[] = partial_lse
             else:
                 var head_idx = decode_head_tile[Self.config]() * Self.BM + row
                 if warp_in_wg == 0 and head_idx < Self.config.num_q_heads:
@@ -664,7 +664,7 @@ struct MLA_SM100_Decode_QKV_FP8_Layout_G[
                     var lse_ptr = rebind[
                         MutPointer[Scalar[Self.AccumType], origin=MutAnyOrigin]
                     ](lse_accum_split_ptr.value())
-                    lse_ptr[lse_offset] = partial_lse
+                    lse_ptr.unsafe_offset(lse_offset)[] = partial_lse
 
         # Output store epilogue (TMEM -> registers -> SMEM).
         #
@@ -711,7 +711,7 @@ struct MLA_SM100_Decode_QKV_FP8_Layout_G[
         comptime iters_per_mma_round_LG = 4 // blocks_per_stage_LG
 
         comptime for mma_round_lg in range(num_mma_pv_rounds_LG):
-            corr_done_bars.mbar_base[mma_round_lg].wait(0)
+            corr_done_bars.mbar_base.unsafe_offset(mma_round_lg)[].wait(0)
             tcgen05_fence_after()
 
             # PV MMA writes round 1 at TMEM offset BN_PV/2 (= 128); reading
@@ -720,7 +720,7 @@ struct MLA_SM100_Decode_QKV_FP8_Layout_G[
                 Self.BN_PV // 2
             )
             var o_row_subtile_LG = tt_stack_allocation[
-                dtype=Self.AccumType, address_space=.LOCAL
+                dtype=Self.AccumType, address_space=.local
             ](row_major[per_warp_elems_LG]())
             var _o_ld_LG = tcgen05_ld[
                 datapaths=32,
@@ -846,7 +846,7 @@ struct MLA_SM100_Decode_QKV_FP8_Layout_G[
                                 Self.output_type,
                                 type_of(o_tt_layout_LG),
                                 MutAnyOrigin,
-                                address_space=.SHARED,
+                                address_space=.shared,
                             ](q_stage_ptr_LG, o_tt_layout_LG)
                             if is_leader:
                                 fence_async_view_proxy()
@@ -865,7 +865,7 @@ struct MLA_SM100_Decode_QKV_FP8_Layout_G[
                             Self.output_type,
                             type_of(o_tt_layout_LG),
                             MutAnyOrigin,
-                            address_space=.SHARED,
+                            address_space=.shared,
                         ](stage_ptr_LG, o_tt_layout_LG)
                         if is_leader:
                             fence_async_view_proxy()
@@ -988,7 +988,7 @@ struct MLA_SM100_Decode_QKV_FP8_Layout_G[
                     ) * UInt32(o_stride)
                     var o_row_subtile = tt_stack_allocation[
                         dtype=Self.AccumType,
-                        address_space=.LOCAL,
+                        address_space=.local,
                     ](row_major[per_warp_corr_elems]())
                     var _o_ld_corr = tcgen05_ld[
                         datapaths=32,
@@ -1009,11 +1009,9 @@ struct MLA_SM100_Decode_QKV_FP8_Layout_G[
                         float2_register[j] = element * SIMD[Self.AccumType, 2](
                             scale_value
                         )
-                    var _o_st_corr = Array[_, per_warp_corr_elems](
-                        fill_with_unrolled=lambda [i: Int]() -> Scalar[
-                            Self.AccumType
-                        ]: o_row_subtile[i]
-                    )
+                    var _o_st_corr = Array[
+                        Scalar[Self.AccumType], per_warp_corr_elems
+                    ](fill_with_unrolled=lambda [i](): o_row_subtile[i])
                     tcgen05_st[
                         datapaths=32,
                         bits=32,
@@ -1029,10 +1027,10 @@ struct MLA_SM100_Decode_QKV_FP8_Layout_G[
 
         # 2 corr_done slots match the 2 MMA PV rounds (depth/BN_PV = 2).
         o_cons.wait()
-        _ = corr_done_bars.mbar_base[0].arrive()
+        _ = corr_done_bars.mbar_base[].arrive()
         o_cons.release()
         o_cons.wait()
-        _ = corr_done_bars.mbar_base[1].arrive()
+        _ = corr_done_bars.mbar_base.unsafe_offset(1)[].arrive()
         o_cons.release()
 
     @staticmethod
@@ -1094,8 +1092,8 @@ struct MLA_SM100_Decode_QKV_FP8_Layout_G[
         # Native FP8 backend supports NullMask, CausalMask, SlidingWindowCausalMask.
         comptime _mask_type_name: String = Self.MaskType.get_type_name()
         comptime assert (
-            _mask_type_name == "NullMask"
-            or _mask_type_name == "CausalMask"
+            Self.MaskType == NullMask
+            or Self.MaskType == CausalMask
             or _mask_type_name == "SlidingWindowCausalMask"
         ), (
             "MLA_SM100_Decode_QKV_FP8_Layout_G supports NullMask, CausalMask,"
@@ -1127,8 +1125,8 @@ struct MLA_SM100_Decode_QKV_FP8_Layout_G[
             rebind[
                 ImmPointer[
                     Scalar[Self.ValidLengthType.dtype],
-                    ImmutAnyOrigin,
-                    address_space=.GENERIC,
+                    ImmAnyOrigin,
+                    address_space=.generic,
                 ]
             ](valid_length.value()),
             q_max_seq_len,
@@ -1222,7 +1220,7 @@ struct MLA_SM100_Decode_QKV_FP8_Layout_G[
         # SMEM allocation: Q FP8, KV stages, P stages, max/li, barriers.
         var q_smem = external_memory[
             Scalar[Self.fp8_type],
-            address_space=.SHARED,
+            address_space=.shared,
             alignment=128,
             name="mha_dynamic_shared_memory",
         ]()
@@ -1335,7 +1333,7 @@ struct MLA_SM100_Decode_QKV_FP8_Layout_G[
         if warp_idx < 4:
             warpgroup_reg_alloc[num_reg_softmax]()
             Self.Softmax_Layout_G[num_sp_stages=Self.num_stages,](
-                ptr_tmem_addr[0],
+                ptr_tmem_addr[],
                 s_bars,
                 p_bars,
                 p_smem.as_unsafe_any_origin(),
@@ -1355,7 +1353,7 @@ struct MLA_SM100_Decode_QKV_FP8_Layout_G[
         elif warp_idx >= 4 and warp_idx < 8:
             warpgroup_reg_alloc[num_reg_correction]()
             Self.Correction_Layout_G(
-                ptr_tmem_addr[0],
+                ptr_tmem_addr[],
                 o_bars,
                 c_bars,
                 corr_done_bars,
@@ -1376,7 +1374,7 @@ struct MLA_SM100_Decode_QKV_FP8_Layout_G[
                 )
             elif warp_idx == 9:
                 Self.mmaQK(
-                    ptr_tmem_addr[0],
+                    ptr_tmem_addr[],
                     q_smem.as_unsafe_any_origin(),
                     kv_smem.as_unsafe_any_origin(),
                     mbar_q,
@@ -1386,7 +1384,7 @@ struct MLA_SM100_Decode_QKV_FP8_Layout_G[
                 )
             elif warp_idx == 10:
                 Self.mmaPV(
-                    ptr_tmem_addr[0],
+                    ptr_tmem_addr[],
                     kv_smem.as_unsafe_any_origin(),
                     p_smem.as_unsafe_any_origin(),
                     p_bars,
@@ -1409,7 +1407,7 @@ struct MLA_SM100_Decode_QKV_FP8_Layout_G[
         if warp_idx == 9:
             tcgen05_release_allocation_lock[Int32(Self.config.cta_group)]()
             tcgen05_dealloc[Int32(Self.config.cta_group)](
-                ptr_tmem_addr[0], Self.config.sm100_tmem_cols
+                ptr_tmem_addr[], Self.config.sm100_tmem_cols
             )
 
     # Load: TMA Q (FP8) and TMA KV (FP8). Cloned from the Layout E sibling;
@@ -1491,15 +1489,15 @@ struct MLA_SM100_Decode_QKV_FP8_Layout_G[
                 )
             )
             comptime q_elems = (
-                type_of(q_tma).tile_shape.element_types[0].static_value
-                * type_of(q_tma).tile_shape.element_types[1].static_value
+                type_of(q_tma).tile_shape.Ts[0].static_value
+                * type_of(q_tma).tile_shape.Ts[1].static_value
             )
             comptime q_tt_layout = tt_row_major[q_elems]()
             var q_smem_tensor = TileTensor[
                 Self.kv_type,
                 type_of(q_tt_layout),
                 MutAnyOrigin,
-                address_space=.SHARED,
+                address_space=.shared,
             ](q_smem.unsafe_bitcast[Scalar[Self.kv_type]](), q_tt_layout)
             q_tma.async_copy(q_smem_tensor, mbar_q[], (0, row))
 

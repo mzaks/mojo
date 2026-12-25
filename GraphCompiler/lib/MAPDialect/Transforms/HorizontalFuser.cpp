@@ -14,11 +14,10 @@
 // Merges two sibling foreaches over the same index space that share an input
 // into one multi-output kernel, so the shared operand is loaded once. Unlike
 // the other fusers this pairs siblings rather than a producer with a consumer.
-// It also moves a consumer into its producer's epilogue when the producer's
-// result has other readers, which output fusion leaves alone; one that reads a
-// strided window of the result runs there under a `map.index.slice.select`.
-// An elementwise producer in that position merges with its consumer too,
-// keeping its store and handing the consumer the value it computed.
+// It also merges an elementwise producer whose result has other readers with
+// its consumer, keeping its store and handing the consumer the value it
+// computed; a consumer that reads a strided window of the result runs under a
+// `map.index.slice.select`. Opaque kernels take no part in either merge.
 //
 //===----------------------------------------------------------------------===//
 
@@ -29,6 +28,7 @@
 #include "GraphCompiler/MODialect/MOOps.h"
 #include "GraphCompiler/MOGGDialect/Support/FusionUtils.h"
 #include "GraphCompiler/Support/DataflowUtils.h"
+#include "Support/AssertStream.h"
 
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/PatternMatch.h"
@@ -39,6 +39,7 @@
 
 #include <optional>
 #include <tuple>
+#include <utility>
 
 using namespace M;
 
@@ -141,6 +142,11 @@ bool fusible(IterElementwiseOp a, IterElementwiseOp b) {
   if (MO::getDeviceOrDefault(a) != MO::getDeviceOrDefault(b))
     return false;
 
+  // Horizontal fusion produces a multi-output kernel, but a tile foreach body
+  // stores exactly once, so tile-based fusion cannot run one.
+  if (MO::usesTileBasedFusion(a) || MO::usesTileBasedFusion(b))
+    return false;
+
   // 2) Skip kernels with side effects (not supported for now).
   // A chain or a memory effect carries an ordering this pass doesn't model.
   if (a.getChain() || b.getChain() || a.getHasReadEffect() ||
@@ -195,31 +201,31 @@ bool isStridedWindow(SliceSpecAttr spec) {
 }
 
 // The slice through which a consumer reads the fused operand, when a select
-// at `selectIdx` can invert it: one load, through one `map.index.slice` of the
-// loop index, in a body with one store at the loop index; a strided window no
-// view expresses; and within the select's rules at that index. The body then
+// at `selectIdx` can invert it: one load, through one slice index transform of
+// the loop index, in a body with one store at the loop index; a strided window
+// no view expresses; and within the select's rules at that index. The body then
 // moves into the select, where the loop index is the slice's output index --
 // the consumer's own -- so elementwise work between the load and the store
 // keeps its meaning there. Null otherwise.
 // TODO(slariau): also take loads of the consumer's other inputs at the loop
 // index, which the select keeps in bounds; today they decline the merge.
-SliceIndexOp matchSelectableSlice(BlockArgument fusionArg,
-                                  BlockArgument loopIdx,
-                                  ArrayRef<StoreOp> stores, Value selectIdx) {
+SliceIndexOpInterface matchSelectableSlice(BlockArgument fusionArg,
+                                           BlockArgument loopIdx,
+                                           ArrayRef<StoreOp> stores,
+                                           Value selectIdx) {
   if (stores.size() != 1 || !fusionArg.hasOneUse())
     return nullptr;
   StoreOp store = stores.front();
   auto load = dyn_cast<LoadOp>(*fusionArg.getUsers().begin());
   if (!load)
     return nullptr;
-  auto slice = load.getIndex().getDefiningOp<SliceIndexOp>();
+  auto slice = load.getIndex().getDefiningOp<SliceIndexOpInterface>();
   if (!slice || slice.getIndex() != loopIdx || !slice->hasOneUse())
     return nullptr;
   if (store.getIndex() != loopIdx)
     return nullptr;
   if (llvm::any_of(loopIdx.getUsers(), [&](Operation *user) {
-        return user != slice.getOperation() && user != store.getOperation() &&
-               !isa<CallElementwiseOp>(user);
+        return user != slice.getOperation() && user != store.getOperation();
       }))
     return nullptr;
   if (!isStridedWindow(slice.getSpec()) ||
@@ -228,232 +234,42 @@ SliceIndexOp matchSelectableSlice(BlockArgument fusionArg,
   return slice;
 }
 
-// The producer's own output store and each consumer of that result write one
-// element of the same index space, so they are siblings -- but one of them
-// sits inside the producer, where `fuse` cannot reach it. So the merge goes
-// the other way: the consumer moves into the producer's epilogue and stores
-// beside the store already there, which is the one the producer still owes the
-// readers fusion cannot absorb. Output fusion will not do this, since it takes
-// a result with a single reader.
-bool fuseEscapingReader(IterOpaqueOp &dst) {
-  for (unsigned idx = 0, e = dst.getNumNonChainResults(); idx < e; ++idx) {
-    Value res = dst->getResult(idx);
-    if (!isa<MO::TensorType>(res.getType()))
-      continue;
-
-    IterElementwiseOp src;
-    unsigned numConsumers = 0;
-    bool escapes = false;
-    for (OpOperand &use : res.getUses()) {
-      auto consumer = dyn_cast<IterElementwiseOp>(use.getOwner());
-      if (consumer && use.getOwner()->getBlock() == dst->getBlock()) {
-        ++numConsumers;
-        src = consumer;
-        continue;
-      }
-      escapes = true;
-    }
-    // Without an escaping reader this is a plain producer/consumer edge that
-    // output fusion already takes. More than one consumer waits for `fuse` to
-    // merge them with each other first, since moving one in would strand the
-    // other behind a producer it can no longer reach.
-    if (!escapes || numConsumers != 1)
-      continue;
-    if (src.getChain() || src.getHasReadEffect() || src.getHasWriteEffect())
-      continue;
-    if (llvm::count(src.getInputs(), res) != 1)
-      continue;
-    if (llvm::any_of(src->getResultTypes(),
-                     [](Type t) { return !isa<MO::TensorType>(t); }) ||
-        llvm::any_of(dst->getResultTypes(),
-                     [](Type t) { return !isa<MO::TensorType>(t); }))
-      continue;
-
-    IterEpilogueOp epilogueOp = dst.getEpilogueForResult(idx);
-    if (!epilogueOp)
-      continue;
-    Block &epilogueBody = epilogueOp.getBody().front();
-    SmallVector<StoreOp> epilogueStores = getOutputStores(epilogueBody);
-    Block &srcBody = src.getBody().front();
-    SmallVector<StoreOp> srcStores = getOutputStores(srcBody);
-    if (epilogueStores.size() != 1 || srcStores.size() != src.getNumResults())
-      continue;
-    // A select in the consumer moves into the epilogue whole, so it must hold
-    // at the epilogue's store index.
-    if (llvm::any_of(
-            srcBody.getOps<SliceSelectOp>(), [&](SliceSelectOp select) {
-              return failed(SliceSelectOp::verifySpecAt(
-                  select.getSpec(), epilogueStores.front().getIndex()));
-            }))
-      continue;
-
-    // The consumer must read the fused operand at its own loop index -- the
-    // epilogue hands over one element, with no way to honor a transform --
-    // or through a strided slice of it, which a select inverts: the consumer
-    // then runs only where the slice selects the element, at its own index.
-    unsigned fusionArgIdx =
-        llvm::find(src.getInputs(), res) - src.getInputs().begin();
-    BlockArgument fusionArg = srcBody.getArgument(fusionArgIdx);
-    BlockArgument srcLoopIdx = srcBody.getArguments().back();
-    SliceIndexOp slice;
-    SliceSpecAttr sliceSpec;
-    if (llvm::any_of(fusionArg.getUsers(), [&](Operation *user) {
-          auto load = dyn_cast<LoadOp>(user);
-          return !load || load.getIndex() != srcLoopIdx;
-        })) {
-      StoreOp epilogueStore = epilogueStores.front();
-      if (!isa<MO::TensorType>(epilogueStore.getTensor().getType()))
-        continue;
-      // The select would sit at the epilogue store's index, so the merge
-      // checks the select's rules there. They reject a transformed index,
-      // such as a fused reshape's, which can carry one stored vector across
-      // rows of the slice's input.
-      slice = matchSelectableSlice(fusionArg, srcLoopIdx, srcStores,
-                                   epilogueStore.getIndex());
-      if (!slice)
-        continue;
-      sliceSpec = slice.getSpec();
-    }
-    // Another operand reaching back through `dst` would make the merge a cycle.
-    if (llvm::any_of(src->getOperands(), [&](Value other) {
-          return other != res && dataflowGraphDependsOn(other, dst);
-        }))
-      continue;
-
-    IRRewriter rewriter(dst.getContext());
-    unsigned numDpsBefore = dst.getNumNonChainResults();
-    dst = growOutputs(dst, src->getResultTypes(), rewriter);
-    epilogueOp = dst.getEpilogueForResult(idx);
-    Block &body = epilogueOp.getBody().front();
-
-    StoreOp epilogueStore = getOutputStores(body).front();
-    Value val = epilogueStore.getValue();
-    Value storeIdx = epilogueStore.getIndex();
-    Location loc = epilogueStore.getLoc();
-
-    // The fused operand's block arg is a tensor; `val` is already the scalar
-    // `dst` produced for this element, so every load of it becomes `val`.
-    for (Operation *user : llvm::to_vector(fusionArg.getUsers())) {
-      auto load = cast<LoadOp>(user);
-      load.getResult().replaceAllUsesWith(val);
-      load.erase();
-    }
-    // The select takes over the slice, spec and all.
-    if (slice)
-      slice.erase();
-
-    // Every other input the body still reads becomes a capture, threaded
-    // through a new input of `dst` -- the epilogue is isolated from above. A
-    // slice's bounds tensors are no longer read, since the select carries them
-    // statically.
-    for (auto [i, input] : llvm::enumerate(src.getInputs())) {
-      if (i == fusionArgIdx || srcBody.getArgument(i).use_empty())
-        continue;
-      unsigned dstInputIdx = dst.getInputs().size();
-      dst.insertInputsAt(dstInputIdx, input);
-      epilogueOp.getCapturesMutable().append(
-          dst.getInputBlockArgs()[dstInputIdx]);
-      srcBody.getArgument(i).replaceAllUsesWith(
-          body.addArgument(input.getType(), input.getLoc()));
-    }
-
-    // The grown output block args are the consumer's destinations.
-    SmallVector<Value> caps;
-    Block::BlockArgListType outArgs = dst.getOutputBlockArgs();
-    for (unsigned i = 0, n = src->getNumResults(); i < n; ++i) {
-      BlockArgument outArg = outArgs[numDpsBefore + i];
-      epilogueOp.getCapturesMutable().append(outArg);
-      caps.push_back(body.addArgument(outArg.getType(), outArg.getLoc()));
-    }
-
-    // A store in a select keeps its place and its index, the select's
-    // argument; only its destination moves to the new capture. The whole
-    // stores are rebuilt at the consumer's index below.
-    SmallVector<std::pair<Value, Value>> wholeStores;
-    for (auto [store, cap] : llvm::zip_equal(getOutputStores(srcBody), caps)) {
-      if (store->getBlock() != &srcBody) {
-        store.getTensorMutable().assign(cap);
-        continue;
-      }
-      wholeStores.push_back({cap, store.getValue()});
-      store.erase();
-    }
-
-    // The producer's own store stays: it is what the escaping reader is owed.
-    // Through a slice, the consumer's body moves into a select, which runs it
-    // at the slice's index and only where the slice selects the element.
-    Block *consumerBody = &body;
-    Value consumerIdx = storeIdx;
-    if (sliceSpec) {
-      rewriter.setInsertionPointToEnd(&body);
-      auto select = SliceSelectOp::create(rewriter, loc, sliceSpec, storeIdx);
-      consumerBody =
-          rewriter.createBlock(&select.getBody(), select.getBody().end(),
-                               {storeIdx.getType()}, {loc});
-      consumerIdx = consumerBody->getArgument(0);
-    }
-    srcLoopIdx.replaceAllUsesWith(consumerIdx);
-    srcBody.eraseArguments(0, srcBody.getNumArguments());
-    rewriter.inlineBlockBefore(&srcBody, consumerBody, consumerBody->end());
-    rewriter.setInsertionPointToEnd(consumerBody);
-    for (auto [cap, storedVal] : wholeStores)
-      StoreOp::create(rewriter, loc, cap, consumerIdx, storedVal);
-
-    SmallVector<Value> replacements;
-    for (unsigned i = 0, n = src->getNumResults(); i < n; ++i)
-      replacements.push_back(dst->getResult(numDpsBefore + i));
-    src->replaceAllUsesWith(replacements);
-
-    dst.setFusionInfoAttr(MOGG::createFusionInfo<MOGG::FusionEpilogueAttr>(
-        dst.getContext(), {dst.getOperation(), src.getOperation()},
-        {static_cast<uint32_t>(idx)}));
-    dst->setLoc(
-        mlir::FusedLoc::get(dst.getContext(), {src->getLoc(), dst->getLoc()}));
-    src->erase();
-    IterOpInterface(dst).dedupeInputs(rewriter);
-    return true;
-  }
-  return false;
-}
-
-// The block argument `op`'s body reads its input `in` through. Body args are
-// [inputs..., outputs..., index], as MOToMAP builds them.
-BlockArgument inputArgFor(IterElementwiseOp op, Value in) {
-  return op.getBody().front().getArgument(llvm::find(op.getInputs(), in) -
-                                          op.getInputs().begin());
-}
-
-// `forwarded`, when set, is one of `a`'s results that `b` reads:
+// `forwarded`, when non-empty, are `a`'s results that `b` reads:
 //
 //   %x = mo.add(%p, %q)    // a
-//   %y = mo.relu(%x)       // b, forwarded = %x
-//   mo.output %x, %y       // %x is also read elsewhere
+//   %y = mo.mul(%r, %s)    // a
+//   %z = mo.sub(%x, %y)    // b, forwarded = {%x, %y}
+//   mo.output %x, %y, %z   // %x and %y are also read elsewhere
 //
-// The merged kernel takes no input for `%x`: `b`'s loads of it become the
+// The merged kernel takes no input for them: `b`'s loads of each become the
 // value `a` stores to it, and `a`'s store stays for the other readers.
 //
-// `slice`, when set, is how `b` reads `%x`, `%y = mo.relu(%x[:, 1::2])`: `b`'s
-// body then runs in a `map.index.slice.select` at `a`'s index, where the slice
-// selects the element, and stores at the slice's index.
+// `slice`, when set, is how `b` reads the one forwarded result, `%y =
+// mo.relu(%x[:, 1::2])`: `b`'s body then runs in a
+// `map.index.slice.select` at `a`'s index, where the slice selects the
+// element, and stores at the slice's index.
 //
 // Returns the merged kernel, created where `b` was, or where `a` was with
 // `atA`.
 IterElementwiseOp fuse(IterElementwiseOp a, IterElementwiseOp b,
-                       Value forwarded = {}, SliceIndexOp slice = {},
+                       ArrayRef<Value> forwarded = {},
+                       SliceIndexOpInterface slice = nullptr,
                        bool atA = false) {
-  assert((!slice || forwarded) && "a slice is how `b` reads `forwarded`");
+  ASSERT_STREAM(!slice || forwarded.size() == 1,
+                "a slice is how `b` reads the one forwarded result");
   // Merged inputs: `a`'s, then the ones only `b` carries. A shared operand
   // keeps `a`'s slot, which is what collapses the duplicate load.
   SmallVector<Value> inputs(a.getInputs());
   SmallVector<unsigned> slotForBInput;
   for (auto [i, in] : llvm::enumerate(b.getInputs())) {
-    // No slot for the forwarded result, whose loads are replaced below, nor
+    // No slot for a forwarded result, whose loads are replaced below, nor
     // for the slice's bounds, which the select carries statically.
     BlockArgument arg = b.getBody().front().getArgument(i);
-    if (in == forwarded || (slice && !arg.use_empty() &&
-                            llvm::all_of(arg.getUsers(), [&](Operation *user) {
-                              return user == slice.getOperation();
-                            }))) {
+    if (llvm::is_contained(forwarded, in) ||
+        (slice && !arg.use_empty() &&
+         llvm::all_of(arg.getUsers(), [&](Operation *user) {
+           return user == slice.getOperation();
+         }))) {
       slotForBInput.push_back(0);
       continue;
     }
@@ -503,8 +319,9 @@ IterElementwiseOp fuse(IterElementwiseOp a, IterElementwiseOp b,
   unsigned outputBase = inputs.size();
 
   IRMapping map;
-  BlockArgument forwardedArg = forwarded ? inputArgFor(b, forwarded) : nullptr;
-  Value forwardedValue;
+  // `b`'s body arguments for the forwarded results, paired with the value `a`
+  // stores to each. Filled once `a`'s body is cloned, before `b`'s.
+  SmallVector<std::pair<BlockArgument, Value>> forwardedValues;
   auto cloneBody = [&](IterElementwiseOp src, ArrayRef<unsigned> inputSlots,
                        unsigned firstOutput, OpBuilder &builder,
                        Value srcIndex) {
@@ -518,11 +335,16 @@ IterElementwiseOp fuse(IterElementwiseOp a, IterElementwiseOp b,
               body->getArgument(outputBase + firstOutput + i));
     map.map(srcBody.getArguments().back(), srcIndex);
     for (Operation &op : srcBody) {
-      // A load of the forwarded result is the value `a` just stored.
+      // A load of a forwarded result is the value `a` just stored.
       auto load = dyn_cast<LoadOp>(op);
-      if (load && forwardedArg && load.getTensor() == forwardedArg) {
-        map.map(load.getResult(), forwardedValue);
-        continue;
+      if (load) {
+        auto it = llvm::find_if(forwardedValues, [&](const auto &forwarded) {
+          return forwarded.first == load.getTensor();
+        });
+        if (it != forwardedValues.end()) {
+          map.map(load.getResult(), it->second);
+          continue;
+        }
       }
       if (slice && &op == slice.getOperation())
         continue;
@@ -533,15 +355,19 @@ IterElementwiseOp fuse(IterElementwiseOp a, IterElementwiseOp b,
   SmallVector<unsigned> aSlots(
       llvm::to_vector(llvm::seq<unsigned>(0, a.getInputs().size())));
   cloneBody(a, aSlots, 0, bodyBuilder, index);
-  if (forwarded) {
-    // `a` stores the result once, at its loop index (see
+  for (Value result : forwarded) {
+    // `a` stores each result once, at its loop index (see
     // `fuseEscapingConsumer`); `b` loads it only at its own.
-    unsigned resultIdx = cast<OpResult>(forwarded).getResultNumber();
+    unsigned resultIdx = cast<OpResult>(result).getResultNumber();
     auto store =
         cast<StoreOp>(*aBody.getArgument(a.getInputs().size() + resultIdx)
                            .getUsers()
                            .begin());
-    forwardedValue = map.lookup(store.getValue());
+    Value stored = map.lookup(store.getValue());
+    for (auto [i, in] : llvm::enumerate(b.getInputs()))
+      if (in == result)
+        forwardedValues.emplace_back(b.getBody().front().getArgument(i),
+                                     stored);
   }
   if (slice) {
     auto select =
@@ -574,69 +400,73 @@ bool readsOnlyThroughPrologue(IterOpaqueOp opaque, Value value) {
   return true;
 }
 
-// The elementwise counterpart of `fuseEscapingReader(IterOpaqueOp &)`:
-// `dstKernel`'s result has one foreach consumer, `srcKernel`, and other
-// readers too, so input fusion leaves the pair alone. They merge into one
-// kernel that stores the result for the other readers and hands `srcKernel`
-// the value just computed instead of a reload:
+// The one foreach that reads `result`, or null. The merge pays only if
+// `result` stays in memory anyway, because something else reads it:
 //
-//   %x = add(%a, %b)                   %x, %y = one kernel: add, then relu
-//   %k = cumsum(%x)           ->       %k = cumsum(%x)
-//   %y = relu(%x)
-//   mo.output %k, %x, %y               mo.output %k, %x, %y
+//   %x = mo.add(%p, %q)
+//   %y = mo.relu(%x)          // the consumer
+//   mo.output %x, %y          // %x stays stored: merge, relu stops
+//                             // reloading it
+//
+// Not when the other reader is an opaque kernel's prologue:
+//
+//   %b = mo.static.broadcast_to(%p)
+//   %x = mo.add(%b, %q)
+//   %y = mo.relu(%x)
+//   %g = mo.gather(%x, %i)    // later fusion recomputes the add in the
+//                             // relu and in the gather's prologue, so
+//                             // %x is never stored
+//
+// Merging there would store %x where main doesn't, so we skip it, even
+// though for some producers (a plain add) that recompute never happens.
+// Several foreach readers return null too: they merge with each other first.
+// TODO: this guesses whether later fusion would leave the producer's result
+// materialized, which is brittle. Fusion should choose between this merge and
+// prologue fusion by comparing what each costs, rather than by predicting
+// what the other pass will do.
+IterElementwiseOp escapingConsumer(Block *block, Value result) {
+  IterElementwiseOp consumerKernel;
+  bool needsStore = false;
+  for (OpOperand &use : result.getUses()) {
+    Operation *user = use.getOwner();
+    bool sameBlock = user->getBlock() == block;
+    if (auto consumer = dyn_cast<IterElementwiseOp>(user);
+        consumer && sameBlock) {
+      // Repeated uses by the one consumer are still one merge; a second
+      // foreach consumer is not.
+      if (consumerKernel &&
+          consumerKernel.getOperation() != consumer.getOperation())
+        return nullptr;
+      consumerKernel = consumer;
+    } else if (auto opaque = dyn_cast<IterOpaqueOp>(user);
+               opaque && sameBlock) {
+      needsStore |= !readsOnlyThroughPrologue(opaque, result);
+    } else {
+      needsStore = true;
+    }
+  }
+  return needsStore ? consumerKernel : nullptr;
+}
+
+// `dstKernel`'s results have one foreach consumer, `srcKernel`, and other
+// readers too, so input fusion leaves the pair alone. They merge into one
+// kernel that stores the results for the other readers and hands `srcKernel`
+// the values just computed instead of reloads:
+//
+//   %x = add(%a, %b)                   %x, %y, %z = one kernel:
+//   %y = mul(%c, %d)           ->      add, mul, then sub
+//   %k = cumsum(%x)                    %k = cumsum(%x)
+//   %z = sub(%x, %y)
+//   mo.output %k, %x, %y, %z           mo.output %k, %x, %y, %z
 bool fuseEscapingConsumer(IterElementwiseOp dstKernel) {
   if (dstKernel.getChain() || dstKernel.getHasReadEffect() ||
       dstKernel.getHasWriteEffect() || isRaisableViewChain(dstKernel))
     return false;
   Block &dstBody = dstKernel.getBody().front();
-  for (auto [k, result] : llvm::enumerate(dstKernel->getResults())) {
-    // Returns the one foreach that reads `result`, or null. The merge pays
-    // only if `result` stays in memory anyway, because something else reads
-    // it:
-    //
-    //   %x = mo.add(%p, %q)
-    //   %y = mo.relu(%x)          // the consumer
-    //   mo.output %x, %y          // %x stays stored: merge, relu stops
-    //                             // reloading it
-    //
-    // Not when the other reader is an opaque kernel's prologue:
-    //
-    //   %b = mo.static.broadcast_to(%p)
-    //   %x = mo.add(%b, %q)
-    //   %y = mo.relu(%x)
-    //   %g = mo.gather(%x, %i)    // later fusion recomputes the add in the
-    //                             // relu and in the gather's prologue, so
-    //                             // %x is never stored
-    //
-    // Merging there would store %x where main doesn't, so we skip it, even
-    // though for some producers (a plain add) that recompute never happens.
-    // Several foreach readers return null too: they merge with each other
-    // first.
-    // TODO: this guesses whether later fusion would leave `dstKernel`'s
-    // result materialized, which is brittle. Fusion should choose between
-    // this merge and prologue fusion by comparing what each costs, rather
-    // than by predicting what the other pass will do.
-    auto getAndCheckConsumerKernel = [&]() -> IterElementwiseOp {
-      IterElementwiseOp consumerKernel;
-      bool needsStore = false;
-      for (OpOperand &use : result.getUses()) {
-        Operation *user = use.getOwner();
-        bool sameBlock = user->getBlock() == dstKernel->getBlock();
-        if (auto consumer = dyn_cast<IterElementwiseOp>(user);
-            consumer && sameBlock) {
-          if (consumerKernel)
-            return nullptr;
-          consumerKernel = consumer;
-        } else if (auto opaque = dyn_cast<IterOpaqueOp>(user);
-                   opaque && sameBlock) {
-          needsStore |= !readsOnlyThroughPrologue(opaque, result);
-        } else {
-          needsStore = true;
-        }
-      }
-      return needsStore ? consumerKernel : nullptr;
-    };
-    IterElementwiseOp srcKernel = getAndCheckConsumerKernel();
+  for (Value result : dstKernel->getResults()) {
+    // The consumer to merge in, the one foreach that reads this result.
+    IterElementwiseOp srcKernel =
+        escapingConsumer(dstKernel->getBlock(), result);
     if (!srcKernel)
       continue;
 
@@ -647,41 +477,67 @@ bool fuseEscapingConsumer(IterElementwiseOp dstKernel) {
         srcKernel.getChain() || srcKernel.getHasReadEffect() ||
         srcKernel.getHasWriteEffect() || isRaisableViewChain(srcKernel))
       continue;
-    // `srcKernel` takes exactly one input from `dstKernel`, this result, so
-    // there is one value to forward.
-    if (llvm::count_if(srcKernel.getInputs(), [&](Value in) {
-          return in.getDefiningOp() == dstKernel.getOperation();
-        }) != 1)
+    // Every input `srcKernel` takes from `dstKernel` is forwarded, so no
+    // consumed result survives as its operand. Each one must stay stored for
+    // its other readers, so its own escaping consumer is this same kernel.
+    SmallVector<Value> forwarded;
+    for (Value in : srcKernel.getInputs())
+      if (in.getDefiningOp() == dstKernel.getOperation() &&
+          !llvm::is_contained(forwarded, in))
+        forwarded.push_back(in);
+    if (forwarded.empty() || llvm::any_of(forwarded, [&](Value in) {
+          return escapingConsumer(dstKernel->getBlock(), in).getOperation() !=
+                 srcKernel.getOperation();
+        }))
       continue;
-    // It reads that input only as `x[i]` at its own loop index, over the same
-    // indices: the element iteration i of the merged kernel holds. Or through
-    // one strided slice, `x[slice(i)]`, which a select inverts at
-    // `dstKernel`'s index.
+    // `srcKernel` reads each forwarded input only as `x[i]` at its own loop
+    // index, over the same indices: the element iteration i of the merged
+    // kernel holds. Or, when there is one, through one strided slice,
+    // `x[slice(i)]`, which a select inverts at `dstKernel`'s index.
     Block &srcBody = srcKernel.getBody().front();
     BlockArgument srcIdx = srcBody.getArguments().back();
-    BlockArgument fusionArg = inputArgFor(srcKernel, result);
-    bool readsAtOwnIndex =
-        llvm::all_of(fusionArg.getUsers(), [&](Operation *user) {
+    // One body argument per occurrence: a result may be an operand twice.
+    auto inputArgsFor = [&](Value in) {
+      SmallVector<BlockArgument> args;
+      for (auto [i, operand] : llvm::enumerate(srcKernel.getInputs()))
+        if (operand == in)
+          args.push_back(srcBody.getArgument(i));
+      return args;
+    };
+    auto readsAtOwnIndex = [&](Value in) {
+      return llvm::all_of(inputArgsFor(in), [&](BlockArgument arg) {
+        return llvm::all_of(arg.getUsers(), [&](Operation *user) {
           auto load = dyn_cast<LoadOp>(user);
           return load && load->getBlock() == &srcBody &&
                  load.getIndex() == srcIdx;
         });
-    SliceIndexOp slice;
-    if (!readsAtOwnIndex) {
-      slice = matchSelectableSlice(fusionArg, srcIdx, getOutputStores(srcBody),
-                                   dstBody.getArguments().back());
+      });
+    };
+    SliceIndexOpInterface slice = nullptr;
+    if (!llvm::all_of(forwarded, readsAtOwnIndex)) {
+      // The body of `srcKernel` moves into one select, so only one forwarded
+      // result, read once, may come through a slice.
+      if (forwarded.size() == 1 && inputArgsFor(forwarded.front()).size() == 1)
+        slice = matchSelectableSlice(inputArgsFor(forwarded.front()).front(),
+                                     srcIdx, getOutputStores(srcBody),
+                                     dstBody.getArguments().back());
       if (!slice)
         continue;
     } else if (dstKernel.getShapeAttr() != srcKernel.getShapeAttr()) {
       continue;
     }
-    // `dstKernel` writes the result once, `x[i] = v` at its own loop index;
-    // `v` is the value forwarded.
-    BlockArgument out = dstBody.getArgument(dstKernel.getInputs().size() + k);
-    auto store = out.hasOneUse() ? dyn_cast<StoreOp>(*out.getUsers().begin())
-                                 : StoreOp();
-    if (!store || store->getBlock() != &dstBody ||
-        store.getIndex() != dstBody.getArguments().back())
+    // `dstKernel` writes each forwarded result once, `x[i] = v` at its own
+    // loop index; `v` is the value forwarded.
+    if (llvm::any_of(forwarded, [&](Value in) {
+          unsigned k = cast<OpResult>(in).getResultNumber();
+          BlockArgument out =
+              dstBody.getArgument(dstKernel.getInputs().size() + k);
+          auto store = out.hasOneUse()
+                           ? dyn_cast<StoreOp>(*out.getUsers().begin())
+                           : StoreOp();
+          return !store || store->getBlock() != &dstBody ||
+                 store.getIndex() != dstBody.getArguments().back();
+        }))
       continue;
 
     // Where the merged kernel goes, with `dstKernel` = %x and `srcKernel` =
@@ -702,7 +558,7 @@ bool fuseEscapingConsumer(IterElementwiseOp dstKernel) {
     SmallVector<Operation *> readersToMove;
     if (!resultsUnusedBefore(dstKernel, srcKernel)) {
       atDst = llvm::all_of(srcKernel->getOperands(), [&](Value other) {
-        if (other == result)
+        if (llvm::is_contained(forwarded, other))
           return true;
         Operation *def = other.getDefiningOp();
         Operation *inBlock =
@@ -718,7 +574,8 @@ bool fuseEscapingConsumer(IterElementwiseOp dstKernel) {
       }
     }
     if (!atDst && llvm::any_of(srcKernel->getOperands(), [&](Value other) {
-          return other != result && dataflowGraphDependsOn(other, dstKernel);
+          return !llvm::is_contained(forwarded, other) &&
+                 dataflowGraphDependsOn(other, dstKernel);
         }))
       continue;
     Operation *anchor = srcKernel;
@@ -726,7 +583,7 @@ bool fuseEscapingConsumer(IterElementwiseOp dstKernel) {
       reader->moveAfter(anchor);
       anchor = reader;
     }
-    fuse(dstKernel, srcKernel, result, slice, atDst);
+    fuse(dstKernel, srcKernel, forwarded, slice, atDst);
     return true;
   }
   return false;
@@ -753,9 +610,8 @@ struct FuseHorizontalPass
     // expose a new pair, so alternate until none of them fuses anything.
     while (true) {
       bool pairedSiblings = fuseSiblings(block);
-      bool mergedReaders = fuseEscapingReaders(block);
       bool mergedConsumers = fuseEscapingConsumers(block);
-      if (!pairedSiblings && !mergedReaders && !mergedConsumers)
+      if (!pairedSiblings && !mergedConsumers)
         break;
     }
   }
@@ -858,27 +714,6 @@ struct FuseHorizontalPass
       }
     }
     return fusedAny;
-  }
-
-  // Returns whether any consumer was merged.
-  bool fuseEscapingReaders(Block &block) {
-    bool mergedAny = false;
-    // Merging a consumer into a producer's epilogue rebuilds the producer, so
-    // the scan restarts after each one.
-    bool merged = true;
-    while (merged) {
-      merged = false;
-      auto opaques = llvm::to_vector(block.getOps<IterOpaqueOp>());
-      for (IterOpaqueOp dst : opaques) {
-        if (fuseEscapingReader(dst)) {
-          ++numKernelsFused;
-          merged = true;
-          mergedAny = true;
-          break;
-        }
-      }
-    }
-    return mergedAny;
   }
 
   // Returns whether any consumer was merged.

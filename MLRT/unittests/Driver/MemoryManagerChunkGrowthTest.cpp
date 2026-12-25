@@ -12,8 +12,9 @@
 //===----------------------------------------------------------------------===//
 
 #include "MLRT/Driver/DeviceContext/CompilationDevice.h"
-#include "MLRT/lib/Driver/DeviceContext/MemoryManager.h"
+#include "MLRT/lib/Driver/DeviceContext/DeviceAllocator.h"
 #include "MLRT/lib/Driver/DeviceContext/Virtual/VirtualDeviceContext.h"
+#include "MLRT/lib/Driver/MemoryManager/MemoryManager.h"
 #include "ScopedEnvVar.h"
 #include "TestUtils.h"
 
@@ -21,6 +22,7 @@
 
 #include <cstdlib>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -78,6 +80,16 @@ public:
     return chunkAllocRequests_;
   }
 
+  void setMaxSingleAllocationSize(size_t byteSize) {
+    maxSingleAllocationSize_ = byteSize;
+  }
+
+  M::ErrorOr<size_t> maxSingleAllocationSize() const override {
+    if (maxSingleAllocationSize_)
+      return *maxSingleAllocationSize_;
+    return VirtualDevice::maxSingleAllocationSize();
+  }
+
   M::ErrorOrSuccess chunkAlloc(void **ptr, size_t byteSize,
                                bool isHost) override {
     if (isHost)
@@ -128,6 +140,7 @@ private:
   std::string nextChunkAllocError_;
   std::unordered_map<void *, size_t> allocations_;
   std::vector<size_t> chunkAllocRequests_;
+  std::optional<size_t> maxSingleAllocationSize_;
 };
 
 TEST(MemoryManagerChunkGrowthTest, CapsChunkGrowthToCurrentFreeMemory) {
@@ -145,15 +158,16 @@ TEST(MemoryManagerChunkGrowthTest, CapsChunkGrowthToCurrentFreeMemory) {
   auto device =
       M::RCRef<TestMemoryPressureDevice>::create(kInitialFree, kTotalMemory);
   ASSIGN_NO_ERR(Device::MemInfo, initialMemInfo, device->getMemoryInfo());
-  auto manager = std::unique_ptr<MemoryManager>(MemoryManager::onDevice(
-      *device, initialMemInfo, device->allocationAlignment(), kMaxCacheSize));
+  auto manager = createDeviceMemoryManager(
+      *device, initialMemInfo, device->allocationAlignment(), kMaxCacheSize);
 
   // Simulate unrelated allocations after the memory manager is created.
   device->reserveExternalPressure(kExternalPressure);
 
   MemoryManagerFreeList &freeList = *manager->freeList();
-  ASSIGN_NO_ERR(void *, ptr,
-                freeList.allocate(kRequestSize, Device::AllocMode::SYNC));
+  ASSIGN_NO_ERR(
+      void *, ptr,
+      freeList.allocate(kRequestSize, AllocatorContext::AllocMode::SYNC));
 
   ASSERT_EQ(device->chunkAllocRequests().size(), 1u);
   EXPECT_EQ(device->chunkAllocRequests().front(), kExpectedChunkSize);
@@ -173,18 +187,69 @@ TEST(MemoryManagerChunkGrowthTest, ReportsChunkAllocFailureDetails) {
   auto device =
       M::RCRef<TestMemoryPressureDevice>::create(kInitialFree, kTotalMemory);
   ASSIGN_NO_ERR(Device::MemInfo, initialMemInfo, device->getMemoryInfo());
-  auto manager = std::unique_ptr<MemoryManager>(MemoryManager::onDevice(
-      *device, initialMemInfo, device->allocationAlignment(), kMaxCacheSize));
+  auto manager = createDeviceMemoryManager(
+      *device, initialMemInfo, device->allocationAlignment(), kMaxCacheSize);
 
   device->failNextChunkAlloc("fake oom");
 
   MemoryManagerFreeList &freeList = *manager->freeList();
-  auto err = freeList.allocate(/*size=*/512, Device::AllocMode::SYNC);
+  auto err = freeList.allocate(/*size=*/512, AllocatorContext::AllocMode::SYNC);
   ASSERT_TRUE(err.isError());
   EXPECT_THAT(err.getError(),
               testing::HasSubstr("last_chunk_alloc_failure: chunkAlloc("));
   EXPECT_THAT(err.getError(), testing::HasSubstr("failed with fake oom"));
 
+  manager->clear();
+}
+
+// Metal's largest buffer can be far below its free memory, so a chunk sized
+// from free memory alone would fail to allocate.
+TEST(MemoryManagerChunkGrowthTest, CapsFirstChunkAtLargestAllocation) {
+  constexpr size_t kMaxSingleAllocation = MB + 100 * KB;
+  constexpr size_t kMaxCacheSize = 4 * MB;
+  constexpr size_t kChunkLimit = MB;
+
+  auto device = M::RCRef<TestMemoryPressureDevice>::create(8 * MB, 16 * MB);
+  device->setMaxSingleAllocationSize(kMaxSingleAllocation);
+  ASSIGN_NO_ERR(Device::MemInfo, initialMemInfo, device->getMemoryInfo());
+  auto manager = createDeviceMemoryManager(
+      *device, initialMemInfo, device->allocationAlignment(), kMaxCacheSize);
+
+  MemoryManagerFreeList &freeList = *manager->freeList();
+  ASSIGN_NO_ERR(void *, ptr,
+                freeList.allocate(256 * KB, AllocatorContext::AllocMode::SYNC));
+
+  ASSERT_EQ(device->chunkAllocRequests().size(), 1u);
+  EXPECT_EQ(device->chunkAllocRequests().front(), kChunkLimit);
+
+  EXPECT_NO_ERR(freeList.free(ptr));
+  manager->clear();
+}
+
+// A first allocation larger than the chunk grows the chunk toward the whole
+// budget; the growth must stop at the largest allocation too.
+TEST(MemoryManagerChunkGrowthTest, CapsGrownChunkAtLargestAllocation) {
+  ScopedEnvVar chunkPercent(
+      "MODULAR_DEVICE_CONTEXT_MEMORY_MANAGER_CHUNK_PERCENT", "10");
+
+  constexpr size_t kMaxSingleAllocation = MB + 100 * KB;
+  constexpr size_t kMaxCacheSize = 4 * MB;
+  constexpr size_t kChunkLimit = MB;
+
+  auto device = M::RCRef<TestMemoryPressureDevice>::create(8 * MB, 16 * MB);
+  device->setMaxSingleAllocationSize(kMaxSingleAllocation);
+  ASSIGN_NO_ERR(Device::MemInfo, initialMemInfo, device->getMemoryInfo());
+  auto manager = createDeviceMemoryManager(
+      *device, initialMemInfo, device->allocationAlignment(), kMaxCacheSize);
+
+  MemoryManagerFreeList &freeList = *manager->freeList();
+  ASSIGN_NO_ERR(void *, ptr,
+                freeList.allocate(700 * KB, AllocatorContext::AllocMode::SYNC));
+
+  ASSERT_EQ(device->chunkAllocRequests().size(), 1u);
+  EXPECT_EQ(device->chunkAllocRequests().front(), kChunkLimit);
+
+  EXPECT_NO_ERR(freeList.free(ptr));
   manager->clear();
 }
 

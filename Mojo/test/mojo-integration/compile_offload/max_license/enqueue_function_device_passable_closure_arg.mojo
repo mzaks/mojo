@@ -14,6 +14,7 @@
 # RUN: %mojo-build --target-accelerator="nvidia:sm_90a" %s -o %t
 
 from std.builtin.device_passable import DevicePassable, DeviceTypeEncoder
+from std.memory import MutOpaquePointer
 from std.sys import align_of, size_of
 from max.gpu.host import DeviceContext
 
@@ -30,7 +31,7 @@ struct RuntimeLayout(ImplicitlyCopyable, TrivialRegisterPassable):
 struct DeviceTensorSlice(
     DevicePassable, ImplicitlyCopyable, TrivialRegisterPassable
 ):
-    var ptr: MutPointer[Int32, MutUntrackedOrigin]
+    var ptr: MutPointer[Int32, MutUnsafeUntrackedOrigin]
     var layout: RuntimeLayout
 
     comptime device_type: AnyType = Self
@@ -40,16 +41,12 @@ struct DeviceTensorSlice(
     ):
         encoder.encode(self, target)
 
-    @staticmethod
-    def get_type_name() -> String:
-        return "DeviceTensorSlice"
-
 
 @fieldwise_init
 struct HostTensorSlice(
     DevicePassable, ImplicitlyCopyable, TrivialRegisterPassable
 ):
-    var ptr: MutPointer[Int32, MutUntrackedOrigin]
+    var ptr: MutPointer[Int32, MutUnsafeUntrackedOrigin]
     var layout: RuntimeLayout
 
     comptime device_type: AnyType = DeviceTensorSlice
@@ -58,10 +55,6 @@ struct HostTensorSlice(
         self, mut encoder: Some[DeviceTypeEncoder], target: MutOpaquePointer[_]
     ):
         encoder.encode(DeviceTensorSlice(self.ptr, self.layout), target)
-
-    @staticmethod
-    def get_type_name() -> String:
-        return "HostTensorSlice"
 
 
 # Nested-closure captures whose device_type is not Self. The kernel reads each
@@ -76,10 +69,6 @@ struct HostInt(DevicePassable, ImplicitlyCopyable, TrivialRegisterPassable):
     ):
         encoder.encode(self.value * 2, target)
 
-    @staticmethod
-    def get_type_name() -> String:
-        return "HostInt"
-
 
 @fieldwise_init
 struct HostString(DevicePassable, ImplicitlyCopyable, TrivialRegisterPassable):
@@ -90,10 +79,6 @@ struct HostString(DevicePassable, ImplicitlyCopyable, TrivialRegisterPassable):
         self, mut encoder: Some[DeviceTypeEncoder], target: MutOpaquePointer[_]
     ):
         encoder.encode(self.value + 1, target)
-
-    @staticmethod
-    def get_type_name() -> String:
-        return "HostString"
 
 
 def apply_closure[
@@ -153,7 +138,7 @@ def main() raises:
 
     assert_host_slice_distinct_and_encodable()
     var slice = HostTensorSlice(
-        MutPointer[Int32, MutUntrackedOrigin](unsafe_from_address=1),
+        MutPointer[Int32, MutUnsafeUntrackedOrigin](unsafe_from_address=1),
         RuntimeLayout(0),
     )
 

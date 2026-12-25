@@ -25,7 +25,8 @@ The traits fall into three groups:
 - The `Stable` marker declares that the argument's storage is a stable address
   slot, read through `StableAddrEngine` (device only).
 - Metadata and access traits describe what the kernel can read off the argument
-  (`Tensor`) and how it touches individual elements.
+  (`Tensor`) and how it touches individual elements. The access markers carry
+  no metadata; bind `Tensor` alongside them to read the dtype, rank, or shape.
 
 Element access is split into marker / capability pairs. A graph-visible marker
 (`LoadAccess`, `StoreAccess`) records the access form in the distilled contract
@@ -88,7 +89,7 @@ trait Fused:
     pass
 
 
-trait UnsafeFusedView(Fused, TrivialRegisterPassable):
+trait UnsafeFusedView(Deinitable, Fused, ImplicitlyCopyable, RegisterPassable):
     """Flags a fused trait argument whose host and device views share a
     byte-identical layout.
 
@@ -104,7 +105,7 @@ trait UnsafeFusedView(Fused, TrivialRegisterPassable):
 
     - `TraitFusedLoadNegate` (`_gpu_fused_load_negate_kernel`).
     - `TraitFusedStoreDouble` (`_gpu_fused_store_double_kernel`).
-    - `TraitFusedTransformBias` (`_gpu_fused_transform_bias_kernel`).
+    - `TraitFusedLegacyComputeBias` (`_gpu_fused_legacy_compute_bias_kernel`).
 
     `FusedViewType` is the trait's contract field -- the access-enabled
     view the rebind returns. It is `Self.device_type` on every conformer
@@ -114,7 +115,7 @@ trait UnsafeFusedView(Fused, TrivialRegisterPassable):
     and the free function routes through it.
     """
 
-    comptime FusedViewType: TrivialRegisterPassable
+    comptime FusedViewType: Deinitable & ImplicitlyCopyable & RegisterPassable
 
 
 @inline(.always)
@@ -167,11 +168,23 @@ trait Stable:
 # ===----------------------------------------------------------------------=== #
 
 
-trait Tensor:
-    """Metadata trait exposing a tensor's element type, known rank, and shape.
+# TODO(MOCO-4931): Inline `dtype` into each trait that refines `_Typed` and
+# delete `_Typed` once same-named associated comptimes unify across a trait
+# composition.
+trait _Typed:
+    """Private parent that declares `dtype` once for the tensor-argument traits.
+
+    A kernel signature binds a public trait that refines `_Typed`, never
+    `_Typed` on its own; the graph compiler rejects that bound.
     """
 
     comptime dtype: DType
+
+
+trait Tensor(_Typed):
+    """Metadata trait exposing a tensor's element type, known rank, and shape.
+    """
+
     comptime rank: Int
 
     # The shape is a `Coord` over these element types, not an opaque
@@ -195,7 +208,7 @@ trait Tensor:
 # ===----------------------------------------------------------------------=== #
 
 
-trait LoadAccess(Tensor):
+trait LoadAccess:
     """Marker trait: this tensor supports SIMD loads.
 
     The marker only advertises the capability; it carries no method, so a
@@ -207,7 +220,7 @@ trait LoadAccess(Tensor):
     pass
 
 
-trait Loadable(LoadAccess):
+trait Loadable(LoadAccess, _Typed):
     """`LoadAccess` refined with the callable `load` method."""
 
     def load[
@@ -229,7 +242,7 @@ trait Loadable(LoadAccess):
         ...
 
 
-trait StoreAccess(Tensor):
+trait StoreAccess:
     """Marker trait: this tensor supports SIMD stores.
 
     The marker only advertises the capability; it carries no method, so a
@@ -241,7 +254,7 @@ trait StoreAccess(Tensor):
     pass
 
 
-trait Storable(StoreAccess):
+trait Storable(StoreAccess, _Typed):
     """`StoreAccess` refined with the callable `store` method."""
 
     def store[
@@ -261,16 +274,13 @@ trait Storable(StoreAccess):
         ...
 
 
-trait _LegacyComputeOutput(Tensor):
+trait _LegacyComputeOutput:
     """Opt-in: this output can take its fused epilogue as a compute lambda.
 
     Unlike `LoadAccess` and `StoreAccess`, this opt-in doesn't guarantee a
     single callable refinement. The argument arrives as either
     `_LegacyComputable` or `Storable`, depending on the fused epilogue, and the
     kernel must handle both.
-
-    It is the trait-lane counterpart of the legacy `_FusedComputeOutputTensor`
-    and follows the same rules.
 
     This trait and `_LegacyComputable` are slated for deprecation and will be
     removed once more principled epilogue forms are available. They couple the
@@ -309,7 +319,7 @@ trait _LegacyComputeOutput(Tensor):
     pass
 
 
-trait _LegacyComputable(_LegacyComputeOutput):
+trait _LegacyComputable(_LegacyComputeOutput, _Typed):
     """`_LegacyComputeOutput` refined with the callable `compute` method.
 
     Only refine to it in the kernel body, after checking `conforms_to`; the
@@ -352,14 +362,14 @@ trait TileTensorable(Tensor):
     Adds the layout type, preferred alignment, and engine on top of `Tensor`.
     Lets the kernel work on a non-fused argument directly as a `TileTensor`
     (via `to_tile_tensor`) instead of going through the fused
-    load/store/transform access. Bind it in the signature when the kernel
+    load/store/compute access. Bind it in the signature when the kernel
     projects the argument on every target it supports, or refine to it in the
     body with `conforms_to` when that varies by target.
 
-    The projection's origin is `UntrackedOrigin` because the backing memory
-    belongs to the graph executor: its liveness guarantee is invisible to the
-    origin system, and the generated argument has no call-site origin it could
-    name instead.
+    The projection's origin is `UnsafeUntrackedOrigin` because the backing
+    memory belongs to the graph executor: its liveness guarantee is invisible to
+    the origin system, and the generated argument has no call-site origin it
+    could name instead.
     """
 
     comptime LayoutType: TensorLayout
@@ -387,7 +397,7 @@ trait TileTensorable(Tensor):
     ) -> TileTensor[
         Self.dtype,
         LayoutType=Self.LayoutType,
-        origin=UntrackedOrigin[mut=Self.mut],
+        origin=UnsafeUntrackedOrigin[mut=Self.mut],
         Engine=Self.Engine,
     ]:
         """Projects the argument to a `TileTensor` over its storage.
@@ -420,7 +430,7 @@ trait TileTensorable(Tensor):
             mut=mut,
             dtype,
             LayoutType=Self.LayoutType,
-            origin=UntrackedOrigin[mut=mut],
+            origin=UnsafeUntrackedOrigin[mut=mut],
             Engine=Self.Engine,
         ],
     ):

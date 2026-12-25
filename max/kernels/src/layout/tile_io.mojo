@@ -26,7 +26,7 @@ from .tile_tensor import TileTensor
 from .tensor_engine import DefaultEngine
 
 
-struct ThreadScope(EnumLike, TrivialRegisterPassable, Writable):
+enum ThreadScope(Equatable, TrivialRegisterPassable, Writable):
     """Represents the scope of thread operations in GPU programming.
 
     This struct defines the scope at which thread operations are performed,
@@ -65,68 +65,26 @@ struct ThreadScope(EnumLike, TrivialRegisterPassable, Writable):
     - The actual size of a warp or block is hardware-dependent.
     """
 
-    var _value: Int32
-    """The internal integer value representing the thread scope."""
-
-    comptime BLOCK = Self(0)
+    case BLOCK
     """Represents operations at the thread block level, where all threads in a
     block participate."""
 
-    comptime WARP = Self(1)
+    case WARP
     """Represents operations at the warp level, where only threads within the
     same warp participate."""
 
-    comptime _enum_case_names = ParameterList.of[
-        "BLOCK".value,
-        "WARP".value,
-    ].values
-
-    comptime _enum_case_types = TypeList.splat[
-        ParameterList[Self._enum_case_names].length, Tuple[]
-    ].values
-
     @inline(.always)
-    def _get_enum_discriminant(self) -> Int:
-        return Int(self._value)
-
-    @inline(.always)
-    def _unsafe_get_enum_payload[
-        id: Int
-    ](ref self) -> ref[self] TypeList[Trait=AnyType, Self._enum_case_types]()[
-        id
-    ]:
-        comptime assert False, "ThreadScope has no payload"
-
-    def __init__(out self, value: Int):
-        """Initialize a `ThreadScope` with the given integer value.
-
-        Args:
-            value: An integer representing the thread scope (0 for `BLOCK`,
-                1 for `WARP`).
-        """
-        self._value = Int32(value)
-
-    def __eq__(self, other: Self) -> Bool:
-        """Compare two `ThreadScope` objects for equality.
-
-        Args:
-            other: Another `ThreadScope` object to compare with.
+    def value(self) -> Int32:
+        """Returns the integer encoding of this thread scope.
 
         Returns:
-            True if the thread scopes are equal, False otherwise.
+            `0` for block scope or `1` for warp scope.
         """
-        return self._value == other._value
-
-    def __ne__(self, other: Self) -> Bool:
-        """Compare two `ThreadScope` objects for inequality.
-
-        Args:
-            other: Another `ThreadScope` object to compare with.
-
-        Returns:
-            True if the thread scopes are not equal, False otherwise.
-        """
-        return not (self == other)
+        match self:
+            case .BLOCK:
+                return 0
+            case .WARP:
+                return 1
 
     def write_to(self, mut writer: Some[Writer]):
         """Write the `ThreadScope` as a human-readable string representation.
@@ -134,14 +92,12 @@ struct ThreadScope(EnumLike, TrivialRegisterPassable, Writable):
         Args:
             writer: The writer to write the string representation to.
 
-        Aborts:
-            If the thread scope has an invalid value.
         """
-        if self == Self.BLOCK:
-            return writer.write("BLOCK")
-        if self == Self.WARP:
-            return writer.write("WARP")
-        abort("invalid ThreadScope entry")
+        match self:
+            case .BLOCK:
+                writer.write("BLOCK")
+            case .WARP:
+                writer.write("WARP")
 
     def __int__(self) -> Int:
         """Convert the `ThreadScope` to an integer value.
@@ -149,7 +105,7 @@ struct ThreadScope(EnumLike, TrivialRegisterPassable, Writable):
         Returns:
             The integer value of the thread scope (0 for BLOCK, 1 for WARP).
         """
-        return Int(self._value)
+        return Int(self.value())
 
 
 @inline(.nodebug)
@@ -272,9 +228,9 @@ struct GenericToSharedTileCopier[
             (`BLOCK` or `WARP`). Defaults to `ThreadScope.BLOCK`.
     """
 
-    comptime src_address_space = AddressSpace.GENERIC
+    comptime src_address_space = AddressSpace.generic
     """Source `AddressSpace` this copier reads from."""
-    comptime dst_address_space = AddressSpace.SHARED
+    comptime dst_address_space = AddressSpace.shared
     """Destination `AddressSpace` this copier writes to."""
 
     @inline(.nodebug)
@@ -338,9 +294,9 @@ struct SharedToGenericTileCopier[
             source may be FP32 with an FP16 or BF16 destination.
     """
 
-    comptime src_address_space = AddressSpace.SHARED
+    comptime src_address_space = AddressSpace.shared
     """Source `AddressSpace` this copier reads from."""
-    comptime dst_address_space = AddressSpace.GENERIC
+    comptime dst_address_space = AddressSpace.generic
     """Destination `AddressSpace` this copier writes to."""
 
     @inline(.nodebug)
@@ -443,7 +399,7 @@ struct SharedToGenericTileCopier[
                     linear_idx_type=dst.linear_idx_type
                 ](Idx[i])
 
-                comptime if case .Some(swizzle_fn) = Self.swizzle:
+                comptime if case .some(swizzle_fn) = Self.swizzle:
                     var src_idx_base = umod(
                         src_idx,
                         Scalar[src.linear_idx_type](swizzle_fn.size()),
@@ -466,7 +422,7 @@ struct SharedToGenericTileCopier[
                         Coord(dst_idx), src_vec
                     )
         else:
-            comptime if case .Some(swizzle_fn) = Self.swizzle:
+            comptime if case .some(swizzle_fn) = Self.swizzle:
                 comptime simd_size = src.element_size
                 comptime src_align = align_of[SIMD[src.dtype, simd_size]]()
                 comptime dst_align = align_of[SIMD[dst.dtype, simd_size]]()
@@ -523,7 +479,7 @@ struct GenericToLocalTileCopier[
     *,
     num_threads: Int = thread_layout.size(),
     thread_scope: ThreadScope = ThreadScope.BLOCK,
-](ImplicitlyCopyable, Movable, TileCopier):
+](Defaultable, ImplicitlyCopyable, Movable, TileCopier):
     """A `TileCopier` that moves a tile from generic memory into registers.
 
     Parameters:
@@ -534,9 +490,9 @@ struct GenericToLocalTileCopier[
         thread_scope: Scope at which thread operations are performed.
     """
 
-    comptime src_address_space = AddressSpace.GENERIC
+    comptime src_address_space = AddressSpace.generic
     """Source `AddressSpace` this copier reads from."""
-    comptime dst_address_space = AddressSpace.LOCAL
+    comptime dst_address_space = AddressSpace.local
     """Destination `AddressSpace` this copier writes to."""
 
     @inline(.nodebug)
@@ -575,7 +531,7 @@ struct LocalToGenericTileCopier[
     *,
     num_threads: Int = thread_layout.size(),
     thread_scope: ThreadScope = ThreadScope.BLOCK,
-](ImplicitlyCopyable, Movable, TileCopier):
+](Defaultable, ImplicitlyCopyable, Movable, TileCopier):
     """A `TileCopier` that moves a tile from registers into generic memory.
 
     Parameters:
@@ -586,9 +542,9 @@ struct LocalToGenericTileCopier[
         thread_scope: Scope at which thread operations are performed.
     """
 
-    comptime src_address_space = AddressSpace.LOCAL
+    comptime src_address_space = AddressSpace.local
     """Source `AddressSpace` this copier reads from."""
-    comptime dst_address_space = AddressSpace.GENERIC
+    comptime dst_address_space = AddressSpace.generic
     """Destination `AddressSpace` this copier writes to."""
 
     @inline(.nodebug)
@@ -640,9 +596,9 @@ struct SharedToLocalTileCopier[
         thread_scope: Scope at which thread operations are performed.
     """
 
-    comptime src_address_space = AddressSpace.SHARED
+    comptime src_address_space = AddressSpace.shared
     """Source `AddressSpace` this copier reads from."""
-    comptime dst_address_space = AddressSpace.LOCAL
+    comptime dst_address_space = AddressSpace.local
     """Destination `AddressSpace` this copier writes to."""
 
     @inline(.nodebug)
@@ -692,9 +648,9 @@ struct LocalToSharedTileCopier[
         thread_scope: Scope at which thread operations are performed.
     """
 
-    comptime src_address_space = AddressSpace.LOCAL
+    comptime src_address_space = AddressSpace.local
     """Source `AddressSpace` this copier reads from."""
-    comptime dst_address_space = AddressSpace.SHARED
+    comptime dst_address_space = AddressSpace.shared
     """Destination `AddressSpace` this copier writes to."""
 
     @inline(.nodebug)
@@ -732,7 +688,7 @@ struct LocalToSharedTileCopier[
                 == dst_fragments.LayoutType.static_product
             )
 
-        comptime if case .Some(swizzle_fn) = Self.swizzle:
+        comptime if case .some(swizzle_fn) = Self.swizzle:
             comptime simd_size = src.element_size
             comptime src_align = align_of[SIMD[src.dtype, simd_size]]()
             comptime dst_align = align_of[SIMD[dst.dtype, simd_size]]()
@@ -815,9 +771,9 @@ struct GenericToSharedAsyncTileCopier[
             (`BLOCK` or `WARP`). Defaults to `ThreadScope.BLOCK`.
     """
 
-    comptime src_address_space = AddressSpace.GENERIC
+    comptime src_address_space = AddressSpace.generic
     """Source `AddressSpace` this copier reads from."""
-    comptime dst_address_space = AddressSpace.SHARED
+    comptime dst_address_space = AddressSpace.shared
     """Destination `AddressSpace` this copier writes to."""
 
     @inline(.nodebug)
@@ -952,8 +908,8 @@ def copy_dram_to_sram[
     num_threads: Int = thread_layout.size(),
     thread_scope: ThreadScope = ThreadScope.BLOCK,
 ](
-    dst: TileTensor[mut=True, address_space=.SHARED, ...],
-    src: TileTensor[address_space=.GENERIC, ...],
+    dst: TileTensor[mut=True, address_space=.shared, ...],
+    src: TileTensor[address_space=.generic, ...],
 ):
     """Synchronously copies a tile from DRAM (generic memory) to SRAM (shared).
 
@@ -988,8 +944,8 @@ def copy_sram_to_dram[
     num_threads: Int = thread_layout.size(),
     masked: Bool = False,
 ](
-    dst: TileTensor[mut=True, address_space=.GENERIC, ...],
-    src: TileTensor[address_space=.SHARED, ...],
+    dst: TileTensor[mut=True, address_space=.generic, ...],
+    src: TileTensor[address_space=.shared, ...],
     dst_num_valid_rows: OptionalReg[Int] = None,
 ):
     """Synchronously copies a tile from SRAM (shared memory) to DRAM (generic).
@@ -1031,8 +987,8 @@ def copy_local_to_dram[
     num_threads: Int = thread_layout.size(),
     thread_scope: ThreadScope = ThreadScope.BLOCK,
 ](
-    dst: TileTensor[mut=True, address_space=.GENERIC, ...],
-    src: TileTensor[address_space=.LOCAL, ...],
+    dst: TileTensor[mut=True, address_space=.generic, ...],
+    src: TileTensor[address_space=.local, ...],
 ):
     """Synchronously copies a tile from registers (LOCAL) to DRAM (generic).
 
@@ -1064,8 +1020,8 @@ def copy_local_to_dram[
     num_threads: Int = thread_layout.size(),
     thread_scope: ThreadScope = ThreadScope.BLOCK,
 ](
-    dst: TileTensor[mut=True, address_space=.GENERIC, ...],
-    src: TileTensor[address_space=.LOCAL, ...],
+    dst: TileTensor[mut=True, address_space=.generic, ...],
+    src: TileTensor[address_space=.local, ...],
     valid_rows: Int,
 ):
     """Copies register vectors into the valid rows of a generic-memory tile.
@@ -1149,8 +1105,8 @@ def copy_dram_to_local[
     num_threads: Int = thread_layout.size(),
     thread_scope: ThreadScope = ThreadScope.BLOCK,
 ](
-    dst: TileTensor[mut=True, address_space=.LOCAL, ...],
-    src: TileTensor[address_space=.GENERIC, ...],
+    dst: TileTensor[mut=True, address_space=.local, ...],
+    src: TileTensor[address_space=.generic, ...],
 ):
     """Synchronously copies a tile from DRAM (generic memory) to registers.
 
@@ -1183,8 +1139,8 @@ def copy_local_to_shared[
     num_threads: Int = thread_layout.size(),
     thread_scope: ThreadScope = ThreadScope.BLOCK,
 ](
-    dst: TileTensor[mut=True, address_space=.SHARED, ...],
-    src: TileTensor[address_space=.LOCAL, ...],
+    dst: TileTensor[mut=True, address_space=.shared, ...],
+    src: TileTensor[address_space=.local, ...],
 ):
     """Synchronously copies a tile from registers (LOCAL) to SRAM (shared).
 
@@ -1219,8 +1175,8 @@ def copy_sram_to_local[
     *,
     thread_scope: ThreadScope = ThreadScope.BLOCK,
 ](
-    dst: TileTensor[mut=True, address_space=.LOCAL, ...],
-    src: TileTensor[address_space=.SHARED, ...],
+    dst: TileTensor[mut=True, address_space=.local, ...],
+    src: TileTensor[address_space=.shared, ...],
 ):
     """Synchronously copies a tile from SRAM (shared memory) to registers.
 
@@ -1252,8 +1208,8 @@ def copy_dram_to_sram_async[
     num_threads: Int = thread_layout.size(),
     thread_scope: ThreadScope = ThreadScope.BLOCK,
 ](
-    dst: TileTensor[mut=True, address_space=.SHARED, ...],
-    src: TileTensor[address_space=.GENERIC, ...],
+    dst: TileTensor[mut=True, address_space=.shared, ...],
+    src: TileTensor[address_space=.generic, ...],
     src_num_valid_rows: OptionalReg[Int] = None,
 ):
     """Asynchronously copies a tile from DRAM (generic memory) to SRAM (shared).

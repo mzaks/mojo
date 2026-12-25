@@ -145,7 +145,7 @@ static ParseResult parseBufferTypeToDeviceImpl(OpAsmParser &p, Type &buffer,
     return p.emitError(loc) << "expected an !mgp.buffer type.";
   device = bufferType.getDevice();
   for (Type *chain : chains)
-    *chain = MEF::ChainType::get(p.getContext());
+    *chain = MLRT::MEF::ChainType::get(p.getContext());
   return success();
 }
 
@@ -168,7 +168,7 @@ static ParseResult parseBufferTypeToDevice(OpAsmParser &p, Type &buffer,
 static void printBufferTypeToDevice(OpAsmPrinter &p, Operation *op,
                                     DeviceBufferType buffer,
                                     DeviceRefAttr device,
-                                    MEF::ChainType chain) {
+                                    MLRT::MEF::ChainType chain) {
   p << buffer;
 }
 
@@ -180,7 +180,7 @@ static ParseResult parseBufferTypeToChain(OpAsmParser &p, Type &buffer,
 
 static void printBufferTypeToChain(OpAsmPrinter &p, Operation *op,
                                    DeviceBufferType buffer,
-                                   MEF::ChainType chain) {
+                                   MLRT::MEF::ChainType chain) {
   p << buffer;
 }
 
@@ -201,7 +201,7 @@ static ParseResult parseTensorTypeToDeviceBufferSpecImpl(
   tensorSpec = tensorType.getTensorSpec();
   buffer = DeviceBufferType::get(tensorType);
   for (Type *chain : chains)
-    *chain = MEF::ChainType::get(p.getContext());
+    *chain = MLRT::MEF::ChainType::get(p.getContext());
   return success();
 }
 
@@ -218,7 +218,7 @@ static void printTensorTypeToDeviceBufferSpec(OpAsmPrinter &p, Operation *op,
                                               DeviceTensorType tensorType,
                                               DeviceBufferType buffer,
                                               TensorSpecType tensorSpec,
-                                              MEF::ChainType chain) {
+                                              MLRT::MEF::ChainType chain) {
   p << tensorType;
 }
 
@@ -244,7 +244,7 @@ parseSrcDstBufferTypesToDevices(OpAsmParser &p, Type &srcBuffer,
     return p.emitError(loc, "expected an !mgp.buffer type");
   srcDevice = srcBufferType.getDevice();
   dstDevice = dstBufferType.getDevice();
-  inChain = MEF::ChainType::get(p.getContext());
+  inChain = MLRT::MEF::ChainType::get(p.getContext());
   return success();
 }
 
@@ -253,7 +253,7 @@ static void printSrcDstBufferTypesToDevices(OpAsmPrinter &p, Operation *op,
                                             DeviceBufferType dstBuffer,
                                             DeviceRefAttr srcDevice,
                                             DeviceRefAttr dstDevice,
-                                            MEF::ChainType inChain) {
+                                            MLRT::MEF::ChainType inChain) {
   p << srcBuffer;
   p << " -> ";
   p << dstBuffer;
@@ -529,8 +529,9 @@ LogicalResult BufferGetCachedOp::canonicalize(BufferGetCachedOp op,
     rewriter.replaceAllUsesWith(op.getOutBuffer(),
                                 cachedBufferOp.getOutBuffer());
     rewriter.eraseOp(op);
+    return success();
   }
-  return success();
+  return failure();
 }
 
 //===----------------------------------------------------------------------===//
@@ -564,7 +565,7 @@ LogicalResult IntGetCachedOp::emitMojo(MOGG::EmitMojoState &state) {
 // AssertOp
 //===----------------------------------------------------------------------===//
 
-bool AssertOp::isThrows() { return true; }
+bool AssertOp::isThrows(mlir::SymbolTable &) { return true; }
 
 LogicalResult AssertOp::emitMojo(MOGG::EmitMojoState &state) {
   auto primDecl = state.registry.lookupPrimitive(getOperationName());
@@ -597,7 +598,7 @@ LogicalResult AssertOp::canonicalize(AssertOp op, PatternRewriter &rewriter) {
       if (isInKernel) {
         rewriter.replaceOpWithNewOp<MOGG::ChainDummyOp>(op);
       } else {
-        rewriter.replaceOpWithNewOp<GRT::ChainCreateOp>(op);
+        rewriter.replaceOpWithNewOp<MLRT::GRT::ChainCreateOp>(op);
       }
       return success();
     }
@@ -774,71 +775,6 @@ bool TensorCreateOp::extendsLifetime(size_t operandIndex, size_t resultIndex) {
 }
 
 //===----------------------------------------------------------------------===//
-// TensorSliceOp
-//===----------------------------------------------------------------------===//
-
-bool TensorSliceOp::isThrows() { return true; }
-
-LogicalResult TensorSliceOp::emitMojo(MOGG::EmitMojoState &state) {
-  using namespace MOGG;
-
-  auto primDecl = state.registry.lookupPrimitive(getOperationName());
-  MojoValue function(primitiveMojoName(primDecl));
-
-  DeviceTensorType inputType = getInput().getType();
-  MojoValue rankParam = inputType.getRank();
-  auto tensorSpec = inputType.getTensorSpec();
-  MojoValue dtypeParam =
-      state.mlirDTypeToMojoType(tensorSpec.getOptDType().value());
-
-  // input, outputSpec, and start are all runtime operands.
-  MojoValue result = state.file->var(
-      function[{rankParam, dtypeParam}](state.getMojoValuesFor(getOperands())));
-  state.setMojoValueFor(getOutput(), result);
-
-  return success();
-}
-
-LogicalResult TensorSliceOp::inferReturnTypes(
-    MLIRContext *context, std::optional<Location> location, Adaptor adaptor,
-    SmallVectorImpl<Type> &inferredReturnTypes) {
-  auto inputType = dyn_cast<DeviceTensorType>(adaptor.getInput().getType());
-  if (!inputType)
-    return mlir::emitError(location.value_or(UnknownLoc::get(context)),
-                           "expected tensor operand");
-  auto specType = dyn_cast<TensorSpecType>(adaptor.getOutputSpec().getType());
-  if (!specType)
-    return mlir::emitError(location.value_or(UnknownLoc::get(context)),
-                           "expected tensor spec operand");
-  inferredReturnTypes.emplace_back(
-      DeviceTensorType::get(context, inputType.getDevice(), specType,
-                            inputType.getMut(), inputType.getStable()));
-  return success();
-}
-
-LogicalResult TensorSliceOp::verify() {
-  DeviceTensorType inputType = getInput().getType();
-  TensorSpecType specType = getOutputSpec().getType();
-  if (inputType.getTensorSpec().getOptDType() != specType.getOptDType())
-    return emitOpError("input and output dtypes must match");
-  DeviceTensorType startType = getStart().getType();
-  if (startType.getDevice().getLabel() != kCPULabel)
-    return emitOpError("start must be on the host (cpu) device");
-  if (getDeviceContext().getType().getDevice() != inputType.getDevice())
-    return emitOpError(
-        "device context must be on the same device as the input");
-  return success();
-}
-
-bool TensorSliceOp::extendsLifetime(size_t operandIndex, size_t resultIndex) {
-  return operandIndex == getInputMutable().getOperandNumber();
-}
-
-bool TensorSliceOp::mayAlias(size_t operandIndex, size_t resultIndex) {
-  return operandIndex == getInputMutable().getOperandNumber();
-}
-
-//===----------------------------------------------------------------------===//
 // TensorExtractBufferOp
 //===----------------------------------------------------------------------===//
 
@@ -880,7 +816,7 @@ CallOp::verifySymbolUses(mlir::SymbolTableCollection &symbolTable) {
     }
   }
 
-  auto outputOp = dyn_cast<MEF::OutputOp>(executeBlock->getTerminator());
+  auto outputOp = dyn_cast<MLRT::MEF::OutputOp>(executeBlock->getTerminator());
   if (!outputOp) {
     return emitOpError() << "execute block of " << getCalleeAttr()
                          << " does not end with an mef.output op.";
@@ -902,7 +838,7 @@ CallOp::verifySymbolUses(mlir::SymbolTableCollection &symbolTable) {
 // DebugPrintOp
 //===----------------------------------------------------------------------===//
 
-bool DebugPrintOp::isThrows() { return true; }
+bool DebugPrintOp::isThrows(mlir::SymbolTable &) { return true; }
 
 LogicalResult DebugPrintOp::emitMojo(MOGG::EmitMojoState &state) {
   auto primDecl = state.registry.lookupPrimitive(getOperationName());
@@ -938,17 +874,11 @@ LogicalResult DebugPrintIntOp::emitMojo(MOGG::EmitMojoState &state) {
 // ModelOp
 //===----------------------------------------------------------------------===//
 
-// Builds an !mgp.opaque type with the given symbol name.
-static OpaqueType opaqueType(MLIRContext *ctx, StringRef symbol) {
-  return OpaqueType::get(ctx, StringAttr::get(ctx, symbol),
-                         /*metadata=*/{});
-}
-
 // Extends args with the weights registry and device context implicit args.
 static void appendInitExecImplicitArgs(SmallVectorImpl<Type> &args,
                                        MLIRContext *ctx,
                                        ArrayRef<DeviceRef> devices) {
-  args.push_back(opaqueType(ctx, "weights_registry"));
+  args.push_back(WeightsRegistryType::get(ctx));
 
   for (const DeviceRef &device : devices) {
     args.push_back(DeviceContextType::get(
@@ -962,7 +892,7 @@ static FunctionType implicitInitSignature(Builder &builder,
   SmallVector<Type> inputs;
   appendInitExecImplicitArgs(inputs, builder.getContext(), devices);
 
-  SmallVector<Type> outputs = {builder.getType<MEF::ChainType>(),
+  SmallVector<Type> outputs = {builder.getType<MLRT::MEF::ChainType>(),
                                builder.getType<MGP::ContextType>()};
   appendInitExecImplicitArgs(outputs, builder.getContext(), devices);
 
@@ -973,13 +903,13 @@ static FunctionType implicitInitSignature(Builder &builder,
 /// any explicit inputs and results have been included.
 static FunctionType implicitExecuteSignature(Builder &builder,
                                              ArrayRef<DeviceRef> devices) {
-  SmallVector<Type> inputs = {builder.getType<MEF::ChainType>(),
+  SmallVector<Type> inputs = {builder.getType<MLRT::MEF::ChainType>(),
                               builder.getType<MGP::ContextType>()};
 
   appendInitExecImplicitArgs(inputs, builder.getContext(), devices);
 
   return builder.getFunctionType(
-      inputs, /*results=*/{builder.getType<MEF::ChainType>()});
+      inputs, /*results=*/{builder.getType<MLRT::MEF::ChainType>()});
 }
 
 /// Returns true if requiredTypes is a prefix of actualTypes, in which case
@@ -1150,7 +1080,7 @@ LogicalResult ModelOp::verifyRegions() {
   //  () -> (!mef.chain, !mgp.context)
   Block *initBlock = getInitBlock();
   BlockArgTypeRange initArgTypes = initBlock->getArgumentTypes();
-  if (auto output = dyn_cast<MEF::OutputOp>(initBlock->getTerminator())) {
+  if (auto output = dyn_cast<MLRT::MEF::OutputOp>(initBlock->getTerminator())) {
     FunctionType implicitInitSig = implicitInitSignature(builder, devices);
 
     // One arg per device plus the weights registry.
@@ -1161,9 +1091,12 @@ LogicalResult ModelOp::verifyRegions() {
                            << numDeviceArgs << " vs " << getDevices().size()
                            << ".";
     }
-    for (auto t : initArgTypes) {
-      if (!mlir::isa<OpaqueType, DeviceContextType>(t)) {
-        return emitOpError() << "init block arguments must be !mgp.opaque or "
+    for (auto [i, t] : llvm::enumerate(initArgTypes)) {
+      bool isValid = i == 0 ? mlir::isa<WeightsRegistryType>(t)
+                            : mlir::isa<DeviceContextType>(t);
+      if (!isValid) {
+        return emitOpError() << "init block arguments must be an "
+                                "!mgp.weights_registry followed by "
                                 "!mgp.device_context, but got "
                              << t;
       }
@@ -1189,7 +1122,7 @@ LogicalResult ModelOp::verifyRegions() {
   // where the ModelOp's inputOutputTypes are:
   //   (arg_1, ... arg_n) -> (res_1, ... res_m)
   Block *execBlock = getExecuteBlock();
-  if (auto output = dyn_cast<MEF::OutputOp>(execBlock->getTerminator())) {
+  if (auto output = dyn_cast<MLRT::MEF::OutputOp>(execBlock->getTerminator())) {
     FunctionType implicitExecSig = implicitExecuteSignature(builder, devices);
     ArrayRef<Type> modelArgTypes = getInputOutputTypes().getInputs();
     SmallVector<Type> expectedArgTypes(implicitExecSig.getInputs());

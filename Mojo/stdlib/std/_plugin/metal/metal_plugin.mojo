@@ -36,7 +36,9 @@ from std.sys._metal_print import _metal_print_write
 from std.sys.intrinsics import PrefetchOptions, _PrefetchPluginHookFnType
 
 
-def _print_emit[O: Origin](cstr: CStringSpan[O], file: RawFileDescriptor):
+def _print_emit[
+    origin: Origin
+](cstr: CStringSpan[origin], file: RawFileDescriptor):
     """Writes `print()` output from a Metal kernel to the os_log stream.
 
     Metal kernels have a single os_log stream, so `file` is ignored.
@@ -47,7 +49,11 @@ def _print_emit[O: Origin](cstr: CStringSpan[O], file: RawFileDescriptor):
 @inline(.always)
 def _drop_prefetch[
     address_space: AddressSpace
-](addr: Pointer[NoneType, ImmUntrackedOrigin, address_space=address_space]):
+](
+    addr: Pointer[
+        NoneType, ImmUnsafeUntrackedOrigin, address_space=address_space
+    ]
+):
     # Metal has no prefetch instruction, and dropping a hint keeps the program
     # correct.
     pass
@@ -130,7 +136,7 @@ def _air_unary_math_fn[op: _UnaryMathOp, dtype: DType]() -> _MathFn:
             return comptime (_MathFn(_air_unary_math[name="sin"]))
         case .cos:
             return comptime (_MathFn(_air_unary_math[name="cos"]))
-        case .exp | .log | .log2 | .recip | .tanh:
+        case .exp | .log | .log2 | .recip | .tanh | .round:
             return None
 
 
@@ -190,7 +196,7 @@ struct MetalPlugin(StdPlugin):
 
 
 struct MetalPluginHooks[target: CompilationTarget](PluginHooks):
-    comptime device_kind = TargetDeviceKind.gpu
+    comptime device_kind = TargetDeviceKind.gpu()
 
     comptime gpu_id_fn[name: StaticString, dim: StaticString]: OptionalReg[
         _GPUIdPluginHookFnType
@@ -220,10 +226,13 @@ struct MetalPluginHooks[target: CompilationTarget](PluginHooks):
 
     comptime has_generic_address_space: Bool = False
 
+    # FIXME(MSTDL-1888): Enable assertions on Apple GPU.
+    comptime supports_assertions: Bool = False
+
     comptime prefetch_fn[
         address_space: AddressSpace, params: PrefetchOptions
     ]: OptionalReg[_PrefetchPluginHookFnType[address_space]] = _drop_prefetch[
         address_space
     ]
 
-    comptime default_atomic_ordering: Ordering = Ordering.RELAXED
+    comptime default_atomic_ordering: Ordering = Ordering.relaxed

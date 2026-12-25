@@ -19,7 +19,7 @@ import abc
 import functools
 import logging
 import time
-from collections.abc import AsyncGenerator, Callable, Iterator, Mapping
+from collections.abc import AsyncGenerator, Callable, Generator, Mapping
 from contextlib import (
     AbstractAsyncContextManager,
     AbstractContextManager,
@@ -300,60 +300,11 @@ SERVE_METRICS: dict[str, SupportedInstruments] = {
             "release and response publication; excludes batch construction."
         ),
     ),  # type: ignore
-    "max.di.decode_admission_queue_wait_time": _meter.create_histogram(
-        "max.di.decode_admission_queue_wait_time",
-        unit="ms",
-        description=(
-            "Time a request spends in the decode node's admission queue before dispatch to prefill."
-        ),
-    ),  # type: ignore
-    "max.di.decode_send_time": _meter.create_histogram(
-        "max.di.decode_send_time",
-        unit="ms",
-        description=(
-            "Time to build and send a prefill request on the decode side (struct construction, serialization, ZMQ enqueue)."
-        ),
-    ),  # type: ignore
-    "max.di.dispatch_rtt": _meter.create_histogram(
-        "max.di.dispatch_rtt",
-        unit="ms",
-        description=(
-            "Decode-clock round trip from sending a prefill request to receiving the prefill node's acknowledgment."
-        ),
-    ),  # type: ignore
-    "max.di.prefill_span": _meter.create_histogram(
-        "max.di.prefill_span",
-        unit="ms",
-        description=(
-            'Decode-clock time between the prefill node\'s "arrived" and "ce_done" acknowledgments for a request. Covers prefill queue wait plus CE execution plus the return hop.'
-        ),
-    ),  # type: ignore
-    "max.di.reply_rtt": _meter.create_histogram(
-        "max.di.reply_rtt",
-        unit="ms",
-        description=(
-            'Decode-clock time from the prefill node\'s "ce_done" acknowledgment to the actual prefill response arriving. Covers KV-transfer initiation, reply serialization, and network transit.'
-        ),
-    ),  # type: ignore
-    "max.di.prefill_queue_wait_time": _meter.create_histogram(
-        "max.di.prefill_queue_wait_time",
-        unit="ms",
-        description=(
-            "Prefill-local time a request spends enqueued before its first CE batch executes."
-        ),
-    ),  # type: ignore
     "max.ce_pool_wait_time": _meter.create_histogram(
         "max.ce_pool_wait_time",
         unit="ms",
         description=(
             "Time a CE request spends in the data-parallel balancer's unbound pool, from arrival until it is bound to a replica."
-        ),
-    ),  # type: ignore
-    "max.di.decode_postprocess_time": _meter.create_histogram(
-        "max.di.decode_postprocess_time",
-        unit="ms",
-        description=(
-            "Decode-local time from receiving a prefill response to handing the result off to the response queue."
         ),
     ),  # type: ignore
     "max.di.early_sync_time": _meter.create_histogram(
@@ -379,14 +330,6 @@ SERVE_METRICS: dict[str, SupportedInstruments] = {
             "API-local time from tokenize done to model-worker ZMQ put."
         ),
     ),  # type: ignore
-    "max.di.mw_queue_wait": _meter.create_histogram(
-        "max.di.mw_queue_wait",
-        unit="ms",
-        description=(
-            "Decode-worker time from first ZMQ pull of a request to "
-            "admission-queue enqueue (drain gap)."
-        ),
-    ),  # type: ignore
     "max.di.ce_preempted_tg_iteration_count": _meter.create_counter(
         "max.di.ce_preempted_tg_iteration_count",
         description=(
@@ -403,18 +346,6 @@ SERVE_METRICS: dict[str, SupportedInstruments] = {
             "one such preemption (paired with "
             "'max.di.ce_preempted_tg_iteration_count', which counts how "
             "often it happens; this measures how large each occurrence is)."
-        ),
-    ),  # type: ignore
-    "max.di.handoff_to_first_token_time": _meter.create_histogram(
-        "max.di.handoff_to_first_token_time",
-        unit="ms",
-        description=(
-            "Wall-clock time from a prefill-to-decode handoff landing (its "
-            "token discarded, re-queued as a one-token chunked-CE "
-            "continuation) to decode's own re-forward actually sending "
-            "token 1 to the API process. A TTFT contribution specific to "
-            "the handoff path; the ordinary path's token already arrives "
-            "with the 'PrefillResponse', so it has no equivalent wait."
         ),
     ),  # type: ignore
     "max.cache.num_used_blocks": _meter.create_gauge(
@@ -626,6 +557,10 @@ SERVE_METRICS: dict[str, SupportedInstruments] = {
         "max.dkv.settle_jobs_finished",
         description="dKV settle jobs the connector workers finished or dropped for a gone dKV incarnation.",
     ),
+    "max.dkv.offloads_capacity_refused": _create_counter(
+        "max.dkv.offloads_capacity_refused",
+        description="Offloads dKV refused for capacity. The connector stays healthy and drops each one.",
+    ),
     # Cross-node pull. Counters, not gauges: take_metrics clears these every
     # batch, so each publish carries that window's delta. Mach exports the same
     # set under dkv.connector.peer_attach_count, peer_drop_count,
@@ -698,6 +633,14 @@ SERVE_METRICS: dict[str, SupportedInstruments] = {
         "max.dkv.load_with_plan_expired",
         description="dKV read leases that aged past their deadline before the load posted them, released as a miss rather than read. Counted per lease, so one load spanning several dKV instances can count more than one.",
     ),
+    "max.dkv.expired_leases_released": _create_counter(
+        "max.dkv.expired_leases_released",
+        description="dKV read leases of answered lookups the engine held past their deadline without a load, which the connector released on its per step poll rather than leaving them pinned until dKV's reader lease sweep. A rising rate means the engine answers lookups for requests it cannot admit yet. Counted per lease, like max.dkv.load_with_plan_expired.",
+    ),
+    "max.dkv.expired_lease_keys_released": _create_counter(
+        "max.dkv.expired_lease_keys_released",
+        description="The blocks the leases max.dkv.expired_leases_released counts had pinned on dKV until the connector released them.",
+    ),
     "max.dkv.peer_rounds_while_degraded": _create_counter(
         "max.dkv.peer_rounds_while_degraded",
         description="dKV lookups that found the co-located dKV down and still leased a loadable run from a peer the request's cache hint named. Read with max.dkv.prepare_load_degraded, which counts the lookups that left blocks to the co-located dKV, to see how much of a dKV restart the peers covered.",
@@ -734,6 +677,22 @@ SERVE_METRICS: dict[str, SupportedInstruments] = {
     "max.dkv.overlapped_peer_lookups": _create_counter(
         "max.dkv.overlapped_peer_lookups",
         description="dKV peer lookups begun alongside the co-located lookup rather than after it, at most one per round, under MODULAR_DKV_OVERLAP_PEER_LOOKUPS. Zero with the option off; read against max.dkv.hinted_lookups for how often it fires.",
+    ),
+    "max.dkv.overlap_reads_moved_by_probe": _create_counter(
+        "max.dkv.overlap_reads_moved_by_probe",
+        description="Hinted dKV entries whose overlapped peer lookup started later, or not at all, because the request's presence probe found a longer co-located run than the cache hint credited the co-located dKV with. Zero with MODULAR_DKV_OVERLAP_PEER_LOOKUPS off; a high rate means the router cannot see what the co-located dKV holds.",
+    ),
+    "max.dkv.overlap_blocks_moved_by_probe": _create_counter(
+        "max.dkv.overlap_blocks_moved_by_probe",
+        description="The blocks those overlapped peer lookups no longer asked a peer for, counted with max.dkv.overlap_reads_moved_by_probe.",
+    ),
+    "max.dkv.own_runs_short_of_probe": _create_counter(
+        "max.dkv.own_runs_short_of_probe",
+        description="dKV entries whose co-located run ended before the longer run the request's presence probe found, counting only a probed run longer than the cache hint's credit. With MODULAR_DKV_OVERLAP_PEER_LOOKUPS each asks its peer in a serial pass; a rising rate means probed runs go stale before their lease runs. Read against max.dkv.overlap_reads_moved_by_probe.",
+    ),
+    "max.dkv.own_run_blocks_short_of_probe": _create_counter(
+        "max.dkv.own_run_blocks_short_of_probe",
+        description="The blocks past the cache hint's credit those co-located runs fell short of the probed run by, counted with max.dkv.own_runs_short_of_probe.",
     ),
     # The peer-load write-back. Counters, since take_metrics clears them every
     # batch like the split loads above.
@@ -980,6 +939,16 @@ SERVE_METRICS: dict[str, SupportedInstruments] = {
             "any of these is a transport fault rather than a cache miss."
         ),
     ),  # type: ignore
+    "max.cache.connector_quarantined_blocks": _meter.create_gauge(
+        "max.cache.connector_quarantined_blocks",
+        unit="blocks",
+        description=(
+            "Device KV blocks kept out of use for the life of the engine "
+            "because a connector gave up on a load whose copy may still "
+            "write them, summed over replicas. A level that only grows, and "
+            "each block is KV capacity lost until the engine restarts."
+        ),
+    ),  # type: ignore
     "max.cache.connector_offload_blocks_dropped": _meter.create_counter(
         "max.cache.connector_offload_blocks_dropped",
         unit="blocks",
@@ -1134,7 +1103,14 @@ SERVE_METRICS: dict[str, SupportedInstruments] = {
         "max.media.items_per_request",
         unit="items",
         description=(
-            "Media items of one `media_kind` carried by a single request, counted before any media is downloaded and before the per-request count caps, so a request refused for carrying too many items is still sampled. Requests carrying none of that kind aren't sampled, so the distribution starts at one."
+            "Media items of one `media_kind` carried by a single request, counted before any media is downloaded and before the per-request count caps, so a request refused for carrying too many items is still sampled. Carries a `turn` label: `first` when the conversation has no assistant message yet, `later` when it resends earlier turns. Requests carrying none of that kind aren't sampled, so the distribution starts at one."
+        ),
+    ),  # type: ignore
+    "max.media.new_items_per_request": _meter.create_histogram(
+        "max.media.new_items_per_request",
+        unit="items",
+        description=(
+            "Media items of one `media_kind` after a chat request's last assistant message, leaving out items resent with the history. Counted at the same point as `max_media_items_per_request_items` and carries the same `turn` label. Requests with no new items of that kind aren't sampled."
         ),
     ),  # type: ignore
     "max.media.preprocess_cache_evictions": _meter.create_counter(
@@ -1236,7 +1212,7 @@ SERVE_METRICS: dict[str, SupportedInstruments] = {
     "max.tokenizer.chat_encoder_requests": _meter.create_counter(
         "max.tokenizer.chat_encoder_requests",
         description=(
-            "Count of chat requests a --tokenizer-impl encoder was asked to "
+            "Count of chat requests the fast chat encoder was asked to "
             "encode, split by the 'outcome' tag: 'custom' when it served the "
             "request, 'fallback' when it failed and HuggingFace encoded the "
             "request instead."
@@ -1382,7 +1358,7 @@ class MetricClient(abc.ABC):
         ...
 
     @contextmanager
-    def transaction(self) -> Iterator[None]:
+    def transaction(self) -> Generator[None]:
         """Group a burst of measurements into a single flush.
 
         A caller that knows it is about to emit many measurements at once
@@ -1749,72 +1725,10 @@ class _AsyncMetrics:
             MaxMeasurement("max.di.api_submit", ms, self.extra_attributes),
         )
 
-    def di_mw_queue_wait(self, ms: float) -> None:
-        """Decode-worker time from first ZMQ pull to admission enqueue."""
-        self.client.send_measurement(
-            MaxMeasurement("max.di.mw_queue_wait", ms, self.extra_attributes),
-        )
-
-    def di_decode_admission_queue_wait_time(self, ms: float) -> None:
-        """Decode-local wait in decode's own admission queue before dispatch."""
-        self.client.send_measurement(
-            MaxMeasurement(
-                "max.di.decode_admission_queue_wait_time",
-                ms,
-                self.extra_attributes,
-            ),
-        )
-
-    def di_decode_send_time(self, ms: float) -> None:
-        """Decode-side PrefillRequest build+serialize+send duration."""
-        self.client.send_measurement(
-            MaxMeasurement(
-                "max.di.decode_send_time", ms, self.extra_attributes
-            ),
-        )
-
-    def di_dispatch_rtt(self, ms: float) -> None:
-        """Decode-clock round trip to prefill's 'arrived' ack ping."""
-        self.client.send_measurement(
-            MaxMeasurement("max.di.dispatch_rtt", ms, self.extra_attributes),
-        )
-
-    def di_prefill_span(self, ms: float) -> None:
-        """Decode-clock span between prefill's 'arrived' and 'ce_done' pings."""
-        self.client.send_measurement(
-            MaxMeasurement("max.di.prefill_span", ms, self.extra_attributes),
-        )
-
-    def di_reply_rtt(self, ms: float) -> None:
-        """Decode-clock span from the 'ce_done' ping to the real reply."""
-        self.client.send_measurement(
-            MaxMeasurement("max.di.reply_rtt", ms, self.extra_attributes),
-        )
-
-    def di_prefill_queue_wait_time(self, ms: float) -> None:
-        """Prefill-local queue wait before a request's first CE batch."""
-        self.client.send_measurement(
-            MaxMeasurement(
-                "max.di.prefill_queue_wait_time",
-                ms,
-                self.extra_attributes,
-            ),
-        )
-
     def ce_pool_wait_time(self, ms: float) -> None:
         """Time from a CE request's arrival to its DP balancer binding."""
         self.client.send_measurement(
             MaxMeasurement("max.ce_pool_wait_time", ms, self.extra_attributes),
-        )
-
-    def di_decode_postprocess_time(self, ms: float) -> None:
-        """Decode-local time from PrefillResponse receipt to response queue."""
-        self.client.send_measurement(
-            MaxMeasurement(
-                "max.di.decode_postprocess_time",
-                ms,
-                self.extra_attributes,
-            ),
         )
 
     def di_early_sync_time(self, ms: float) -> None:
@@ -1849,24 +1763,6 @@ class _AsyncMetrics:
             MaxMeasurement(
                 "max.di.ce_preempted_tg_pending_count",
                 count,
-                self.extra_attributes,
-            ),
-        )
-
-    def di_handoff_to_first_token_time(self, ms: float) -> None:
-        """Wall-clock time from a prefill-to-decode handoff to token 1 at the API.
-
-        Starts when the handoff lands: its token is discarded, and the request is
-        re-queued as a one-token chunked-CE continuation. Ends when decode's own
-        re-forward sends token 1 to the API process.
-
-        A TTFT contribution specific to the handoff path; the ordinary path's token
-        already arrives with the ``PrefillResponse``, so it has no equivalent wait.
-        """
-        self.client.send_measurement(
-            MaxMeasurement(
-                "max.di.handoff_to_first_token_time",
-                ms,
                 self.extra_attributes,
             ),
         )
@@ -2235,12 +2131,31 @@ class _AsyncMetrics:
             ),
         )
 
-    def media_items_per_request(self, items: int, media_kind: str) -> None:
+    def media_items_per_request(
+        self,
+        items: int,
+        media_kind: str,
+        turn: ConversationTurn | None = None,
+    ) -> None:
         self.client.send_measurement(
             MaxMeasurement(
                 "max.media.items_per_request",
                 items,
-                {**self.extra_attributes, "media_kind": media_kind},
+                {**self._with_turn(turn), "media_kind": media_kind},
+            ),
+        )
+
+    def media_new_items_per_request(
+        self,
+        items: int,
+        media_kind: str,
+        turn: ConversationTurn | None = None,
+    ) -> None:
+        self.client.send_measurement(
+            MaxMeasurement(
+                "max.media.new_items_per_request",
+                items,
+                {**self._with_turn(turn), "media_kind": media_kind},
             ),
         )
 
@@ -2482,6 +2397,15 @@ class _AsyncMetrics:
             ),
         )
 
+    def dkv_offloads_capacity_refused(self, value: int) -> None:
+        self.client.send_measurement(
+            MaxMeasurement(
+                "max.dkv.offloads_capacity_refused",
+                value,
+                self.extra_attributes,
+            ),
+        )
+
     def dkv_peer_attaches(self, value: int) -> None:
         self.client.send_measurement(
             MaxMeasurement(
@@ -2691,6 +2615,24 @@ class _AsyncMetrics:
             ),
         )
 
+    def dkv_expired_leases_released(self, value: int) -> None:
+        self.client.send_measurement(
+            MaxMeasurement(
+                "max.dkv.expired_leases_released",
+                value,
+                self.extra_attributes,
+            ),
+        )
+
+    def dkv_expired_lease_keys_released(self, value: int) -> None:
+        self.client.send_measurement(
+            MaxMeasurement(
+                "max.dkv.expired_lease_keys_released",
+                value,
+                self.extra_attributes,
+            ),
+        )
+
     def dkv_peer_rounds_while_degraded(self, value: int) -> None:
         self.client.send_measurement(
             MaxMeasurement(
@@ -2749,6 +2691,42 @@ class _AsyncMetrics:
         self.client.send_measurement(
             MaxMeasurement(
                 "max.dkv.overlapped_peer_lookups",
+                value,
+                self.extra_attributes,
+            ),
+        )
+
+    def dkv_overlap_reads_moved_by_probe(self, value: int) -> None:
+        self.client.send_measurement(
+            MaxMeasurement(
+                "max.dkv.overlap_reads_moved_by_probe",
+                value,
+                self.extra_attributes,
+            ),
+        )
+
+    def dkv_overlap_blocks_moved_by_probe(self, value: int) -> None:
+        self.client.send_measurement(
+            MaxMeasurement(
+                "max.dkv.overlap_blocks_moved_by_probe",
+                value,
+                self.extra_attributes,
+            ),
+        )
+
+    def dkv_own_runs_short_of_probe(self, value: int) -> None:
+        self.client.send_measurement(
+            MaxMeasurement(
+                "max.dkv.own_runs_short_of_probe",
+                value,
+                self.extra_attributes,
+            ),
+        )
+
+    def dkv_own_run_blocks_short_of_probe(self, value: int) -> None:
+        self.client.send_measurement(
+            MaxMeasurement(
+                "max.dkv.own_run_blocks_short_of_probe",
                 value,
                 self.extra_attributes,
             ),
@@ -3098,6 +3076,15 @@ class _AsyncMetrics:
             MaxMeasurement(
                 "max.cache.connector_load_failures",
                 count,
+                self.extra_attributes,
+            ),
+        )
+
+    def cache_connector_quarantined_blocks(self, blocks: int) -> None:
+        self.client.send_measurement(
+            MaxMeasurement(
+                "max.cache.connector_quarantined_blocks",
+                blocks,
                 self.extra_attributes,
             ),
         )

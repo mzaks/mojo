@@ -36,10 +36,12 @@ static_assert(
 
 #include "CUDA/CUDACompilationDevice.h"
 #include "CUDA/CUDADeviceContext.h"
+#include "DeviceAllocator.h"
+#include "DeviceContextInternal.h"
 #include "HIP/HIPCompilationDevice.h"
 #include "HIP/HIPDeviceContext.h"
 #include "MLRT/Driver/DeviceContext/CPU/CpuDeviceContext.h"
-#include "MemoryManager.h"
+#include "MLRT/lib/Driver/MemoryManager/MemoryManager.h"
 #include "Metal/MetalDeviceContext.h"
 #include "PinnedCompletionFlag.h"
 #include "Support/AlignedAlloc.h"
@@ -48,7 +50,7 @@ static_assert(
 #include "Support/HashUtils.h"
 #include "Support/Profiling/CaptureLabels.h"
 #include "Support/SymbolExport.h"
-#include "Support/max_license/Tracy/Tracy.h"
+#include "Support/max_license/Profiling/ProfileRange.h"
 #include "Target/DriverPlugin.h"
 #include "Virtual/VirtualDeviceContext.h"
 
@@ -158,7 +160,7 @@ Device::Device(API api, std::string name, int id, MemInfo memInfo,
                size_t allocAlignment, bool useMemoryManager)
     : name_(std::move(name)), id_(id), api_(api), memInfo_(memInfo),
       allocAlignment_(allocAlignment), useMemoryManager_(useMemoryManager),
-      hostMemoryManager_(MemoryManager::onHost(*this, allocAlignment)) {}
+      hostMemoryManager_(createHostMemoryManager(*this, allocAlignment)) {}
 
 Device::~Device() {
   // Destroy the function map before destroying the context.
@@ -426,7 +428,7 @@ std::string Device::FunctionCacheKey::moduleCacheName(StringRef moduleName,
 
 DeviceFunctionCacheEntryRef
 Device::findInFunctionCache(const FunctionCacheKey &key) const {
-  TRACY_ZONE_SCOPED_NC("Device::findInFunctionCache", TRACY_COLOR_PURPLE);
+  M_PROFILE_TRACY_ZONE("Device::findInFunctionCache", M_PROFILE_COLOR_PURPLE);
   std::scoped_lock<std::mutex> lock(mu_);
   return funcMap_.lookup(key);
 }
@@ -434,7 +436,7 @@ Device::findInFunctionCache(const FunctionCacheKey &key) const {
 DeviceFunctionCacheEntryRef
 Device::insertInFunctionCache(const FunctionCacheKey &key,
                               const DeviceFunctionCacheEntry &entry) {
-  TRACY_ZONE_SCOPED_NC("Device::insertInFunctionCache", TRACY_COLOR_PURPLE);
+  M_PROFILE_TRACY_ZONE("Device::insertInFunctionCache", M_PROFILE_COLOR_PURPLE);
   {
     std::scoped_lock<std::mutex> lock(mu_);
     auto iter = funcMap_.find(key);
@@ -542,7 +544,7 @@ MODULAR_CXX_EXPORT DeviceBuffer::~DeviceBuffer() {
   // \DEBUGGING AID
   RECORD_PENDING_ERROR(ctx, ctx.pollPendingEvents());
   if (!isHost()) {
-    RECORD_PENDING_ERROR(ctx, ctx.freeList().free(ptr_));
+    RECORD_PENDING_ERROR(ctx, ctx.freeList_->free(ptr_));
   } else {
     // Host memory can only be released once every stream that DMA'd into or
     // out of it has finished, not just the owning stream: a pinned staging
@@ -568,7 +570,7 @@ MODULAR_CXX_EXPORT DeviceBuffer::~DeviceBuffer() {
         RECORD_PENDING_ERROR(*contextRef, contextRef->memFree(ptr, kind));
         return;
       }
-      RECORD_PENDING_ERROR(*contextRef, contextRef->hostFreeList().free(ptr));
+      RECORD_PENDING_ERROR(*contextRef, contextRef->hostFreeList_->free(ptr));
     });
     // Refcount is zero here, so no thread can record a new used context
     // concurrently; the lock only publishes `recordUsedOnContext`'s writes.
@@ -1071,15 +1073,14 @@ DeviceGraphMemoryPool::DeviceGraphMemoryPool(DeviceContextRef context)
   static std::atomic<int64_t> counter = 0;
 
   int64_t id = counter.fetch_add(1);
-  deviceFreeList = std::make_unique<MemoryManagerFreeList>(
-      context.getPointer(), device.memoryManager(),
-      device.memoryManager().freeList(),
+  deviceFreeList = createFreeListForContext(
+      *context, device.memoryManager(), device.memoryManager().freeList(),
       /*disableFlush=*/true,
       /*label=*/
       (Twine("DeviceGraphMemoryPool(id=") + Twine(id) + ", device)").str());
 
-  hostFreeList = std::make_unique<MemoryManagerFreeList>(
-      context.getPointer(), device.hostMemoryManager(),
+  hostFreeList = createFreeListForContext(
+      *context, device.hostMemoryManager(),
       device.hostMemoryManager().freeList(),
       /*disableFlush=*/true,
       /*label=*/
@@ -1097,8 +1098,8 @@ ErrorOr<void *> DeviceGraphMemoryPool::allocate(size_t numBytes, bool isHost) {
     return nullptr;
 
   if (isHost)
-    return hostFreeList->allocate(numBytes, Device::AllocMode::HOST);
-  return deviceFreeList->allocate(numBytes, Device::AllocMode::SYNC);
+    return hostFreeList->allocate(numBytes, AllocatorContext::AllocMode::HOST);
+  return deviceFreeList->allocate(numBytes, AllocatorContext::AllocMode::SYNC);
 }
 
 void DeviceGraphMemoryPool::free(void *ptr, bool isHost) {
@@ -1119,6 +1120,10 @@ beginCaptureAndExecute(ArrayRef<DeviceStreamRef> streams,
                        SmallVectorImpl<DeviceGraphCaptureContext> &captures) {
   captures.reserve(streams.size());
 
+  // The allocator cannot drain frees while capturing.
+  for (const DeviceStreamRef &stream : streams)
+    RETURN_IF_ERROR(stream->releaseFreedMemory());
+
   // Single-arena VMM: physically back the free budget BEFORE capture begins.
   // VMM map/unmap is illegal during capture, so allocations made inside the
   // capture window must hit already-mapped granules. This is a no-op for
@@ -1126,7 +1131,8 @@ beginCaptureAndExecute(ArrayRef<DeviceStreamRef> streams,
   // slack is reclaimed on demand by later eager allocations.
   for (const DeviceStreamRef &stream : streams) {
     if (ErrorOrSuccess err =
-            stream->device().memoryManager().preBackForCapture())
+            DeviceContextInternal::memoryManager(stream->device())
+                .preBackForCapture())
       return err.takeError();
   }
 
@@ -1386,6 +1392,17 @@ ErrorOr<DeviceGraphRef> DeviceStream::endCapture() {
   RETURN_ERROR("graph capture not supported on this device");
 }
 
+ErrorOrSuccess DeviceStream::releaseFreedMemory() {
+  DeviceContext &ctx = context_();
+  if (ctx.isGraphCapturing())
+    return success();
+  const bool flushed = ctx.flushIdleStreamViews();
+  if (DeviceContextInternal::releaseCachedFrees(ctx) || flushed)
+    RETURN_IF_ERROR(ctx.synchronize());
+  return DeviceContextInternal::memoryManager(ctx.device())
+      .drainCompletedFrees();
+}
+
 void DeviceStream::beginLaunchTrace() const {}
 
 std::vector<KernelLaunchMetadata> DeviceStream::takeLaunchTrace() const {
@@ -1459,15 +1476,15 @@ uint64_t PinnedCompletionFlag::load() const {
 
 DeviceContext::DeviceContext(Device &device, TypeID typeID)
     : device_(DeviceRef::copy(&device)), typeID(typeID),
-      freeList_(std::make_unique<MemoryManagerFreeList>(
-          this, device.memoryManager(), device.memoryManager().freeList(),
+      freeList_(createFreeListForContext(
+          *this, device.memoryManager(), device.memoryManager().freeList(),
           /*disableFlush=*/false, /*label=*/"freeList")),
-      hostFreeList_(std::make_unique<MemoryManagerFreeList>(
-          this, device.hostMemoryManager(),
+      hostFreeList_(createFreeListForContext(
+          *this, device.hostMemoryManager(),
           device.hostMemoryManager().freeList(),
           /*disableFlush=*/false, /*label=*/"hostFreeList")),
-      graphFreeList_(std::make_unique<MemoryManagerFreeList>(
-          this, device.memoryManager(), device.memoryManager().freeList(),
+      graphFreeList_(createFreeListForContext(
+          *this, device.memoryManager(), device.memoryManager().freeList(),
           /*disableFlush=*/true, /*label=*/"graphFreeList")),
       syncMode_(0) {
   if (syncModeFromConfig()) {
@@ -1533,7 +1550,7 @@ DeviceContext::getMemoryInfo() const {
   // If we are using the memory manager, get memory information from it.
   MemoryManager &cache = device().memoryManager();
   if (cache.isEnabled()) {
-    return cache.getMemoryInfo();
+    return toDeviceMemInfo(cache.getMemoryInfo());
   }
 
   // Otherwise, go directly to the device.
@@ -1620,7 +1637,8 @@ void DeviceContext::setPendingEventHandler(PendingEventHandler *h) {
 }
 
 ErrorOrSuccess DeviceContext::checkPendingError() {
-  TRACY_ZONE_SCOPED_NC("DeviceContext::checkPendingError", TRACY_COLOR_PURPLE);
+  M_PROFILE_TRACY_ZONE("DeviceContext::checkPendingError",
+                       M_PROFILE_COLOR_PURPLE);
 
   // Quickly check if we should check for a pending error.
   if (hasPendingError_.load(std::memory_order_acquire) == 0) {
@@ -1647,7 +1665,7 @@ ErrorOrSuccess DeviceContext::checkPendingError() {
 }
 
 ErrorOrSuccess DeviceContext::pollPendingEvents() {
-  TRACY_ZONE_SCOPED_NC("DeviceContext::pollPendingEvents", TRACY_COLOR_PURPLE);
+  M_PROFILE_SPAN("DeviceContext::pollPendingEvents", M_PROFILE_COLOR_PURPLE);
 
   // During graph capture, events aren't executing - they're graph nodes.
   // cuEventQuery is prohibited during capture, so skip polling. Handlers
@@ -1734,7 +1752,8 @@ DeviceContext::createHostBuffer(size_t byteSize) {
 }
 
 MODULAR_CXX_EXPORT ErrorOr<DeviceBufferRef>
-DeviceContext::wrapHostMemory(void *ptr, size_t byteSize) {
+DeviceContext::wrapHostMemory(void *ptr, size_t byteSize,
+                              HostRegisterFlags flags) {
   if (ptr == nullptr)
     RETURN_ERROR("wrapHostMemory: pointer is null");
   // Unlike `memAlloc`, not a no-op: a zero length means a miscomputed range.
@@ -1742,7 +1761,7 @@ DeviceContext::wrapHostMemory(void *ptr, size_t byteSize) {
     RETURN_ERROR("wrapHostMemory: byteSize is zero");
 
   void *devPtr = nullptr;
-  RETURN_IF_ERROR(memWrap(&devPtr, ptr, byteSize));
+  RETURN_IF_ERROR(memWrap(&devPtr, ptr, byteSize, flags));
   // `isHost` stays true: the deferred release and `recordUsedOnContext`
   // ordering both key off it. Only the address differs.
   return DeviceBufferRef::take(
@@ -1769,18 +1788,18 @@ ErrorOr<DeviceBufferRef> DeviceContext::allocBuffer(size_t byteSize,
     mode = Device::AllocMode::SYNC;
 
   // Select the free list to allocate from:
-  //  - graph capture + device: graphFreeList() avoids capturing stream ops as
+  //  - graph capture + device: graphFreeList_ avoids capturing stream ops as
   //                            graph nodes; allocatedBy_ tracking routes the
-  //                            free back to graphFreeList_ via the default
-  //                            destructor.
-  //  - non-capture + device:   freeList()
-  //  - host:                   hostFreeList() (capture-safe: no GPU stream ops)
+  //                            free back to it via the default destructor.
+  //  - non-capture + device:   freeList_
+  //  - host:                   hostFreeList_ (capture-safe: no GPU stream ops)
   MemoryManagerFreeList &allocator = (mode == Device::AllocMode::HOST)
-                                         ? hostFreeList()
-                                     : isGraphCapturing() ? graphFreeList()
-                                                          : freeList();
+                                         ? *hostFreeList_
+                                     : isGraphCapturing() ? *graphFreeList_
+                                                          : *freeList_;
 
-  ErrorOr<void *> errPtr = allocator.allocate(byteSize, mode);
+  ErrorOr<void *> errPtr =
+      allocator.allocate(byteSize, toAllocatorAllocMode(mode));
   if (errPtr.isError())
     return errPtr.takeError();
 
@@ -2025,12 +2044,22 @@ ErrorOr<DeviceEventRef> DeviceContext::enqueueBaseStreamEvent() {
 
 bool DeviceContext::isBaseStreamCapturing() const { return false; }
 
-MemoryManagerFreeList &DeviceContext::freeList() const { return *freeList_; }
-MemoryManagerFreeList &DeviceContext::hostFreeList() const {
-  return *hostFreeList_;
+MemoryManager &DeviceContextInternal::memoryManager(const Device &device) {
+  return device.memoryManager();
 }
-MemoryManagerFreeList &DeviceContext::graphFreeList() const {
-  return *graphFreeList_;
+
+bool DeviceContextInternal::releaseCachedFrees(DeviceContext &ctx) {
+  return ctx.freeList_->deferCachedToParent();
+}
+
+MemoryManagerFreeList &
+DeviceContextInternal::freeList(const DeviceContext &ctx) {
+  return *ctx.freeList_;
+}
+
+MemoryManagerFreeList &
+DeviceContextInternal::hostFreeList(const DeviceContext &ctx) {
+  return *ctx.hostFreeList_;
 }
 
 //
@@ -2082,17 +2111,18 @@ MODULAR_CXX_EXPORT int Device::numberOfDevices(StringRef api) {
 }
 
 MemoryManager &Device::memoryManager() const {
-  // Built lazily on first access rather than in the constructor so onDevice()
-  // sees the fully-constructed derived Device when it queries the virtual
-  // vmmSupported(). First access must therefore occur while the derived Device
-  // is alive: an access during or after subclass destruction queries the base
-  // vmmSupported() (always false) and silently builds a non-VMM manager.
+  // Built lazily on first access rather than in the constructor so
+  // createDeviceMemoryManager() sees the fully-constructed derived Device when
+  // it queries the virtual vmmSupported(). First access must therefore occur
+  // while the derived Device is alive: an access during or after subclass
+  // destruction queries the base vmmSupported() (always false) and silently
+  // builds a non-VMM manager.
   std::call_once(memoryManagerOnce_, [&] {
     Device &device = const_cast<Device &>(*this);
-    memoryManager_.reset(
+    memoryManager_ =
         useMemoryManager_
-            ? MemoryManager::onDevice(device, memInfo_, allocAlignment_)
-            : MemoryManager::disabled(device, allocAlignment_));
+            ? createDeviceMemoryManager(device, memInfo_, allocAlignment_)
+            : createDisabledMemoryManager(device, allocAlignment_);
   });
   return *memoryManager_;
 }

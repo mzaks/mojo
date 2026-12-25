@@ -15,7 +15,7 @@
 
 from std.math import iota
 
-from std.memory import dealloc
+from std.memory import alloc, dealloc
 from std.memory.alloc import Layout as AllocLayout
 from std.random import random_float64
 from layout import (
@@ -186,7 +186,7 @@ def _topp_minp_sampling[
         var val = input_logits.load[width=_simd_width](coords)
         return val / temperature
 
-    softmax_inline[simd_width=1, rank=input_logits.rank](
+    softmax_inline[simd_width=1](
         apply_temperature,
         input_logits.layout.shape_coord(),
         sorted_probs,
@@ -355,11 +355,11 @@ def merge[
 
     # Copy data to temporary arrays
     for i in range(left_size):
-        left_keys_data[i] = keys.load[width=1]((start + i,))
-        left_ids_data[i] = ids.load[width=1]((start + i,))
+        left_keys_data.unsafe_offset(i)[] = keys.load[width=1]((start + i,))
+        left_ids_data.unsafe_offset(i)[] = ids.load[width=1]((start + i,))
     for i in range(right_size):
-        right_keys_data[i] = keys.load[width=1]((mid + i,))
-        right_ids_data[i] = ids.load[width=1]((mid + i,))
+        right_keys_data.unsafe_offset(i)[] = keys.load[width=1]((mid + i,))
+        right_ids_data.unsafe_offset(i)[] = ids.load[width=1]((mid + i,))
 
     # Merge back into original array
     var i = 0  # Index for left subarray
@@ -368,27 +368,28 @@ def merge[
 
     while i < left_size and j < right_size:
         if (
-            left_keys_data[i] >= right_keys_data[j]
+            left_keys_data.unsafe_offset(i)[]
+            >= right_keys_data.unsafe_offset(j)[]
         ):  # Use >= for descending order
-            keys.store((k,), left_keys_data[i])
-            ids.store((k,), left_ids_data[i])
+            keys.store((k,), left_keys_data.unsafe_offset(i)[])
+            ids.store((k,), left_ids_data.unsafe_offset(i)[])
             i += 1
         else:
-            keys.store((k,), right_keys_data[j])
-            ids.store((k,), right_ids_data[j])
+            keys.store((k,), right_keys_data.unsafe_offset(j)[])
+            ids.store((k,), right_ids_data.unsafe_offset(j)[])
             j += 1
         k += 1
 
     # Copy remaining elements if any
     while i < left_size:
-        keys.store((k,), left_keys_data[i])
-        ids.store((k,), left_ids_data[i])
+        keys.store((k,), left_keys_data.unsafe_offset(i)[])
+        ids.store((k,), left_ids_data.unsafe_offset(i)[])
         i += 1
         k += 1
 
     while j < right_size:
-        keys.store((k,), right_keys_data[j])
-        ids.store((k,), right_ids_data[j])
+        keys.store((k,), right_keys_data.unsafe_offset(j)[])
+        ids.store((k,), right_ids_data.unsafe_offset(j)[])
         j += 1
         k += 1
 

@@ -49,6 +49,7 @@ namespace nb = nanobind;
 // https://nanobind.readthedocs.io/en/stable/basics.html#keyword-and-default-arguments
 using namespace nanobind::literals;
 using namespace M;
+using namespace M::MLRT;
 
 template <typename T>
 static void setMojoDefine(M::Core::InferenceSession &self, const char *key,
@@ -812,8 +813,8 @@ void M::Graph::Python::bindEngineModule(nb::module_ m) {
       Args:
           devices: The devices used for compilation and execution.
           custom_extensions: The paths to custom Mojo extension libraries.
-          num_threads: The number of execution threads. Defaults to 0,
-              which lets the runtime choose automatically.
+          num_threads: A nonzero value must match the process-wide
+              ``runtime.num_threads`` setting. Defaults to 0.
   )nbdoc")
       .def(nb::init<std::vector<Driver::Python::PyDeviceTy> &&,
                     std::vector<std::filesystem::path> &&, size_t>(),
@@ -855,10 +856,11 @@ void M::Graph::Python::bindEngineModule(nb::module_ m) {
       .def("compile",
            nb::overload_cast<const nb::capsule &,
                              std::vector<std::filesystem::path> &&,
-                             std::string &&, bool>(
+                             std::string &&, bool, bool>(
                &M::Core::InferenceSession::compile),
            nb::keep_alive<0, 1>(), "model"_a, "custom_extensions"_a,
            "pipeline_name"_a, "tile_based_fusion"_a = false,
+           "k_major_matmul_weights"_a = true,
            R"nbdoc(
       Compiles a model from an in-memory capsule object.
 
@@ -868,6 +870,9 @@ void M::Graph::Python::bindEngineModule(nb::module_ m) {
           pipeline_name: The name identifier for the compiled pipeline.
           tile_based_fusion: When ``True``, compiles the graph under the
               tile-based programming model. Defaults to ``False``.
+          k_major_matmul_weights: When ``False``, fusion keeps constant matmul
+              weights on accelerators in the graph's ``[K, N]`` layout
+              instead of storing them as ``[N, K]``. Defaults to ``True``.
 
       Returns:
           A handle to the compiled artifact, ready to be initialized with
@@ -887,6 +892,37 @@ void M::Graph::Python::bindEngineModule(nb::module_ m) {
 
       Consumes ``models``. The handle is allocated on this session's
       runtime and can be passed to :meth:`_load_all`.
+      )nbdoc")
+      .def(
+          "content_digest",
+          [](M::Core::InferenceSession &session, const nb::capsule &model,
+             std::vector<std::filesystem::path> &&customExtensions,
+             bool tileBasedFusion, bool kMajorMatmulWeights) {
+            return session.computeContentDigest(
+                model, std::move(customExtensions), tileBasedFusion,
+                kMajorMatmulWeights);
+          },
+          "model"_a, "custom_extensions"_a, "tile_based_fusion"_a = false,
+          "k_major_matmul_weights"_a = true,
+          R"nbdoc(
+      Returns the portable digest of what a model would compile to.
+
+      The digest covers the graph and the codegen options, and nothing about the
+      machine that ran the compile. A caller holding an artifact compares it
+      against the digest recorded when the artifact was exported, with the
+      contents of its kernel libraries and the MAX release added on, since those
+      are a caller's to know rather than this call's.
+
+      Args:
+          model: A capsule containing the MAX graph.
+          custom_extensions: The paths to custom Mojo extension libraries.
+          tile_based_fusion: Whether the graph compiles under the tile-based
+              programming model.
+          k_major_matmul_weights: Whether fusion may store constant matmul
+              weights on accelerators as ``[N, K]``.
+
+      Returns:
+          The digest, as base64 text.
       )nbdoc")
       .def(
           "set_debug_print_options",

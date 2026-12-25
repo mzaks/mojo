@@ -42,10 +42,10 @@ from max.gpu.primitives.grid_controls import (
     pdl_launch_attributes,
 )
 from layout import TileTensor
-from std.memory import unsafe_stack_allocation
 from std.sys import get_defined_int, size_of
 from std.utils.numerics import min_or_neg_inf
 from std.builtin.device_passable import DevicePassable, DeviceTypeEncoder
+from std.memory import MutOpaquePointer
 
 from nn.attention.mha_utils import (
     NullPointer,
@@ -169,14 +169,6 @@ struct CombineParams[
     ):
         encoder.encode_fields[Self](self, target)
 
-    @staticmethod
-    def get_type_name() -> String:
-        return "CombineParams"
-
-    @staticmethod
-    def get_device_type_name() -> String:
-        return "CombineParams"
-
     def __init__(
         out self,
         out_accum_split_ptr: MutPointer[
@@ -221,6 +213,7 @@ struct CombineParams[
 @__name(
     t"sm100_mla_decode_combine_{output_type}_{accum_type}_{num_splits}_{ragged}",
 )
+@__allow_legacy_any_origin_fields
 def mla_combine_kernel[
     output_type: DType,
     accum_type: DType,
@@ -297,9 +290,12 @@ def mla_combine_kernel[
     var start_of_seq = 0
     var batch_seq_len = 0
     comptime if early:
-        start_of_seq = Int(params.input_row_offsets_ptr[block_idx.y])
+        start_of_seq = Int(
+            params.input_row_offsets_ptr.unsafe_offset(block_idx.y)[]
+        )
         batch_seq_len = (
-            Int(params.input_row_offsets_ptr[block_idx.y + 1]) - start_of_seq
+            Int(params.input_row_offsets_ptr.unsafe_offset(block_idx.y + 1)[])
+            - start_of_seq
         )
 
     comptime if _MLA_COMBINE_TRIGGER_BREAK != 0:
@@ -343,8 +339,8 @@ def mla_combine_kernel[
     # q_max_seq_len, so those reads stay in bounds.
     comptime if ragged and not early:
         var batch_seq_len = Int(
-            params.input_row_offsets_ptr[batch_idx + 1]
-        ) - Int(params.input_row_offsets_ptr[batch_idx])
+            params.input_row_offsets_ptr.unsafe_offset(batch_idx + 1)[]
+        ) - Int(params.input_row_offsets_ptr.unsafe_offset(batch_idx)[])
         if seq_idx >= batch_seq_len:
             return
 
@@ -399,12 +395,10 @@ def mla_combine_kernel[
     ).as_imm()
 
     # Prefetch first split's data into registers
-    var datas = Array[_, elems_per_thread](
-        fill_with_unrolled=lambda [i: Int]() -> SIMD[
-            output_type, vec_size
-        ]: oaccum_base.unsafe_load[width=vec_size](
-            head_dim_offset + lane_idx * vec_size + i * (WARP_SIZE * vec_size)
-        )
+    var datas = Array[SIMD[output_type, vec_size], elems_per_thread](
+        fill_with_unrolled=lambda [i](): oaccum_base.unsafe_load[
+            width=vec_size
+        ](head_dim_offset + lane_idx * vec_size + i * (WARP_SIZE * vec_size))
     )
 
     # Every split's partials, issued together ahead of the ragged exit. They
@@ -414,9 +408,7 @@ def mla_combine_kernel[
     comptime num_early = num_splits * elems_per_thread if early else 0
     comptime vec_align = vec_size * size_of[output_type]()
     var early_datas = Array[SIMD[output_type, vec_size], num_early](
-        fill_with_unrolled=lambda [j: Int]() -> SIMD[
-            output_type, vec_size
-        ]: oaccum_base.unsafe_load[
+        fill_with_unrolled=lambda [j](): oaccum_base.unsafe_load[
             width=vec_size,
             alignment=vec_align,
             volatile=True,
@@ -457,9 +449,9 @@ def mla_combine_kernel[
         var split_idx = split_idx_base + lane_idx
         if split_idx < num_splits:
             var lse_offset = split_idx * Int(params.lse_stride_split) + lse_base
-            local_lse[k] = params.lse_accum_split_ptr[lse_offset].cast[
-                DType.float32
-            ]()
+            local_lse[k] = params.lse_accum_split_ptr.unsafe_offset(
+                lse_offset
+            )[].cast[DType.float32]()
 
     # Thread-local max reduction first, then warp-level reduction
     var thread_max: Float32 = local_lse[0]
@@ -487,7 +479,7 @@ def mla_combine_kernel[
     # Compute global LSE
     var global_lse: Float32
     if sum_exp == 0.0:
-        global_lse = Float32.MAX  # +inf placeholder
+        global_lse = Float32.max  # +inf placeholder
     else:
         global_lse = log2(sum_exp) + max_lse
 
@@ -496,9 +488,11 @@ def mla_combine_kernel[
     # double-counting across splits.
     # FlashMLA reference: combine.cu:101-112
     comptime if has_attn_sink:
-        var attn_sink_val = params.attn_sink_ptr.unsafe_value()[head_idx]
+        var attn_sink_val = params.attn_sink_ptr.unsafe_value().unsafe_offset(
+            head_idx
+        )[]
         var attn_sink_log2_val = attn_sink_val * Float32(log2e)
-        if global_lse != Float32.MAX:
+        if global_lse != Float32.max:
             # Normal case: merge attn_sink into the global LSE.
             # global_lse += log2(1 + exp2(attn_sink_log2 - global_lse))
             global_lse += log2(
@@ -509,7 +503,7 @@ def mla_combine_kernel[
             # attn_sink alone. If attn_sink is -inf, output is zero
             # (global_lse = +inf makes all scales 0).
             if attn_sink_val == min_or_neg_inf[.float32]():
-                global_lse = Float32.MAX  # +inf => output = 0
+                global_lse = Float32.max  # +inf => output = 0
             else:
                 global_lse = attn_sink_log2_val
 
@@ -572,7 +566,9 @@ def mla_combine_kernel[
     comptime if ragged:
         # Ragged output: start_of_seq * num_heads + seq_idx * num_heads + head_idx
         comptime if not early:
-            start_of_seq = Int(params.input_row_offsets_ptr[batch_idx])
+            start_of_seq = Int(
+                params.input_row_offsets_ptr.unsafe_offset(batch_idx)[]
+            )
         final_out_row = (
             start_of_seq * Int(params.num_heads)
             + seq_idx * Int(params.num_heads)
@@ -592,7 +588,7 @@ def mla_combine_kernel[
             var lse_out_ptr = rebind[MutPointer[Float32, origin=MutAnyOrigin]](
                 lse_out.value()
             )
-            lse_out_ptr[final_out_row] = (
+            lse_out_ptr.unsafe_offset(final_out_row)[] = (
                 min_or_neg_inf[.float32]() if sum_exp == 0.0 else global_lse
             )
 
@@ -700,14 +696,6 @@ struct SplitParallelCombineParams[
         self, mut encoder: Some[DeviceTypeEncoder], target: MutOpaquePointer[_]
     ):
         encoder.encode_fields[Self](self, target)
-
-    @staticmethod
-    def get_type_name() -> String:
-        return "SplitParallelCombineParams"
-
-    @staticmethod
-    def get_device_type_name() -> String:
-        return "SplitParallelCombineParams"
 
     def __init__(
         out self,
@@ -832,8 +820,8 @@ def mla_combine_kernel_split_parallel[
     # In ragged mode, each batch can have a different number of Q tokens.
     comptime if ragged:
         var batch_seq_len = Int(
-            params.input_row_offsets_ptr[batch_idx + 1]
-        ) - Int(params.input_row_offsets_ptr[batch_idx])
+            params.input_row_offsets_ptr.unsafe_offset(batch_idx + 1)[]
+        ) - Int(params.input_row_offsets_ptr.unsafe_offset(batch_idx)[])
         if seq_idx >= batch_seq_len:
             return
 
@@ -841,21 +829,17 @@ def mla_combine_kernel_split_parallel[
     # Shared memory for tree reduction.
     # Layout: smem_result[warp][elem], smem_m[warp], smem_l[warp]
     # =========================================================================
-    var smem_result = unsafe_stack_allocation[
-        NUM_WARPS * head_dim,
-        DType.float32,
-        address_space=.SHARED,
-    ]()
-    var smem_m = unsafe_stack_allocation[
-        NUM_WARPS,
-        DType.float32,
-        address_space=.SHARED,
-    ]()
-    var smem_l = unsafe_stack_allocation[
-        NUM_WARPS,
-        DType.float32,
-        address_space=.SHARED,
-    ]()
+    @__address_space(.shared)
+    var smem_result_storage = Array[Float32, NUM_WARPS * head_dim](
+        uninitialized=True
+    )
+    var smem_result = smem_result_storage.unsafe_ptr()
+    @__address_space(.shared)
+    var smem_m_storage = Array[Float32, NUM_WARPS](uninitialized=True)
+    var smem_m = smem_m_storage.unsafe_ptr()
+    @__address_space(.shared)
+    var smem_l_storage = Array[Float32, NUM_WARPS](uninitialized=True)
+    var smem_l = smem_l_storage.unsafe_ptr()
 
     # =========================================================================
     # Step 1: Determine this warp's split range (runtime).
@@ -904,9 +888,9 @@ def mla_combine_kernel_split_parallel[
     for s in range(split_start, split_end):
         # Load this split's LSE.
         var lse_offset = s * Int(params.lse_stride_split) + lse_base
-        var split_lse = params.lse_accum_split_ptr[lse_offset].cast[
-            DType.float32
-        ]()
+        var split_lse = params.lse_accum_split_ptr.unsafe_offset(
+            lse_offset
+        )[].cast[DType.float32]()
 
         # Skip empty splits (lse = -inf).
         if split_lse == NEG_INF:
@@ -943,8 +927,8 @@ def mla_combine_kernel_split_parallel[
         smem_result.unsafe_store(smem_warp_base + elem_offset, result[i])
 
     if lane_idx == 0:
-        smem_m[warp_idx] = warp_m
-        smem_l[warp_idx] = warp_l
+        smem_m.unsafe_offset(warp_idx)[] = warp_m
+        smem_l.unsafe_offset(warp_idx)[] = warp_l
 
     barrier()
 
@@ -965,10 +949,10 @@ def mla_combine_kernel_split_parallel[
             var partner = warp_idx + stride
 
             # Load partner's (m, l).
-            var partner_m = smem_m[partner]
-            var my_m = smem_m[warp_idx]
-            var partner_l = smem_l[partner]
-            var my_l = smem_l[warp_idx]
+            var partner_m = smem_m.unsafe_offset(partner)[]
+            var my_m = smem_m.unsafe_offset(warp_idx)[]
+            var partner_l = smem_l.unsafe_offset(partner)[]
+            var my_l = smem_l.unsafe_offset(warp_idx)[]
 
             # Compute new max and rescale factors.
             var new_m = max(my_m, partner_m)
@@ -1012,8 +996,8 @@ def mla_combine_kernel_split_parallel[
 
             # Update merged (m, l).
             if lane_idx == 0:
-                smem_m[warp_idx] = new_m
-                smem_l[warp_idx] = (
+                smem_m.unsafe_offset(warp_idx)[] = new_m
+                smem_l.unsafe_offset(warp_idx)[] = (
                     my_l * my_rescale + partner_l * partner_rescale
                 )
 
@@ -1026,14 +1010,16 @@ def mla_combine_kernel_split_parallel[
     # divide by total_l = sum(exp2(lse_i - m)) to get the final output.
     # =========================================================================
     if warp_idx == 0:
-        var total_m = smem_m[0]
-        var total_l = smem_l[0]
+        var total_m = smem_m[]
+        var total_l = smem_l[]
 
         # Attn sink correction: add attn_sink's contribution to total_l.
         # The sink contributes exp2(attn_sink_log2 - total_m) to the
         # denominator but nothing to the numerator (no output vector).
         comptime if has_attn_sink:
-            var attn_sink_val = params.attn_sink_ptr.unsafe_value()[head_idx]
+            var attn_sink_val = (
+                params.attn_sink_ptr.unsafe_value().unsafe_offset(head_idx)[]
+            )
             var attn_sink_log2_val = attn_sink_val * Float32(log2e)
 
             if total_m != NEG_INF:
@@ -1057,7 +1043,9 @@ def mla_combine_kernel_split_parallel[
         var final_out_row: Int
 
         comptime if ragged:
-            var start_of_seq = Int(params.input_row_offsets_ptr[batch_idx])
+            var start_of_seq = Int(
+                params.input_row_offsets_ptr.unsafe_offset(batch_idx)[]
+            )
             final_out_row = (
                 start_of_seq * Int(params.num_heads)
                 + seq_idx * Int(params.num_heads)
@@ -1089,9 +1077,9 @@ def launch_mla_combine_kernel_split_parallel[
     has_attn_sink: Bool = False,
     pdl: Bool = False,
 ](
-    out_accum_split: TileTensor[output_type, address_space=.GENERIC, ...],
-    lse_accum_split: TileTensor[accum_type, address_space=.GENERIC, ...],
-    output: TileTensor[output_type, address_space=.GENERIC, ...],
+    out_accum_split: TileTensor[output_type, address_space=.generic, ...],
+    lse_accum_split: TileTensor[accum_type, address_space=.generic, ...],
+    output: TileTensor[output_type, address_space=.generic, ...],
     input_row_offsets_ptr: MutPointer[UInt32, origin=MutAnyOrigin],
     attn_sink_ptr: OptionalReg[MutPointer[Float32, MutAnyOrigin]],
     batch_size: Int,
@@ -1191,12 +1179,12 @@ def launch_mla_combine_kernel_split_parallel[
             has_attn_sink,
         ]
     ](
-        GridBlockAttributeLaunchConfig(
+        params,
+        execution_config=GridBlockAttributeLaunchConfig(
             grid_dim=grid_dim,
             block_dim=block_dim,
             attributes=pdl_launch_attributes(_combine_pdl_level[pdl]()),
         ),
-        params,
     )
 
 
@@ -1215,9 +1203,9 @@ def launch_mla_combine_kernel[
     early_loads: Bool = False,
     LseOutPtrType: OptionalPointer = NullPointer[DType.float32],
 ](
-    out_accum_split: TileTensor[output_type, address_space=.GENERIC, ...],
-    lse_accum_split: TileTensor[accum_type, address_space=.GENERIC, ...],
-    output: TileTensor[output_type, address_space=.GENERIC, ...],
+    out_accum_split: TileTensor[output_type, address_space=.generic, ...],
+    lse_accum_split: TileTensor[accum_type, address_space=.generic, ...],
+    output: TileTensor[output_type, address_space=.generic, ...],
     input_row_offsets_ptr: MutPointer[UInt32, origin=MutAnyOrigin],
     attn_sink_ptr: OptionalReg[MutPointer[Float32, MutAnyOrigin]],
     batch_size: Int,
@@ -1337,13 +1325,13 @@ def launch_mla_combine_kernel[
             LseOutPtrType=LseOutPtrType,
         ]
     ](
-        GridBlockAttributeLaunchConfig(
+        params,
+        lse_out,
+        execution_config=GridBlockAttributeLaunchConfig(
             grid_dim=grid_dim,
             block_dim=block_dim,
             attributes=pdl_launch_attributes(_combine_pdl_level[pdl]()),
         ),
-        params,
-        lse_out,
     )
 
 
@@ -1364,9 +1352,9 @@ def mla_decode_combine_partial_outputs[
     pdl: Bool = False,
     early_loads: Bool = False,
 ](
-    out_accum_split: TileTensor[output_type, address_space=.GENERIC, ...],
-    lse_accum_split: TileTensor[accum_type, address_space=.GENERIC, ...],
-    output: TileTensor[output_type, address_space=.GENERIC, ...],
+    out_accum_split: TileTensor[output_type, address_space=.generic, ...],
+    lse_accum_split: TileTensor[accum_type, address_space=.generic, ...],
+    output: TileTensor[output_type, address_space=.generic, ...],
     input_row_offsets_ptr: MutPointer[UInt32, origin=MutAnyOrigin],
     attn_sink_ptr: AttnSinkPtrType,
     batch_size: Int,

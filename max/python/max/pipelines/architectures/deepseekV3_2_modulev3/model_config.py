@@ -24,6 +24,7 @@ from max.nn._graph_ops import HiSparseParams
 from max.nn.common_layers.quant_ops import is_fp8_block_quantized
 from max.nn.ep_config import EPConfig, calculate_ep_max_tokens_per_rank
 from max.nn.kv_cache import (
+    KVCacheContextParallel,
     KVCacheInputsPerDevice,
     KVCacheParamInterface,
     KVCacheParams,
@@ -32,10 +33,20 @@ from max.nn.kv_cache import (
     MultiKVCacheParams,
     spec_decode_cache_slack,
 )
+from max.nn.outputs import TapSpec
 from max.pipelines.kv_cache import cache_dtype_for_encoding
 from max.pipelines.lib import KVCacheConfig, MAXModelConfig, PipelineConfig
 from max.pipelines.lib.config.model_config import _select_quantization_encoding
-from max.pipelines.lib.interfaces.arch_config import ModelOutputConfig
+from max.pipelines.lib.data_parallel import check_data_parallel_experts
+from max.pipelines.lib.interfaces.arch_config import (
+    ModelOutputConfig,
+    TapLayers,
+)
+from max.pipelines.lib.pipeline_parallel import (
+    PartitionSpec,
+    PipelineStage,
+    stage_layers,
+)
 from max.pipelines.lib.pipeline_variants.utils import get_rope_theta
 from max.pipelines.lib.registration_runtime import (
     ExpertParallelDeploymentConfig,
@@ -49,15 +60,14 @@ from max.pipelines.speculative.config import SpeculativeMethod
 from max.pipelines.weights.quant import parse_quant_config
 from max.tensor import Tensor
 from max.tree import dataclass as tree_dataclass
-from transformers import AutoConfig
+from transformers import PreTrainedConfig
 from typing_extensions import Self, override
 
-from ..deepseekV3_2.layers.sparse_mla import sparse_selection_width
 from ..deepseekV3_modulev3.model_config import DeepseekV3Config
 
 
 def resolve_indexer_types(
-    huggingface_config: AutoConfig, num_hidden_layers: int
+    huggingface_config: PreTrainedConfig, num_hidden_layers: int
 ) -> list[str]:
     """Resolve the per-layer indexer schedule for DeepSeek Sparse Attention.
 
@@ -174,6 +184,74 @@ class HiSparseInputs:
     """The static sizes the resolve and gather compile with."""
 
 
+def stage_indexer_types(
+    indexer_types: Sequence[str], layers: range
+) -> list[str]:
+    """Returns the schedule of the layers one pipeline stage builds.
+
+    A stage's caches hold only its own layers, so its indexer slots and
+    HiSparse gather widths count from its first layer. An empty schedule
+    stays empty: every layer is full.
+
+    Args:
+        indexer_types: The whole decoder's schedule from
+            :func:`resolve_indexer_types`, or empty.
+        layers: The decoder layers the stage builds.
+    """
+    if not indexer_types:
+        return []
+    return [indexer_types[i] for i in layers]
+
+
+def stage_selection_groups(indexer_types: Sequence[str], layers: range) -> int:
+    """Returns how many selection groups a pipeline stage's layers touch.
+
+    A group is a ``full`` layer and the ``shared`` layers that reuse its
+    top-k. A stage that starts on a ``shared`` layer also holds the end of
+    the group its previous stage started.
+
+    Args:
+        indexer_types: The whole decoder's schedule from
+            :func:`resolve_indexer_types`, or empty.
+        layers: The decoder layers the stage builds.
+    """
+    schedule = stage_indexer_types(indexer_types, layers)
+    if not schedule:
+        return len(layers)
+    return sum(t == "full" for t in schedule) + (schedule[0] == "shared")
+
+
+def stage_latent_slots(
+    indexer_types: Sequence[str],
+    num_layers: int,
+    stage: PipelineStage | None,
+) -> int:
+    """Returns how many layers a pipeline stage's MLA latent cache holds.
+
+    The stages of a pipeline share one KV pool, which needs the same
+    latent-to-indexer proportion on every stage. Each stage's caches hold the
+    widest selection group's latent slots, and one indexer slot, per group
+    its layers touch (:func:`stage_selection_groups`). That covers its layers;
+    a stage that holds narrower groups gets spare slots past its last layer.
+
+    Args:
+        indexer_types: The whole decoder's schedule from
+            :func:`resolve_indexer_types`, or empty.
+        num_layers: The whole decoder's layer count.
+        stage: The stage the config builds, or ``None`` for the whole model.
+    """
+    if stage is None or stage.num_stages == 1:
+        return len(stage.layers) if stage is not None else num_layers
+    widest = max(hisparse_gather_groups(indexer_types, num_layers))
+    return widest * stage_selection_groups(indexer_types, stage.layers)
+
+
+def nextn_drafts(pipeline_config: PipelineConfig) -> bool:
+    """Returns whether the checkpoint's NextN layer drafts for the target."""
+    speculative = pipeline_config.speculative
+    return speculative is not None and speculative.is_mtp()
+
+
 def num_indexer_cache_layers(
     indexer_types: Sequence[str], num_layers: int
 ) -> int:
@@ -211,8 +289,9 @@ def check_replica_layout(
 
     Raises:
         NotImplementedError: If replicas of several devices run without
-            expert parallelism or with allreduce EP, or the DCP degree does
-            not divide the attention tensor-parallel degree.
+            expert parallelism, any data-parallel layout runs allreduce EP,
+            or the DCP degree does not divide the attention tensor-parallel
+            degree.
     """
     n_devices = len(runtime.mesh.devices)
     dp = max(1, runtime.data_parallel_degree)
@@ -222,9 +301,10 @@ def check_replica_layout(
             "tensor-parallel replicas on a (dp, tp) mesh, which needs expert "
             "parallelism; without it, use one replica per device."
         )
-    if 1 < dp < n_devices and (
-        runtime.ep_use_allreduce
-        or (runtime.ep is not None and runtime.ep.use_allreduce)
+    if (
+        1 < dp < n_devices
+        and runtime.ep is not None
+        and runtime.ep.use_allreduce
     ):
         raise NotImplementedError(
             f"data_parallel_degree={dp} over {n_devices} devices runs "
@@ -235,6 +315,7 @@ def check_replica_layout(
             "tp group. Turn off ep_use_allreduce, or use one replica per "
             "device."
         )
+    check_data_parallel_experts(dp, runtime.ep)
     attention_tp = n_devices // dp
     dcp = config.decode_context_parallel_degree
     if dcp > 1 and attention_tp % dcp:
@@ -243,6 +324,26 @@ def check_replica_layout(
             f"tensor-parallel degree ({attention_tp}: {n_devices} devices "
             f"over {dp} replicas), so that its groups tile each replica."
         )
+
+
+# K3.1: the indexer's K-cache storage dtypes, shared with any other
+# architecture that reuses :class:`~.layers.indexer.Indexer`.
+def resolve_indexer_cache_dtypes() -> tuple[DType, DType]:
+    """Returns the indexer K cache's ``(values, scales)`` storage dtypes.
+
+    The indexer stores its keys in float8_e4m3fn and one power-of-two E8M0
+    scale per token per layer; the scales ride in a float32 buffer, which is
+    what ``KVCacheParams.quantized_kv_cache``, the runtime ``kv_scales``
+    buffers and ``store_k_scale_cache_ragged`` all expect.
+
+    One function so a second architecture reusing this indexer cannot
+    disagree with :meth:`DeepseekV3_2Config.construct_kv_params` about them:
+    that method builds its leaf from the same two dtypes.
+
+    Returns:
+        The ``(value, scale)`` dtypes of the indexer K cache.
+    """
+    return DType.float8_e4m3fn, DType.float32
 
 
 def resolve_dcp_q_replicate(value: bool | None) -> bool:
@@ -273,9 +374,9 @@ def hisparse_params_for(
     *,
     pipeline_config: PipelineConfig,
     model_config: MAXModelConfig,
-    huggingface_config: AutoConfig,
+    huggingface_config: PreTrainedConfig,
 ) -> HiSparseParams | None:
-    """The Hybrid HiSparse sizes a ``--hisparse`` export compiles in.
+    """The Hybrid HiSparse sizes a ``--hisparse-offload`` export compiles in.
 
     ``None`` unless the export asked for HiSparse, which leaves the config —
     and so the graph — exactly what it is today. The hot buffer holds one
@@ -288,14 +389,14 @@ def hisparse_params_for(
         pipeline_config: The export's config, read for the speculative draft
             count.
         model_config: The target's model config, read for the KV page size
-            and the ``sparse_offload`` flag the exporter sets.
+            and the ``hisparse_offload`` flag the exporter sets.
         huggingface_config: The checkpoint's config, read for the top-k and
             the indexer schedule.
 
     Returns:
         The sizes, or ``None`` when the export leaves every page resident.
     """
-    if not model_config.kv_cache.sparse_offload:
+    if not model_config.kv_cache.hisparse_offload:
         return None
     speculative = pipeline_config.speculative
     query_rows = 1 + (
@@ -314,11 +415,21 @@ def hisparse_params_for(
     )
 
 
+def sparse_selection_width(kv_params: KVCacheParams, index_topk: int) -> int:
+    """Returns the width of one token's selected cache rows.
+
+    An NVFP4 cache pages its scales apart from its values, so the indexer
+    follows each token's value rows with the matching scale-pool rows.
+    """
+    return 2 * index_topk if kv_params.is_nvfp4_kv_cache else index_topk
+
+
 @dataclass(kw_only=True)
 class DeepseekV3_2Config(DeepseekV3Config, ExpertParallelDeploymentConfig):
     """Configuration for DeepseekV3.2 models (ModuleV3)."""
 
     takes_batch_context_lengths: ClassVar[bool] = True
+    tap_layers: ClassVar[TapLayers] = TapLayers.FINAL
 
     DEFAULT_ENCODING: ClassVar[SupportedEncoding] = "float8_e4m3fn"
     SUPPORTED_ENCODINGS: ClassVar[set[SupportedEncoding]] = {"float8_e4m3fn"}
@@ -339,6 +450,9 @@ class DeepseekV3_2Config(DeepseekV3Config, ExpertParallelDeploymentConfig):
     indexer_types: list[str] = field(default_factory=list)
     # GLM-5.x sets indexer_rope_interleave=true.
     indexer_rope_interleave: bool = False
+    deterministic: bool = True
+    """Whether the indexers' top-k is deterministic, from
+    :attr:`~max.pipelines.MAXModelConfig.deterministic`."""
     decode_context_parallel_degree: int = 1
     """Attention ranks that split each request's KV positions (1 = off).
 
@@ -392,6 +506,19 @@ class DeepseekV3_2Config(DeepseekV3Config, ExpertParallelDeploymentConfig):
     Set by the exporter once the host mirror is sized; the graph it builds
     takes the three HiSparse input groups after the expert-parallel tail.
     """
+
+    layer_ids: range | None = None
+    """The decoder layers this config builds: every layer, unless it builds
+    one pipeline stage. Weight names stay global; the KV caches hold only
+    these layers."""
+
+    last_stage_embeds: bool = False
+    """Whether the last of several pipeline stages also builds the token
+    embedding: its fused graph runs the NextN layer, which embeds each
+    position's successor token."""
+
+    taps: tuple[TapSpec, ...] = ()
+    """The hidden-state taps the deployment declared, in output order."""
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -465,6 +592,42 @@ class DeepseekV3_2Config(DeepseekV3Config, ExpertParallelDeploymentConfig):
             )
         if self.hisparse is not None:
             self._check_hisparse()
+        if self.layer_ids not in (None, range(self.num_hidden_layers)):
+            self._check_pipeline_stage()
+
+    def _check_pipeline_stage(self) -> None:
+        """Refuses a pipeline stage the decoder does not build.
+
+        A stage hands the next its residual stream as one tensor for one
+        replica, so it runs without data or context parallelism.
+        """
+        if (
+            self.data_parallel_degree > 1
+            or self.decode_context_parallel_degree > 1
+        ):
+            raise ValueError(
+                "a pipeline stage runs one replica without context"
+                " parallelism (got data_parallel_degree"
+                f" {self.data_parallel_degree},"
+                " decode_context_parallel_degree"
+                f" {self.decode_context_parallel_degree})."
+            )
+        if self.hisparse is not None:
+            raise ValueError("hisparse is not supported on a pipeline stage.")
+
+    @classmethod
+    def construct_partition_spec(
+        cls, huggingface_config: PreTrainedConfig
+    ) -> PartitionSpec:
+        """Returns where the decoder may be cut into pipeline stages.
+
+        Any layer may start a stage. A ``shared`` layer reuses the top-k
+        selection of the ``full`` layer before it, and every stage hands the
+        next its last selection beside its hidden states.
+        """
+        return PartitionSpec(
+            num_layers=int(huggingface_config.num_hidden_layers)
+        )
 
     def _check_hisparse(self) -> None:
         """Refuses a HiSparse deployment this graph does not build.
@@ -539,19 +702,19 @@ class DeepseekV3_2Config(DeepseekV3Config, ExpertParallelDeploymentConfig):
 
     def finalize(
         self,
-        huggingface_config: AutoConfig,
+        huggingface_config: PreTrainedConfig,
         state_dict: Mapping[str, Any],
         outputs: ModelOutputConfig,
     ) -> Self:
         """Returns the config completed with the checkpoint's quantization.
 
-        The decoder returns only the last token's logits, whatever
-        ``outputs`` asks for.
+        It records the deployment's declared taps and the rows its head
+        projects.
 
         Raises:
             KeyError: If a ``noaux_tc`` router has no correction bias.
         """
-        del outputs
+        taps = outputs.taps
         quant_config = None
         if self.dtype in (
             DType.float8_e4m3fn,
@@ -578,6 +741,8 @@ class DeepseekV3_2Config(DeepseekV3Config, ExpertParallelDeploymentConfig):
             self,
             quant_config=quant_config,
             correction_bias_dtype=correction_bias_dtype,
+            logit_row_kind=outputs.logit_row_kind,
+            taps=taps,
         )
 
     def expert_parallel_config(self, runtime: ModuleRuntime) -> EPConfig:
@@ -643,7 +808,7 @@ class DeepseekV3_2Config(DeepseekV3Config, ExpertParallelDeploymentConfig):
 
     @staticmethod
     def construct_kv_params(  # type: ignore[override]
-        huggingface_config: AutoConfig,
+        huggingface_config: PreTrainedConfig,
         pipeline_config: PipelineConfig,
         devices: list[DeviceRef],
         kv_cache_config: KVCacheConfig,
@@ -658,14 +823,30 @@ class DeepseekV3_2Config(DeepseekV3Config, ExpertParallelDeploymentConfig):
             cache_dtype=cache_dtype,
         )
         assert isinstance(mla_kv_params, MLAKVCacheParams)
+        model_config = pipeline_config.model
+        dcp = model_config.decode_context_parallel_degree
+        # Both caches hold only each DCP rank's positions.
+        context_parallel = (
+            KVCacheContextParallel(
+                degree=dcp,
+                interleave=model_config.decode_context_parallel_interleave,
+            )
+            if dcp > 1
+            else None
+        )
+        num_layers = mla_kv_params.num_layers
+        whole_schedule = resolve_indexer_types(huggingface_config, num_layers)
+        stage = pipeline_config.model.pipeline_stage
         mla_kv_params = replace(
             mla_kv_params,
+            num_layers=stage_latent_slots(whole_schedule, num_layers, stage),
             sparse_indices_stride=sparse_selection_width(
                 mla_kv_params, huggingface_config.index_topk
             ),
             sparse_physical_indices=True,
+            context_parallel=context_parallel,
+            sparse_offload=kv_cache_config.hisparse_offload,
         )
-
         # Always store the indexer's K cache in float8_e4m3fn.
         indexer_cache_dtype = DType.float8_e4m3fn
         # Per-token FP8 KV scales use float32 storage; required for
@@ -699,11 +880,9 @@ class DeepseekV3_2Config(DeepseekV3Config, ExpertParallelDeploymentConfig):
             # Only ``full`` layers run the indexer, so only they hold a slot
             # (see :func:`indexer_cache_layer_map`); the graph-API config and
             # the fused MTP graph size it the same way.
-            num_layers=num_indexer_cache_layers(
-                resolve_indexer_types(
-                    huggingface_config, mla_kv_params.num_layers
-                ),
-                mla_kv_params.num_layers,
+            num_layers=stage_selection_groups(
+                whole_schedule,
+                stage.layers if stage is not None else range(num_layers),
             ),
             devices=devices,
             data_parallel_degree=pipeline_config.model.data_parallel_degree,
@@ -715,8 +894,9 @@ class DeepseekV3_2Config(DeepseekV3Config, ExpertParallelDeploymentConfig):
             num_draft_tokens=num_draft_tokens,
         )
         assert isinstance(indexer_kv_params, MLAKVCacheParams)
-        indexer_kv_params = indexer_kv_params.joining_sparse_dispatch_of(
-            mla_kv_params
+        indexer_kv_params = replace(
+            indexer_kv_params.joining_sparse_dispatch_of(mla_kv_params),
+            context_parallel=context_parallel,
         )
         return MultiKVCacheParams.from_params(
             {"mla": mla_kv_params, "indexer": indexer_kv_params}
@@ -766,15 +946,9 @@ class DeepseekV3_2Config(DeepseekV3Config, ExpertParallelDeploymentConfig):
             cache_dtype=cache_dtype,
         )
 
-        if pipeline_config.runtime.pipeline_role == "prefill_only":
-            graph_mode = "prefill"
-        elif pipeline_config.runtime.pipeline_role == "decode_only":
-            graph_mode = "decode"
-        else:
-            graph_mode = "auto"
-
-        # Set only by the exporter's ``--hisparse``; ``None`` otherwise, so
-        # every existing export builds the same config it always did.
+        # ``None`` unless ``kv_cache.hisparse_offload`` is set (``max export
+        # --hisparse-offload`` or gen-mef's ``--hisparse``), so every other
+        # build gets the same config it always did.
         hisparse = hisparse_params_for(
             pipeline_config=pipeline_config,
             model_config=model_config,
@@ -819,7 +993,7 @@ class DeepseekV3_2Config(DeepseekV3Config, ExpertParallelDeploymentConfig):
             scoring_func=config.scoring_func,
             attention_bias=config.attention_bias,
             attention_dropout=config.attention_dropout,
-            graph_mode=graph_mode,
+            graph_mode="auto",
             data_parallel_degree=model_config.data_parallel_degree,
             decode_context_parallel_degree=(
                 model_config.decode_context_parallel_degree
@@ -843,6 +1017,9 @@ class DeepseekV3_2Config(DeepseekV3Config, ExpertParallelDeploymentConfig):
             indexer_rope_interleave=getattr(
                 config, "indexer_rope_interleave", False
             ),
+            deterministic=model_config.deterministic,
             quantization_encoding=quantization_encoding,
             hisparse=hisparse,
+            layer_ids=stage_layers(pipeline_config, config.num_hidden_layers),
+            last_stage_embeds=nextn_drafts(pipeline_config),
         )

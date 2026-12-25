@@ -52,7 +52,6 @@ so the 64-register cap is what keeps a wide copy inside a budget that an
 """
 
 from std.itertools import product
-from std.memory import unsafe_stack_allocation
 from std.testing import assert_equal, assert_true
 from std.utils.static_tuple import StaticTuple
 
@@ -80,7 +79,8 @@ from max.gpu.compute.arch.tcgen05 import (
     tcgen05_dealloc,
     tcgen05_release_allocation_lock,
 )
-from max.gpu.host import DeviceContext, get_gpu_target
+from max.gpu.host import DeviceContext
+from max.gpu.host.info import B200
 from max.gpu.host.compile import _compile_code
 from max.gpu.host import Attribute
 
@@ -107,10 +107,10 @@ comptime AccumLayout[num_cols: Int] = Layout(
 comptime AccumTile[num_cols: Int] = TileTensor[
     .float32,
     type_of(AccumLayout[num_cols]),
-    MutUntrackedOrigin,
+    MutUnsafeUntrackedOrigin,
     Engine=TMemEngine,
 ]
-comptime AccumStorage = TMemStorage[.float32, MutUntrackedOrigin]
+comptime AccumStorage = TMemStorage[.float32, MutUnsafeUntrackedOrigin]
 
 # This thread's view of its warp's quadrant: one lane, every column.
 comptime ROW_LAYOUT = Layout(
@@ -120,7 +120,7 @@ comptime ROW_LAYOUT = Layout(
 comptime RowTile = TileTensor[
     .float32,
     type_of(ROW_LAYOUT),
-    MutUntrackedOrigin,
+    MutUnsafeUntrackedOrigin,
     Engine=TMemEngine,
 ]
 
@@ -133,7 +133,7 @@ comptime M64_LAYOUT = Layout(
 comptime M64Tile = TileTensor[
     .float32,
     type_of(M64_LAYOUT),
-    MutUntrackedOrigin,
+    MutUnsafeUntrackedOrigin,
     Engine=TMemEngine,
 ]
 
@@ -170,15 +170,15 @@ def _round_trip(
     var back = stack_allocation[dtype=.float32](row_major[1, num_cols]())
     back.copy_from(row)
     comptime for c in range(num_cols):
-        output[unsafe_offset=out_row * num_cols + c] = back[Idx[0], Idx[c]]
+        output.unsafe_offset(out_row * num_cols + c)[] = back[Idx[0], Idx[c]]
 
 
 def _tmem_round_trip_kernel[
     num_cols: Int, output_origin: MutOrigin
 ](output: MutPointer[Float32, output_origin]):
-    var smem_addr = unsafe_stack_allocation[
-        1, DType.uint32, address_space=.SHARED
-    ]()
+    @__address_space(.shared)
+    var smem_addr_storage = Array[UInt32, 1](uninitialized=True)
+    var smem_addr = smem_addr_storage.unsafe_ptr()
     if warp_id() == 0:
         tcgen05_alloc[1](smem_addr, UInt32(num_cols))
     barrier()
@@ -208,9 +208,9 @@ comptime tmem_wide_round_trip_kernel = _tmem_round_trip_kernel[WIDE_COLS, ...]
 def tmem_async_round_trip_kernel[
     output_origin: MutOrigin
 ](output: MutPointer[Float32, output_origin]):
-    var smem_addr = unsafe_stack_allocation[
-        1, DType.uint32, address_space=.SHARED
-    ]()
+    @__address_space(.shared)
+    var smem_addr_storage = Array[UInt32, 1](uninitialized=True)
+    var smem_addr = smem_addr_storage.unsafe_ptr()
     if warp_id() == 0:
         tcgen05_alloc[1](smem_addr, UInt32(NUM_COLS))
     barrier()
@@ -243,7 +243,7 @@ def tmem_async_round_trip_kernel[
         )
     TMemEngine.wait_load()
     comptime for c in range(NUM_COLS):
-        output[unsafe_offset=lane * NUM_COLS + c] = back[Idx[0], Idx[c]]
+        output.unsafe_offset(lane * NUM_COLS + c)[] = back[Idx[0], Idx[c]]
 
     barrier()
     if warp_id() == 0:
@@ -261,9 +261,9 @@ def tmem_budget_round_trip_kernel[
     input: MutPointer[Float32, input_origin],
     output: MutPointer[Float32, output_origin],
 ):
-    var smem_addr = unsafe_stack_allocation[
-        1, DType.uint32, address_space=.SHARED
-    ]()
+    @__address_space(.shared)
+    var smem_addr_storage = Array[UInt32, 1](uninitialized=True)
+    var smem_addr = smem_addr_storage.unsafe_ptr()
     if warp_id() == 0:
         tcgen05_alloc[1](smem_addr, UInt32(WIDE_COLS))
     barrier()
@@ -295,9 +295,9 @@ def tmem_budget_round_trip_kernel[
 def tmem_m64_round_trip_kernel[
     output_origin: MutOrigin
 ](output: MutPointer[Float32, output_origin]):
-    var smem_addr = unsafe_stack_allocation[
-        1, DType.uint32, address_space=.SHARED
-    ]()
+    @__address_space(.shared)
+    var smem_addr_storage = Array[UInt32, 1](uninitialized=True)
+    var smem_addr = smem_addr_storage.unsafe_ptr()
     if warp_id() == 0:
         tcgen05_alloc[1](smem_addr, UInt32(NUM_COLS))
     barrier()
@@ -333,9 +333,9 @@ def tmem_16x256b_load_kernel[
 ](mismatches: MutPointer[Int32, mismatches_origin]):
     """Writes rows, reads both halves through `tmem_16x256b`, and counts the
     registers that disagree with the cell `tmem_cell` names."""
-    var smem_addr = unsafe_stack_allocation[
-        1, DType.uint32, address_space=.SHARED
-    ]()
+    @__address_space(.shared)
+    var smem_addr_storage = Array[UInt32, 1](uninitialized=True)
+    var smem_addr = smem_addr_storage.unsafe_ptr()
     if warp_id() == 0:
         tcgen05_alloc[1](smem_addr, UInt32(NUM_COLS))
     barrier()
@@ -367,7 +367,7 @@ def tmem_16x256b_load_kernel[
             var cell = tmem_cell(view, cell_coord)
             if frag[cell_coord] != _expected(cell[0], cell[1]):
                 count += 1
-    mismatches[unsafe_offset=lane] = count
+    mismatches.unsafe_offset(lane)[] = count
     barrier()
     if warp_id() == 0:
         tcgen05_release_allocation_lock[1]()
@@ -379,9 +379,9 @@ def tmem_16x256b_store_kernel[
 ](output: MutPointer[Float32, output_origin]):
     """Fills both halves through `tmem_16x256b` from the cells `tmem_cell`
     names, reads the rows back, and writes `output[lane * NUM_COLS + col]`."""
-    var smem_addr = unsafe_stack_allocation[
-        1, DType.uint32, address_space=.SHARED
-    ]()
+    @__address_space(.shared)
+    var smem_addr_storage = Array[UInt32, 1](uninitialized=True)
+    var smem_addr = smem_addr_storage.unsafe_ptr()
     if warp_id() == 0:
         tcgen05_alloc[1](smem_addr, UInt32(NUM_COLS))
     barrier()
@@ -409,7 +409,7 @@ def tmem_16x256b_store_kernel[
     back.copy_from(row)
     var lane = Int(warp_id()) * WARP_SIZE + Int(lane_id())
     comptime for c in range(NUM_COLS):
-        output[unsafe_offset=lane * NUM_COLS + c] = back[coord[0, c]]
+        output.unsafe_offset(lane * NUM_COLS + c)[] = back[coord[0, c]]
     barrier()
     if warp_id() == 0:
         tcgen05_release_allocation_lock[1]()
@@ -419,8 +419,8 @@ def tmem_16x256b_store_kernel[
 def test_codegen_batches_one_instruction_per_direction() raises:
     print("== test_codegen_batches_one_instruction_per_direction")
     var asm = _compile_code[
-        tmem_round_trip_kernel[output_origin=MutUntrackedOrigin],
-        target=get_gpu_target["sm_100a"](),
+        tmem_round_trip_kernel[output_origin=MutUnsafeUntrackedOrigin],
+        target=B200,
     ]().asm
     # 32 columns fit one `x32` instruction, and each copy waits exactly once.
     assert_equal(asm.count("tcgen05.st.sync.aligned.32x32b.x32.b32"), 1)
@@ -433,8 +433,8 @@ def test_codegen_batches_one_instruction_per_direction() raises:
 def test_codegen_async_copies_share_one_wait() raises:
     print("== test_codegen_async_copies_share_one_wait")
     var asm = _compile_code[
-        tmem_async_round_trip_kernel[output_origin=MutUntrackedOrigin],
-        target=get_gpu_target["sm_100a"](),
+        tmem_async_round_trip_kernel[output_origin=MutUnsafeUntrackedOrigin],
+        target=B200,
     ]().asm
     assert_equal(asm.count("tcgen05.st.sync.aligned.32x32b.x16.b32"), 2)
     assert_equal(asm.count("tcgen05.wait::st.sync.aligned;"), 1)
@@ -445,8 +445,8 @@ def test_codegen_async_copies_share_one_wait() raises:
 def test_codegen_wide_row_caps_registers_per_instruction() raises:
     print("== test_codegen_wide_row_caps_registers_per_instruction")
     var asm = _compile_code[
-        tmem_wide_round_trip_kernel[output_origin=MutUntrackedOrigin],
-        target=get_gpu_target["sm_100a"](),
+        tmem_wide_round_trip_kernel[output_origin=MutUnsafeUntrackedOrigin],
+        target=B200,
     ]().asm
     # A 128-column row is two 64-column slices, each with its own wait; a
     # single `x128` would need 128 consecutive registers (ptxas C7602).
@@ -500,7 +500,8 @@ def test_budget_round_trip_does_not_spill(ctx: DeviceContext) raises:
     print("== test_budget_round_trip_does_not_spill")
     var func = ctx.compile_function[
         tmem_budget_round_trip_kernel[
-            input_origin=MutUntrackedOrigin, output_origin=MutUntrackedOrigin
+            input_origin=MutUnsafeUntrackedOrigin,
+            output_origin=MutUnsafeUntrackedOrigin,
         ]
     ]()
     # The budget only means something if `ptxas` honored the launch bounds.
@@ -557,13 +558,13 @@ def test_codegen_fragment_copies_are_one_16x256b_instruction() raises:
     print("== test_codegen_fragment_copies_are_one_16x256b_instruction")
     # 32 columns are 4 repeats of 256 bits, so each half is one instruction.
     var ld_asm = _compile_code[
-        tmem_16x256b_load_kernel[mismatches_origin=MutUntrackedOrigin],
-        target=get_gpu_target["sm_100a"](),
+        tmem_16x256b_load_kernel[mismatches_origin=MutUnsafeUntrackedOrigin],
+        target=B200,
     ]().asm
     assert_equal(ld_asm.count("tcgen05.ld.sync.aligned.16x256b.x4.b32"), 2)
     var st_asm = _compile_code[
-        tmem_16x256b_store_kernel[output_origin=MutUntrackedOrigin],
-        target=get_gpu_target["sm_100a"](),
+        tmem_16x256b_store_kernel[output_origin=MutUnsafeUntrackedOrigin],
+        target=B200,
     ]().asm
     assert_equal(st_asm.count("tcgen05.st.sync.aligned.16x256b.x4.b32"), 2)
 

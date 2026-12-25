@@ -44,10 +44,10 @@ comptime _FALLBACK_ROWS_PER_WARP = 4
 def _matmul_swiglu_fallback[
     has_bias: Bool
 ](
-    output: MutPointer[BFloat16, MutAnyOrigin],
-    activation: ImmPointer[BFloat16, ImmutAnyOrigin],
-    weight: ImmPointer[BFloat16, ImmutAnyOrigin],
-    bias: ImmPointer[BFloat16, ImmutAnyOrigin],
+    output: MutPointer[BFloat16, MutUnsafeUntrackedOrigin],
+    activation: ImmPointer[BFloat16, ImmUnsafeUntrackedOrigin],
+    weight: ImmPointer[BFloat16, ImmUnsafeUntrackedOrigin],
+    bias: ImmPointer[BFloat16, ImmUnsafeUntrackedOrigin],
     m_arg: Int64,
     h_arg: Int64,
     k_arg: Int64,
@@ -113,12 +113,13 @@ def _matmul_swiglu_fallback[
 def matmul_swiglu_dispatch_sm100[
     config: FusedSwiGLUMatmulConfig[_, _, _, True],
     pdl_level: PDLLevel = PDLLevel(0),
+    bias_origin: ImmOrigin = ImmUnsafeUntrackedOrigin,
 ](
     c_out: TileTensor[mut=True, .bfloat16, ...],
     a: TileTensor[mut=False, .bfloat16, ...],
     b: TileTensor[mut=False, .bfloat16, ...],
     ctx: DeviceContext,
-    bias_ptr: OptionalReg[ImmPointer[BFloat16, ImmutAnyOrigin]] = None,
+    bias_ptr: OptionalReg[ImmPointer[BFloat16, bias_origin]] = {},
 ) raises:
     """Dispatch fused GEMM+SwiGLU to SM100 kernel with given config.
 
@@ -129,6 +130,7 @@ def matmul_swiglu_dispatch_sm100[
               specialize the kernel.
         pdl_level: Programmatic Dependency Launch level controlling
               inter-grid overlap on the launch (defaults to ``PDLLevel.OFF``).
+        bias_origin: Origin of ``bias_ptr`` (inferred).
 
     Args:
         c_out: [M, H] BF16 output tensor (H = N/2).
@@ -148,13 +150,13 @@ def matmul_swiglu_dispatch_sm100[
 
     # When config.use_bias=False, c_out.ptr is a valid dummy (bias never
     # accessed).
-    var bias_ptr_c = rebind[ImmPointer[Scalar[config.c_type], ImmutAnyOrigin]](
-        c_out.ptr
-    )
+    var bias_ptr_c = rebind[
+        ImmPointer[Scalar[config.c_type], ImmUnsafeUntrackedOrigin]
+    ](c_out.unsafe_ptr())
     comptime if config.use_bias:
-        bias_ptr_c = rebind[ImmPointer[Scalar[config.c_type], ImmutAnyOrigin]](
-            bias_ptr.value()
-        )
+        bias_ptr_c = rebind[
+            ImmPointer[Scalar[config.c_type], ImmUnsafeUntrackedOrigin]
+        ](bias_ptr.value())
     var bias_tile = TileTensor(bias_ptr_c, row_major(Int(b.dim[0]())))
     comptime if config.AB_swapped:
         # Swap inputs so the kernel sees A = W (b) and B = X (a). The
@@ -164,24 +166,25 @@ def matmul_swiglu_dispatch_sm100[
             transpose_b=True,
             config=config,
             pdl_level=pdl_level,
-        ](c_out, b, a, ctx, OptionalReg(bias_tile))
+        ](c_out, b, a, ctx, Optional(bias_tile))
     else:
         _blackwell_matmul_swiglu[
             transpose_b=True,
             config=config,
             pdl_level=pdl_level,
-        ](c_out, a, b, ctx, OptionalReg(bias_tile))
+        ](c_out, a, b, ctx, Optional(bias_tile))
 
 
 def matmul_swiglu_dispatch_sm100_bf16[
     pdl_level: PDLLevel = PDLLevel.ON,
     has_bias: Bool = False,
+    bias_origin: ImmOrigin = ImmUnsafeUntrackedOrigin,
 ](
     c_out: TileTensor[mut=True, ...],
-    a: TileTensor[address_space=.GENERIC, ...],
+    a: TileTensor[address_space=.generic, ...],
     b: TileTensor[...],
     ctx: DeviceContext,
-    bias_ptr: OptionalReg[ImmPointer[BFloat16, ImmutAnyOrigin]] = None,
+    bias_ptr: OptionalReg[ImmPointer[BFloat16, bias_origin]] = {},
 ) raises:
     """Auto-dispatch fused GEMM+SwiGLU on SM100 using shape-based tuning table.
 
@@ -198,6 +201,7 @@ def matmul_swiglu_dispatch_sm100_bf16[
         has_bias: Whether the kernel consumes ``bias_ptr`` as a bias vector
               (defaults to False). When False, ``bias_ptr`` is ignored and
               the selected config is built with ``use_bias=False``.
+        bias_origin: Origin of ``bias_ptr`` (inferred).
 
     Args:
         c_out: [M, H] BF16 output tensor (H = N/2).
@@ -219,15 +223,19 @@ def matmul_swiglu_dispatch_sm100_bf16[
     var out_row_stride = Int(c_out.dynamic_stride(0))
     var out_col_stride = Int(c_out.dynamic_stride(1))
     # When has_bias=False, c_out.ptr is a valid dummy (bias never accessed).
-    var bias_base = rebind[ImmPointer[BFloat16, ImmutAnyOrigin]](c_out.ptr)
+    var bias_base = rebind[ImmPointer[BFloat16, ImmUnsafeUntrackedOrigin]](
+        c_out.unsafe_ptr()
+    )
     comptime if has_bias:
-        bias_base = bias_ptr.value()
+        bias_base = bias_ptr.value().unsafe_origin_cast[
+            ImmUnsafeUntrackedOrigin
+        ]()
     # TMA needs aligned, dense tensors. The fallback avoids transient scratch
     # that could be reused while a captured device graph still references it.
     var requires_fallback = (
-        Int(a.ptr) % 16 != 0
-        or Int(b.ptr) % 16 != 0
-        or Int(c_out.ptr) % 16 != 0
+        Int(a.unsafe_ptr()) % 16 != 0
+        or Int(b.unsafe_ptr()) % 16 != 0
+        or Int(c_out.unsafe_ptr()) % 16 != 0
         or static_K % 8 != 0
         or h % 8 != 0
         or a_row_stride != static_K
@@ -244,18 +252,14 @@ def matmul_swiglu_dispatch_sm100_bf16[
         comptime warps_per_block = threads // WARP_SIZE
         var work_count = ceildiv(m, _FALLBACK_ROWS_PER_WARP) * h
         ctx.enqueue_function[_matmul_swiglu_fallback[has_bias]](
-            GridBlockLaunchConfig(
-                grid_dim=min(ceildiv(work_count, warps_per_block), 65535),
-                block_dim=threads,
+            MutPointer[BFloat16, MutUnsafeUntrackedOrigin](
+                unsafe_from_address=Int(c_out.unsafe_ptr())
             ),
-            MutPointer[BFloat16, MutAnyOrigin](
-                unsafe_from_address=Int(c_out.ptr)
+            ImmPointer[BFloat16, ImmUnsafeUntrackedOrigin](
+                unsafe_from_address=Int(a.unsafe_ptr())
             ),
-            ImmPointer[BFloat16, ImmutAnyOrigin](
-                unsafe_from_address=Int(a.ptr)
-            ),
-            ImmPointer[BFloat16, ImmutAnyOrigin](
-                unsafe_from_address=Int(b.ptr)
+            ImmPointer[BFloat16, ImmUnsafeUntrackedOrigin](
+                unsafe_from_address=Int(b.unsafe_ptr())
             ),
             bias_base,
             Int64(m),
@@ -268,6 +272,10 @@ def matmul_swiglu_dispatch_sm100_bf16[
             Int64(w_col_stride),
             Int64(out_row_stride),
             Int64(out_col_stride),
+            execution_config=GridBlockLaunchConfig(
+                grid_dim=min(ceildiv(work_count, warps_per_block), 65535),
+                block_dim=threads,
+            ),
         )
         return
 
@@ -281,8 +289,7 @@ def matmul_swiglu_dispatch_sm100_bf16[
     )
 
     comptime nk_configs = tuning_table.find(
-        rule=lambda (x: TuningConfigSwiGLU) -> Bool: x.N == static_N
-        and x.K == static_K
+        rule=lambda x: x.N == static_N and x.K == static_K
     )
 
     comptime for tc in nk_configs:
@@ -307,13 +314,13 @@ def matmul_swiglu_dispatch_sm100_bf16[
                     transpose_b=True,
                     config=config,
                     pdl_level=pdl_level,
-                ](c_out, b, a, ctx, OptionalReg(bias_tile))
+                ](c_out, b, a, ctx, Optional(bias_tile))
             else:
                 _blackwell_matmul_swiglu[
                     transpose_b=True,
                     config=config,
                     pdl_level=pdl_level,
-                ](c_out, a, b, ctx, OptionalReg(bias_tile))
+                ](c_out, a, b, ctx, Optional(bias_tile))
             return
 
     # Heuristic fallback for untuned (N, K) shapes.
@@ -336,13 +343,13 @@ def matmul_swiglu_dispatch_sm100_bf16[
                     transpose_b=True,
                     config=config,
                     pdl_level=pdl_level,
-                ](c_out, b, a, ctx, OptionalReg(bias_tile))
+                ](c_out, b, a, ctx, Optional(bias_tile))
             else:
                 _blackwell_matmul_swiglu[
                     transpose_b=True,
                     config=config,
                     pdl_level=pdl_level,
-                ](c_out, a, b, ctx, OptionalReg(bias_tile))
+                ](c_out, a, b, ctx, Optional(bias_tile))
             return
 
     # Last-resort hardcoded config if heuristic set is exhausted (e.g. M > 8192).
@@ -358,4 +365,4 @@ def matmul_swiglu_dispatch_sm100_bf16[
         transpose_b=True,
         config=default_config,
         pdl_level=pdl_level,
-    ](c_out, a, b, ctx, OptionalReg(bias_tile))
+    ](c_out, a, b, ctx, Optional(bias_tile))

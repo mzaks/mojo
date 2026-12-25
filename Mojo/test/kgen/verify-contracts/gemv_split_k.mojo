@@ -21,7 +21,7 @@
 from layout import TensorLayout, TileTensor
 from layout.tensor_engine import TensorEngine
 from linalg.gemv import _nvidia_gemv_config, gemv_split_k
-from max.gpu.host import DeviceContext, get_gpu_target
+from max.gpu.host import DeviceContext, default_accelerator
 from std.math import ceildiv
 from std.sys.info import simd_width_of
 
@@ -52,9 +52,7 @@ def check_configs():
     comptime fp8_deep = _nvidia_gemv_config[
         DType.float8_e4m3fn, 16, 16384, True, 1024
     ]()
-    comptime assert (
-        fp8_deep[0] == 256 and fp8_deep[1] == 2 and fp8_deep[2] == 4
-    )
+    comptime assert fp8_deep[0] == 256 and fp8_deep[1] == 2 and fp8_deep[2] == 4
 
 
 # --- must be PROVEN ---
@@ -67,14 +65,16 @@ def ok_fp32_router[
     b_engine: TensorEngine,
 ](
     c: TileTensor[DType.float32, c_layout, MutAnyOrigin, Engine=c_engine],
-    a: TileTensor[DType.float32, a_layout, ImmutAnyOrigin, Engine=a_engine],
-    b: TileTensor[DType.float32, b_layout, ImmutAnyOrigin, Engine=b_engine],
+    a: TileTensor[DType.float32, a_layout, ImmAnyOrigin, Engine=a_engine],
+    b: TileTensor[DType.float32, b_layout, ImmAnyOrigin, Engine=b_engine],
     m: Int,
     n: Int,
     k: Int,
     ctx: DeviceContext,
 ) raises:
-    comptime simd_width = simd_width_of[DType.float32, target=get_gpu_target()]()
+    comptime simd_width = simd_width_of[
+        DType.float32, target=default_accelerator()
+    ]()
     # What the dispatcher's callers establish.
     if (
         m < 0
@@ -147,14 +147,16 @@ def ok_bf16[
     b_engine: TensorEngine,
 ](
     c: TileTensor[DType.bfloat16, c_layout, MutAnyOrigin, Engine=c_engine],
-    a: TileTensor[DType.bfloat16, a_layout, ImmutAnyOrigin, Engine=a_engine],
-    b: TileTensor[DType.bfloat16, b_layout, ImmutAnyOrigin, Engine=b_engine],
+    a: TileTensor[DType.bfloat16, a_layout, ImmAnyOrigin, Engine=a_engine],
+    b: TileTensor[DType.bfloat16, b_layout, ImmAnyOrigin, Engine=b_engine],
     m: Int,
     n: Int,
     k: Int,
     ctx: DeviceContext,
 ) raises:
-    comptime simd_width = simd_width_of[DType.bfloat16, target=get_gpu_target()]()
+    comptime simd_width = simd_width_of[
+        DType.bfloat16, target=default_accelerator()
+    ]()
     # What the dispatcher's callers establish.
     if (
         m < 0
@@ -226,14 +228,16 @@ def ok_fp8[
     b_engine: TensorEngine,
 ](
     c: TileTensor[DType.float8_e4m3fn, c_layout, MutAnyOrigin, Engine=c_engine],
-    a: TileTensor[DType.float8_e4m3fn, a_layout, ImmutAnyOrigin, Engine=a_engine],
-    b: TileTensor[DType.float8_e4m3fn, b_layout, ImmutAnyOrigin, Engine=b_engine],
+    a: TileTensor[DType.float8_e4m3fn, a_layout, ImmAnyOrigin, Engine=a_engine],
+    b: TileTensor[DType.float8_e4m3fn, b_layout, ImmAnyOrigin, Engine=b_engine],
     m: Int,
     n: Int,
     k: Int,
     ctx: DeviceContext,
 ) raises:
-    comptime simd_width = simd_width_of[DType.float8_e4m3fn, target=get_gpu_target()]()
+    comptime simd_width = simd_width_of[
+        DType.float8_e4m3fn, target=default_accelerator()
+    ]()
     # What the dispatcher's callers establish.
     if (
         m < 0

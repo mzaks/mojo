@@ -36,7 +36,7 @@ below) goes to Y^T += X^T P^T from the registers, X^T read transposed
 (`ds_read_tr16_b64`) in the same order. Y leaves through a per-wave LDS
 tile as whole 256-byte rows.
 
-This is the Moka component `Kernels/test/gpu/Moka/amd/moka_amd/kernels/
+This is the Moka component `Kernels/moka/backends/amd/moka_amd/kernels/
 ssd_varlen.mojo` (`ssd_out_amd_plan`), statement for statement, with no
 Moka in it: its rings are LDS counters, as the component binds them.
 """
@@ -44,7 +44,7 @@ Moka in it: its rings are LDS counters, as the component binds them.
 from std.atomic import Atomic, Ordering
 from std.builtin.device_passable import DevicePassable, DeviceTypeEncoder
 from std.math import exp2
-from std.memory import bitcast
+from std.memory import MutOpaquePointer, bitcast
 from std.sys import llvm_intrinsic
 from std.utils import StaticTuple
 
@@ -57,7 +57,7 @@ from max.gpu import (
     thread_idx,
 )
 from max.gpu.compute.mma import mma
-from max.gpu.host import DeviceContext
+from max.gpu.host import DeviceContext, GridBlockLaunchConfig
 from max.gpu.intrinsics import ds_read_tr16_b64
 from max.gpu.memory import AddressSpace, external_memory
 from max.gpu.sync import barrier, s_waitcnt
@@ -86,14 +86,14 @@ comptime Acc = SIMD[DType.float32, 4]
 comptime F4 = SIMD[DType.float32, 4]
 
 comptime LPtr = Pointer[
-    _, MutUntrackedOrigin, address_space=AddressSpace.SHARED
+    _, MutUnsafeUntrackedOrigin, address_space=AddressSpace.shared
 ]
 comptime Lds = LPtr[UInt8]
 comptime GPtr = Pointer[
-    _, ImmUntrackedOrigin, address_space=AddressSpace.GLOBAL
+    _, ImmUnsafeUntrackedOrigin, address_space=AddressSpace.global
 ]
 comptime GMutPtr = Pointer[
-    _, MutUntrackedOrigin, address_space=AddressSpace.GLOBAL
+    _, MutUnsafeUntrackedOrigin, address_space=AddressSpace.global
 ]
 comptime LdsAtomic = Atomic[UInt32, scope="workgroup"]
 
@@ -164,10 +164,6 @@ struct SsdMi355Params(DevicePassable, ImplicitlyCopyable):
     ):
         encoder.encode_fields[Self](self, target)
 
-    @staticmethod
-    def get_type_name() -> String:
-        return "SsdMi355Params"
-
 
 @fieldwise_init
 struct Item(TrivialRegisterPassable):
@@ -212,8 +208,19 @@ struct Table(Movable):
     def items(self, batch: Int) -> Int:
         """This workgroup's trips over the used slots' items."""
         var used = Int(
-            self.info[unsafe_offset=3 * self.slots + batch - 1]
-        ) + Int(self.info[unsafe_offset=3 * self.slots + 2 * batch - 1])
+            self.info.unsafe_offset(3 * self.slots + batch - 1)[]
+        ) + Int(self.info.unsafe_offset(3 * self.slots + 2 * batch - 1)[])
+        var per = self.heads // 2 * self.halves
+        var g = Int(grid_dim.x)
+        return max((used * per - Int(block_idx.x) + g - 1) // g, 0)
+
+    @always_inline
+    def state_items(self, batch: Int) -> Int:
+        """This workgroup's trips over the state slots' items: the used
+        slots and the partial chunks of in-forward checkpoints after them
+        (the chunk table's entry at `3 * slots + 2 * batch`; see
+        `ssd_chunk_map`)."""
+        var used = Int(self.info.unsafe_offset(3 * self.slots + 2 * batch)[])
         var per = self.heads // 2 * self.halves
         var g = Int(grid_dim.x)
         return max((used * per - Int(block_idx.x) + g - 1) // g, 0)
@@ -242,14 +249,14 @@ struct Table(Movable):
             n = Int(self.next_len)
             start = Int(self.next_start)
         else:
-            n = Int(self.info[unsafe_offset=self.slots + slot])
-            start = Int(self.info[unsafe_offset=slot])
+            n = Int(self.info.unsafe_offset(self.slots + slot)[])
+            start = Int(self.info.unsafe_offset(slot)[])
         var it = self.decode(item, start, n)
         var nxt = item + Int(grid_dim.x)
         if nxt < self.slots * (self.heads // 2) * self.halves:
             var ns = nxt // (self.heads // 2 * self.halves)
-            self.next_start = self.info[unsafe_offset=ns]
-            self.next_len = self.info[unsafe_offset=self.slots + ns]
+            self.next_start = self.info.unsafe_offset(ns)[]
+            self.next_len = self.info.unsafe_offset(self.slots + ns)[]
             self.next_tag = nxt + 1
         return it
 
@@ -294,7 +301,7 @@ def tr_frag(base: Lds, row0: Int, row1: Int, pitch: Int, col: Int) -> Frag:
 def wait_count(word: LPtr[UInt32], target: Int):
     """Spins until the count reaches `target`, sleeping between polls so a
     waiting wave leaves the LDS and the issue slots to the working ones."""
-    while Int(LdsAtomic.load[ordering=Ordering.ACQUIRE](word)) < target:
+    while Int(LdsAtomic.load[ordering=.acquire](word)) < target:
         llvm_intrinsic["llvm.amdgcn.s.sleep", NoneType](Int32(1))
 
 
@@ -305,7 +312,7 @@ def arrive(word: LPtr[UInt32]):
     wave's operations in order, so device loads and stores stay in flight."""
     s_waitcnt[lgkmcnt=0]()
     if lane_id() == 0:
-        _ = LdsAtomic.fetch_add[ordering=Ordering.RELEASE](word, UInt32(1))
+        _ = LdsAtomic.fetch_add[ordering=.release](word, UInt32(1))
 
 
 struct Ring[depth: Int, producers: Int, consumers: Int](Movable):
@@ -400,7 +407,7 @@ def zero_words(words: LPtr[UInt32], nwords: Int):
     """Every ring count to 0, before any wave touches a ring."""
     var t = Int(thread_idx.x)
     if t < nwords:
-        words[unsafe_offset=t] = 0
+        words.unsafe_offset(t)[] = 0
     barrier()
 
 
@@ -453,13 +460,15 @@ def _out_vec(p: SsdMi355Params, it: Item, sv_t: Lds):
         c4[k] = GPtr[F4](unsafe_from_address=Int(p.cs) + 4 * (v + j))[]
         d4[k] = GPtr[F4](unsafe_from_address=Int(p.dt) + 4 * (v + j))[]
         var g1 = min(j // GROUP + 1, L // GROUP - 1)
-        a1[k] = cs[unsafe_offset=v + GROUP * g1]
+        a1[k] = cs.unsafe_offset(v + GROUP * g1)[]
     var da = Int(p.d)
     var dh = Float32(0)
     if me < 2 and da != 0:
-        dh = GPtr[BFloat16](unsafe_from_address=da)[
-            unsafe_offset=it.h0 + me
-        ].cast[DType.float32]()
+        dh = (
+            GPtr[BFloat16](unsafe_from_address=da)
+            .unsafe_offset(it.h0 + me)[]
+            .cast[DType.float32]()
+        )
     comptime for k in range(per):
         var hh, j = divmod(4 * (me + k * LOAD_THREADS), L)
         var f = exp2(F4(a1[k]) - c4[k])
@@ -470,7 +479,7 @@ def _out_vec(p: SsdMi355Params, it: Item, sv_t: Lds):
         lds_at[F4](sv_t, 4 * ((2 * LOC_CS + hh) * L + j))[] = c4[k]
         lds_at[F4](sv_t, 4 * ((2 * LOC_DT + hh) * L + j))[] = d4[k]
     if me < 2:
-        sv[unsafe_offset=LOC_D + me] = dh
+        sv.unsafe_offset(LOC_D + me)[] = dh
 
 
 @always_inline
@@ -552,7 +561,7 @@ def _out_init(
     var sv = sv_t.unsafe_bitcast[Float32]()
     var r = _row_tile(wave, it.half)
     comptime for hh in range(2):
-        var f = exp2(sv[unsafe_offset=(2 * LOC_CS + hh) * L + 16 * r + s])
+        var f = exp2(sv.unsafe_offset((2 * LOC_CS + hh) * L + 16 * r + s)[])
         comptime for pt in range(4):
             var acc = Acc(0)
             # h's rows 16 pt.. of the head: the A operand
@@ -743,7 +752,7 @@ def ssd_out_mi355_kernel(params: SsdMi355Params):
     """Persistent: workgroup c takes items c, c + grid, ... Waves 0-1 load,
     2-9 compute."""
     var lds = external_memory[
-        UInt8, address_space=AddressSpace.SHARED, alignment=128
+        UInt8, address_space=AddressSpace.shared, alignment=128
     ]()
     zero_words(lds_at[UInt32](lds, OFF_WORDS), NWORDS)
     var tab = Table(params, 2)
@@ -807,5 +816,10 @@ def ssd_out_mi355(
         resident_workgroups[ssd_out_mi355_kernel](ctx, OUT_LDS),
     )
     ctx.enqueue_function[ssd_out_mi355_kernel](
-        params, grid_dim=grid, block_dim=THREADS, shared_mem_bytes=OUT_LDS
+        params,
+        execution_config=GridBlockLaunchConfig(
+            grid_dim=grid,
+            block_dim=THREADS,
+            shared_mem_bytes=OUT_LDS,
+        ),
     )

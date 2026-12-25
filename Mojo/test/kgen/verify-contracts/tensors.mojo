@@ -307,17 +307,17 @@ def ok_comptime_for_guard[
 
 
 def ok_tensor_pointer(t: TileTensor[mut=False, ...], i: Int) -> Float32
-    requires 0 <= i < t.ptr._extent():
-    var p = t.ptr  # the pointer the clause is about
+    requires 0 <= i < t.unsafe_ptr()._extent():
+    var p = t.unsafe_ptr()  # the pointer the clause is about
     return Float32(p[unsafe_offset=i].cast[DType.float32]())
 
 
 def ok_after_fill(
     c: TileTensor[mut=True, ...], t: TileTensor[mut=False, ...], n: Int
 ) -> Float32
-    requires t.ptr._extent() >= n and c.ptr._extent() >= n:
-    var p = t.ptr
-    var q = c.ptr
+    requires t.unsafe_ptr()._extent() >= n and c.unsafe_ptr()._extent() >= n:
+    var p = t.unsafe_ptr()
+    var q = c.unsafe_ptr()
     var sum: Float32 = 0
     # Writes through the tensor, here and in the loop, reach whatever a
     # pointer leads to: not `p`, `q` and the loop's range, which are never
@@ -337,15 +337,15 @@ def ok_matrix_vector(
     requires (
         Int(a.dim[0]()) < 2147483648
         and Int(a.dim[1]()) < 2147483648
-        and c.ptr._extent() >= Int(a.dim[0]())
-        and a.ptr._extent() >= Int(a.dim[0]()) * Int(a.dim[1]())
-        and b.ptr._extent() >= Int(a.dim[1]())
+        and c.unsafe_ptr()._extent() >= Int(a.dim[0]())
+        and a.unsafe_ptr()._extent() >= Int(a.dim[0]()) * Int(a.dim[1]())
+        and b.unsafe_ptr()._extent() >= Int(a.dim[1]())
     ):
     var M = Int(a.dim[0]())
     var K = Int(a.dim[1]())
-    var c_ptr = c.ptr
-    var a_ptr = a.ptr
-    var b_ptr = b.ptr
+    var c_ptr = c.unsafe_ptr()
+    var a_ptr = a.unsafe_ptr()
+    var b_ptr = b.unsafe_ptr()
     _ = c.fill(0)
     for k in range(K):
         var b_val = b_ptr[unsafe_offset=k].cast[c.dtype]()
@@ -362,7 +362,7 @@ def _at_most(x: Int, lim: Int) -> Int requires 0 <= x <= lim:
 def ok_tensor_of_pointer(p: Pointer[Float32, MutAnyOrigin]) -> Float32
     requires p._extent() >= 12:
     var t = TileTensor(p, row_major[3, 4]())
-    return t.ptr[unsafe_offset=11]  # the pointer it was built from
+    return t.unsafe_ptr()[unsafe_offset=11]  # the pointer it was built from
 
 
 def ok_swizzled[tile_k: Int](lin: Int) -> Int
@@ -555,15 +555,15 @@ def bad_comptime_for_guard[
 
 
 def bad_tensor_pointer(t: TileTensor[mut=False, ...], i: Int) -> Float32:
-    var p = t.ptr  # nothing states its extent
+    var p = t.unsafe_ptr()  # nothing states its extent
     return Float32(p[unsafe_offset=i].cast[DType.float32]())
 
 
 def bad_after_fill(
     c: TileTensor[mut=True, ...], t: TileTensor[mut=False, ...], n: Int
 ) -> Float32
-    requires t.ptr._extent() >= n and c.ptr._extent() >= n:
-    var p = t.ptr
+    requires t.unsafe_ptr()._extent() >= n and c.unsafe_ptr()._extent() >= n:
+    var p = t.unsafe_ptr()
     var sum: Float32 = 0
     _ = c.fill(0)
     for i in range(n):
@@ -577,15 +577,15 @@ def bad_matrix_vector(
     b: TileTensor[mut=False, ...],
 )
     requires (
-        c.ptr._extent() >= Int(a.dim[0]())
-        and a.ptr._extent() >= Int(a.dim[0]()) * Int(a.dim[1]())
-        and b.ptr._extent() >= Int(a.dim[1]())
+        c.unsafe_ptr()._extent() >= Int(a.dim[0]())
+        and a.unsafe_ptr()._extent() >= Int(a.dim[0]()) * Int(a.dim[1]())
+        and b.unsafe_ptr()._extent() >= Int(a.dim[1]())
     ):
     var M = Int(a.dim[0]())
     var K = Int(a.dim[1]())
-    var c_ptr = c.ptr
-    var a_ptr = a.ptr
-    var b_ptr = b.ptr
+    var c_ptr = c.unsafe_ptr()
+    var a_ptr = a.unsafe_ptr()
+    var b_ptr = b.unsafe_ptr()
     _ = c.fill(0)
     for k in range(K):
         var b_val = b_ptr[unsafe_offset=k].cast[c.dtype]()
@@ -598,7 +598,7 @@ def bad_matrix_vector(
 def bad_tensor_of_pointer(p: Pointer[Float32, MutAnyOrigin]) -> Float32
     requires p._extent() >= 12:
     var t = TileTensor(p, row_major[3, 4]())
-    return t.ptr[unsafe_offset=12]
+    return t.unsafe_ptr()[unsafe_offset=12]
 
 
 def bad_flat_rank_alias(t: TileTensor[mut=False, ...]) -> Int:

@@ -95,7 +95,7 @@ def ok_write_through_span() -> Int:
     return l[0] + l[len(l) - 1]
 
 
-def ok_span_from_pointer(p: Pointer[Int, MutUntrackedOrigin]) -> Int:
+def ok_span_from_pointer(p: Pointer[Int, MutUnsafeUntrackedOrigin]) -> Int:
     var s = Span(unsafe_ptr=p, length=2)
     return s[1]
 
@@ -111,7 +111,7 @@ def _imm_length(s: ImmSpan[Int, _]) -> Int ensures result == len(s):
     return len(s)
 
 
-def ok_length_through_imm(s: Span[Int, MutUntrackedOrigin]) -> Int
+def ok_length_through_imm(s: Span[Int, MutUnsafeUntrackedOrigin]) -> Int
     ensures result == len(s):
     return _imm_length(s)  # the implicit cast to an immutable span keeps it
 
@@ -156,7 +156,9 @@ def bad_zero_step() -> Int:
     return vs[::0][0]  # a zero step selects nothing
 
 
-def bad_span_from_pointer_past(p: Pointer[Int, MutUntrackedOrigin]) -> Int:
+def bad_span_from_pointer_past(
+    p: Pointer[Int, MutUnsafeUntrackedOrigin]
+) -> Int:
     var s = Span(unsafe_ptr=p, length=2)
     return s[2]
 

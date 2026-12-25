@@ -82,7 +82,7 @@ def max(
     out result: TileTensor[
         x.dtype,
         x.LayoutType,
-        MutUntrackedOrigin,
+        MutUnsafeUntrackedOrigin,
         Engine=DefaultEngine[element_width=x.element_size],
         address_space=x.address_space,
     ],
@@ -157,7 +157,7 @@ def _reduce_tile_tensor[
     ), "Non-reduction dimensions must match"
 
     comptime for i in range(output_size):
-        var value = SIMD[outp.dtype, outp.element_size].MIN if is_max else SIMD[
+        var value = SIMD[outp.dtype, outp.element_size].min if is_max else SIMD[
             outp.dtype, outp.element_size
         ](0)
         comptime for j in range(reduction_size):
@@ -182,7 +182,7 @@ comptime _TileReductionResult[
 ] = TileTensor[
     dtype,
     type_of(row_major[size * width]()),
-    MutUntrackedOrigin,
+    MutUnsafeUntrackedOrigin,
     address_space=address_space,
 ].VectorizedType[
     width

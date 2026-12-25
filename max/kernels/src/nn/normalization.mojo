@@ -42,6 +42,7 @@ from max.gpu.primitives.grid_controls import (
     PDL,
     PDLLevel,
     pdl_launch_attributes,
+    pdl_launch_config,
 )
 from layout import (
     Coord,
@@ -54,13 +55,11 @@ from layout import (
 )
 from layout.coord import DynamicCoord
 from layout.layout import Layout
-from std.memory import ThinAllocation, dealloc, unsafe_stack_allocation
+from std.memory import ThinAllocation, dealloc
 from std.memory.alloc import Layout as AllocLayout
 from max.runtime.asyncrt import parallelism_level
 from max.runtime.tracing import Trace, TraceLevel, trace_arg
 
-from std.builtin.device_passable import DevicePassable, DeviceTypeEncoder
-from std.reflection import reflect
 from std.utils.coord import ComptimeInt, CoordLike
 from std.utils.static_tuple import StaticTuple
 from std.utils.numerics import get_accum_type, max_finite, min_finite
@@ -83,12 +82,14 @@ static shared memory which is 32k."""
 def block_reduce[
     dtype: DType, max_warps_per_block: Int
 ](val: Scalar[dtype]) -> Scalar[dtype]:
-    var m2_shared = unsafe_stack_allocation[
-        max_warps_per_block, dtype, address_space=.SHARED
-    ]()
-    var m2_broadcast = unsafe_stack_allocation[
-        1, dtype, address_space=.SHARED
-    ]()
+    @__address_space(.shared)
+    var m2_shared_storage = Array[Scalar[dtype], max_warps_per_block](
+        uninitialized=True
+    )
+    var m2_shared = m2_shared_storage.unsafe_ptr()
+    @__address_space(.shared)
+    var m2_broadcast_storage = Array[Scalar[dtype], 1](uninitialized=True)
+    var m2_broadcast = m2_broadcast_storage.unsafe_ptr()
 
     var warp_m2 = warp.sum(val)
 
@@ -96,7 +97,7 @@ def block_reduce[
     var lane_idx = lane_id()
 
     if lane_idx == 0:
-        m2_shared[warp_id] = warp_m2
+        m2_shared.unsafe_offset(warp_id)[] = warp_m2
     barrier()
 
     if warp_id == 0:
@@ -105,16 +106,16 @@ def block_reduce[
         # Only read lanes corresponding to active warps to avoid
         # reading uninitialized shared memory.
         if lane_idx < ufloordiv(block_dim.x, WARP_SIZE):
-            block_m2 = m2_shared[lane_idx]
+            block_m2 = m2_shared.unsafe_offset(lane_idx)[]
 
         # On some GPUs, the warp-level reduction implicitly requires all lanes
         # to participate in the reduction. Otherwise, we would get deadlocks.
         block_m2 = warp.lane_group_sum[num_lanes=max_warps_per_block](block_m2)
 
         if lane_idx == 0:
-            m2_broadcast[0] = block_m2
+            m2_broadcast[] = block_m2
     barrier()
-    return m2_broadcast[0]
+    return m2_broadcast[]
 
 
 @inline(.always)
@@ -124,14 +125,22 @@ def block_reduce_dual_sum[
     Scalar[dtype], Scalar[dtype]
 ]:
     """Combined block reduction for two sums using only 2 barriers."""
-    var shared0 = unsafe_stack_allocation[
-        max_warps_per_block, dtype, address_space=.SHARED
-    ]()
-    var shared1 = unsafe_stack_allocation[
-        max_warps_per_block, dtype, address_space=.SHARED
-    ]()
-    var broadcast0 = unsafe_stack_allocation[1, dtype, address_space=.SHARED]()
-    var broadcast1 = unsafe_stack_allocation[1, dtype, address_space=.SHARED]()
+    @__address_space(.shared)
+    var shared0_storage = Array[Scalar[dtype], max_warps_per_block](
+        uninitialized=True
+    )
+    var shared0 = shared0_storage.unsafe_ptr()
+    @__address_space(.shared)
+    var shared1_storage = Array[Scalar[dtype], max_warps_per_block](
+        uninitialized=True
+    )
+    var shared1 = shared1_storage.unsafe_ptr()
+    @__address_space(.shared)
+    var broadcast0_storage = Array[Scalar[dtype], 1](uninitialized=True)
+    var broadcast0 = broadcast0_storage.unsafe_ptr()
+    @__address_space(.shared)
+    var broadcast1_storage = Array[Scalar[dtype], 1](uninitialized=True)
+    var broadcast1 = broadcast1_storage.unsafe_ptr()
 
     var warp_sum0 = warp.sum(val0)
     var warp_sum1 = warp.sum(val1)
@@ -140,8 +149,8 @@ def block_reduce_dual_sum[
     var lane_idx = lane_id()
 
     if lane_idx == 0:
-        shared0[warp_id] = warp_sum0
-        shared1[warp_id] = warp_sum1
+        shared0.unsafe_offset(warp_id)[] = warp_sum0
+        shared1.unsafe_offset(warp_id)[] = warp_sum1
     barrier()
 
     if warp_id == 0:
@@ -149,8 +158,8 @@ def block_reduce_dual_sum[
         var block_sum1 = Scalar[dtype](0)
 
         if lane_idx < ufloordiv(block_dim.x, WARP_SIZE):
-            block_sum0 = shared0[lane_idx]
-            block_sum1 = shared1[lane_idx]
+            block_sum0 = shared0.unsafe_offset(lane_idx)[]
+            block_sum1 = shared1.unsafe_offset(lane_idx)[]
 
         block_sum0 = warp.lane_group_sum[num_lanes=max_warps_per_block](
             block_sum0
@@ -160,10 +169,10 @@ def block_reduce_dual_sum[
         )
 
         if lane_idx == 0:
-            broadcast0[0] = block_sum0
-            broadcast1[0] = block_sum1
+            broadcast0[] = block_sum0
+            broadcast1[] = block_sum1
     barrier()
-    return (broadcast0[0], broadcast1[0])
+    return (broadcast0[], broadcast1[])
 
 
 # using numerically stable Welford online algorithm to compute single pass mean and variance
@@ -235,24 +244,28 @@ def welford_block_all_reduce[
     mut res_m2: Scalar[dtype],
     mut res_count: Scalar[dtype],
 ):
-    var mean_shared = unsafe_stack_allocation[
-        WARP_SIZE, dtype, address_space=.SHARED
-    ]()
-    var m2_shared = unsafe_stack_allocation[
-        WARP_SIZE, dtype, address_space=.SHARED
-    ]()
-    var count_shared = unsafe_stack_allocation[
-        WARP_SIZE, dtype, address_space=.SHARED
-    ]()
-    var mean_broadcast = unsafe_stack_allocation[
-        1, dtype, address_space=.SHARED
-    ]()
-    var m2_broadcast = unsafe_stack_allocation[
-        1, dtype, address_space=.SHARED
-    ]()
-    var count_broadcast = unsafe_stack_allocation[
-        1, dtype, address_space=.SHARED
-    ]()
+    @__address_space(.shared)
+    var mean_shared_storage = Array[Scalar[dtype], WARP_SIZE](
+        uninitialized=True
+    )
+    var mean_shared = mean_shared_storage.unsafe_ptr()
+    @__address_space(.shared)
+    var m2_shared_storage = Array[Scalar[dtype], WARP_SIZE](uninitialized=True)
+    var m2_shared = m2_shared_storage.unsafe_ptr()
+    @__address_space(.shared)
+    var count_shared_storage = Array[Scalar[dtype], WARP_SIZE](
+        uninitialized=True
+    )
+    var count_shared = count_shared_storage.unsafe_ptr()
+    @__address_space(.shared)
+    var mean_broadcast_storage = Array[Scalar[dtype], 1](uninitialized=True)
+    var mean_broadcast = mean_broadcast_storage.unsafe_ptr()
+    @__address_space(.shared)
+    var m2_broadcast_storage = Array[Scalar[dtype], 1](uninitialized=True)
+    var m2_broadcast = m2_broadcast_storage.unsafe_ptr()
+    @__address_space(.shared)
+    var count_broadcast_storage = Array[Scalar[dtype], 1](uninitialized=True)
+    var count_broadcast = count_broadcast_storage.unsafe_ptr()
 
     var warp_idx = warp_id()
     var lane_idx = lane_id()
@@ -265,16 +278,16 @@ def welford_block_all_reduce[
     barrier()
 
     if lane_idx == 0:
-        mean_shared[warp_idx] = warp_mean
-        m2_shared[warp_idx] = warp_m2
-        count_shared[warp_idx] = warp_count
+        mean_shared.unsafe_offset(warp_idx)[] = warp_mean
+        m2_shared.unsafe_offset(warp_idx)[] = warp_m2
+        count_shared.unsafe_offset(warp_idx)[] = warp_count
     barrier()
 
     if warp_idx == 0:
         if thread_idx.x < ufloordiv(block_dim.x, WARP_SIZE):
-            warp_mean = mean_shared[lane_idx]
-            warp_m2 = m2_shared[lane_idx]
-            warp_count = count_shared[lane_idx]
+            warp_mean = mean_shared.unsafe_offset(lane_idx)[]
+            warp_m2 = m2_shared.unsafe_offset(lane_idx)[]
+            warp_count = count_shared.unsafe_offset(lane_idx)[]
         else:
             warp_mean = Scalar[dtype](0)
             warp_m2 = Scalar[dtype](0)
@@ -287,16 +300,16 @@ def welford_block_all_reduce[
             warp_mean, warp_m2, warp_count, block_mean, block_m2, block_count
         )
         if lane_idx == 0:
-            mean_broadcast[0] = block_mean
-            m2_broadcast[0] = block_m2
-            count_broadcast[0] = block_count
+            mean_broadcast[] = block_mean
+            m2_broadcast[] = block_m2
+            count_broadcast[] = block_count
 
     barrier()
 
     welford_combine(
-        mean_broadcast[0],
-        m2_broadcast[0],
-        count_broadcast[0],
+        mean_broadcast[],
+        m2_broadcast[],
+        count_broadcast[],
         res_mean,
         res_m2,
         res_count,
@@ -568,46 +581,6 @@ def rms_norm_gpu_warp_per_row[
                     col += stride
 
 
-# The warp-tiling kernel wants the row geometry as a typed `Coord` — its
-# `ComptimeInt` dims are what strength-reduce the per-thread row translation —
-# but it takes the shape as an explicit kernel argument, and a *bare* `Coord`
-# argument corrupts the launch: the param pack lowers to one scalar device
-# `.param` per dynamic leaf while the host packs the whole coord as a single
-# aggregate slot, and that arity mismatch makes the driver read undefined
-# parameter slots (MOCO-4307). Nesting the coord in a `DevicePassable` struct
-# keeps both sides at one aggregate slot, which is how `TileTensor` already
-# carries its `Layout`'s coords to a kernel;
-# `max/mojo/test/gpu/host/test_coord_device_launch.mojo` covers this path.
-#
-# `num_cols` rides along deliberately: a *single*-field struct is transparently
-# unwrapped to its field, which puts the bare param pack straight back on the
-# kernel boundary and reintroduces the mismatch. Two fields keep the struct a
-# struct, and the kernel needs both values anyway.
-# TODO(MOCO-4307): Remove this type and use a regular Coord
-@fieldwise_init
-struct _RowSpec[element_types: TypeList[Trait=CoordLike, ...]](
-    DevicePassable, ImplicitlyCopyable, TrivialRegisterPassable
-):
-    var shape: Coord[*Self.element_types]
-    var num_cols: Int32
-
-    comptime device_type = Self
-
-    def _to_device_type(
-        self, mut encoder: Some[DeviceTypeEncoder], target: MutOpaquePointer[_]
-    ):
-        comptime assert (
-            reflect[Self].field_count() >= 2
-        ), "_RowSpec must keep >= 2 fields or it is unwrapped to a bare Coord"
-        encoder.encode_fields[Self](self, target)
-
-    @staticmethod
-    def get_type_name() -> String:
-        return String(
-            "_RowSpec[", Coord[*Self.element_types].get_type_name(), "]"
-        )
-
-
 # SM100 (B200) primary target; portable (only uses `block_reduce`, warp
 # shuffle, and a per-thread grid-stride column loop — no arch intrinsics).
 #
@@ -658,7 +631,8 @@ def rms_norm_gpu_warp_tiling[
     multiply_before_cast: Bool,
     pdl_level: PDLLevel = PDLLevel.ON,
 ](
-    row_spec: _RowSpec[shape_types],
+    shape: Coord[*shape_types],
+    num_cols: Int32,
     gamma: TileTensor[dtype, LayoutType, origin, Engine=Engine],
     input_fn: InputFnType,
     output_fn: OutputFnType,
@@ -666,7 +640,7 @@ def rms_norm_gpu_warp_tiling[
     comptime assert (
         shape_types.length == rank
     ), "shape_types.length must be the same as rank"
-    var _num_cols = Int(row_spec.num_cols)
+    var _num_cols = Int(num_cols)
     comptime assert gamma.flat_rank == 1, "gamma must have rank 1"
     comptime assert gamma.flat_rank >= 1
 
@@ -681,7 +655,7 @@ def rms_norm_gpu_warp_tiling[
     var bdim = block_dim.x
 
     # Hoist the rank-N row translation ONCE; reuse the base for load and store.
-    var base = _get_start_indices_of_nth_subvolume_static(row, row_spec.shape)
+    var base = _get_start_indices_of_nth_subvolume_static(row, shape)
 
     # Per-chunk register-cached input (in accum precision) and gamma weights,
     # carried across the reduction so the normalize pass needs no re-read.
@@ -698,20 +672,16 @@ def rms_norm_gpu_warp_tiling[
         comptime for c in range(chunks_per_thread):
             var col = (c * bdim + tid) * simd_width
             comptime if exact_fit:
-                base[rank - 1] = col
-                vec_data[c] = input_fn[simd_width](Coord(base)).cast[
-                    accum_type
-                ]()
+                base.replace_dynamic[rank - 1](col)
+                vec_data[c] = input_fn[simd_width](base).cast[accum_type]()
                 gamma_val[c] = gamma.load[width=simd_width, alignment=align](
                     (col,)
                 )
                 thread_m2 += (vec_data[c] ** 2).reduce_add()
             else:
                 if col < _num_cols:
-                    base[rank - 1] = col
-                    vec_data[c] = input_fn[simd_width](Coord(base)).cast[
-                        accum_type
-                    ]()
+                    base.replace_dynamic[rank - 1](col)
+                    vec_data[c] = input_fn[simd_width](base).cast[accum_type]()
                     gamma_val[c] = gamma.load[
                         width=simd_width, alignment=align
                     ]((col,))
@@ -721,7 +691,7 @@ def rms_norm_gpu_warp_tiling[
             thread_m2
         )
         var norm_factor = rsqrt(
-            (row_m2 / row_spec.num_cols.cast[accum_type]()) + eps_accum
+            (row_m2 / num_cols.cast[accum_type]()) + eps_accum
         )
 
         comptime for c in range(chunks_per_thread):
@@ -742,12 +712,12 @@ def rms_norm_gpu_warp_tiling[
                     )
 
             comptime if exact_fit:
-                base[rank - 1] = col
-                output_fn[simd_width, align](Coord(base), _normalize())
+                base.replace_dynamic[rank - 1](col)
+                output_fn[simd_width, align](base, _normalize())
             else:
                 if col < _num_cols:
-                    base[rank - 1] = col
-                    output_fn[simd_width, align](Coord(base), _normalize())
+                    base.replace_dynamic[rank - 1](col)
+                    output_fn[simd_width, align](base, _normalize())
 
 
 @inline(.always)
@@ -867,10 +837,6 @@ def rms_norm_gpu_block[
         )
 
 
-# `input_fn` and `output_fn` run on the device, so they must copy (`{var}`)
-# what they capture. Callers may norm in place, with both callbacks capturing
-# the same buffer: every element is read before the thread reading it writes it.
-@__unsafe_nested_origins_read_only
 def rms_norm_gpu[
     dtype: DType,
     InputFnType: ImplicitlyCopyable
@@ -923,44 +889,30 @@ def rms_norm_gpu[
     # runtime leaf, so this path is behavior-identical to the pre-migration
     # `_get_start_indices_of_nth_subvolume` form for non-static shapes.
     #
-    # The wrappers copy-capture (`{var}`) `shape_layout` and the callbacks:
-    # they reach the GPU kernels by value through `host_args`, and a captured
-    # *local* `var` held by reference would be a host-stack pointer on device.
+    # The wrappers copy-capture (`{var}`) `shape` and the callbacks: they
+    # reach the GPU kernels by value through `host_args`, and a captured
+    # argument held by reference would be a host-stack pointer on device.
     # Without the copy the rank-N divmod reads garbage outer dims on device
     # (rank-2 is unaffected since its outer translation is trivial; rank>=3
     # produces wrong results / launch failures).
-    #
-    # The carrier is a `Layout`, not the `Coord` itself: a captured `Coord`
-    # lowers to one scalar device `.param` per dynamic leaf while the host packs
-    # it as a single capture slot, and that arity mismatch corrupts the launch
-    # (MOCO-4307). A `row_major` `Layout` is the one carrier that keeps the
-    # capture a single aggregate `.param`, so the typed `Coord` — static dims
-    # and all — arrives intact via `shape_coord()`.
-    var shape_layout = row_major(shape)
 
     @inline(.always)
     def output_fn_2d[
         simd_width: SIMDLength, alignment: Int
     ](row: Int, col: Int, val: SIMD[dtype, simd_width]) {
-        var shape_layout, var output_fn
+        var shape, var output_fn
     } -> None:
-        var indices = _get_start_indices_of_nth_subvolume_static(
-            row, shape_layout.shape_coord()
-        )
-        indices[rank - 1] = col
-        output_fn[simd_width, alignment](Coord(indices), val)
+        var indices = _get_start_indices_of_nth_subvolume_static(row, shape)
+        indices.replace_dynamic[rank - 1](col)
+        output_fn[simd_width, alignment](indices, val)
 
     @inline(.always)
     def input_fn_2d[
         simd_width: Int
-    ](row: Int, col: Int) {var shape_layout, var input_fn} -> SIMD[
-        dtype, simd_width
-    ]:
-        var indices = _get_start_indices_of_nth_subvolume_static(
-            row, shape_layout.shape_coord()
-        )
-        indices[rank - 1] = col
-        return input_fn[simd_width](Coord(indices))
+    ](row: Int, col: Int) {var shape, var input_fn} -> SIMD[dtype, simd_width]:
+        var indices = _get_start_indices_of_nth_subvolume_static(row, shape)
+        indices.replace_dynamic[rank - 1](col)
+        return input_fn[simd_width](indices)
 
     comptime simd_width = simd_width_of[dtype, target=ctx.target]()
     comptime warp_size = ctx.default_device_info.warp_size
@@ -1063,7 +1015,7 @@ def rms_norm_gpu[
                 origin=gamma.origin,
                 Engine=gamma.Engine,
                 rank=rank,
-                shape_types=type_of(shape).element_types,
+                shape_types=type_of(shape).Ts,
                 eff_simd,
                 max_warps_per_block,
                 chunks,
@@ -1076,12 +1028,15 @@ def rms_norm_gpu[
                 pdl_level=pdl_level,
             ]
             ctx.enqueue_function[kernel](
-                _RowSpec[type_of(shape).element_types](shape, Int32(cols)),
+                shape,
+                Int32(cols),
                 gamma,
+                execution_config=pdl_launch_config(
+                    grid_dim=rows,
+                    block_dim=threads_per_block,
+                    pdl_level=pdl_level,
+                ),
                 host_args=(input_fn, output_fn),
-                grid_dim=rows,
-                block_dim=threads_per_block,
-                attributes=pdl_launch_attributes(pdl_level),
             )
 
         if exact:
@@ -1120,10 +1075,12 @@ def rms_norm_gpu[
                 gamma,
                 Int32(rows),
                 Int32(cols),
+                execution_config=pdl_launch_config(
+                    grid_dim=grid_dim,
+                    block_dim=block_dim,
+                    pdl_level=pdl_level,
+                ),
                 host_args=(input_fn_2d, output_fn_2d),
-                grid_dim=grid_dim,
-                block_dim=block_dim,
-                attributes=pdl_launch_attributes(pdl_level),
             )
         elif (
             cols >= 128
@@ -1170,10 +1127,12 @@ def rms_norm_gpu[
                             gamma,
                             Int32(rows),
                             Int32(cols),
+                            execution_config=pdl_launch_config(
+                                grid_dim=grid_dim,
+                                block_dim=block_dim,
+                                pdl_level=pdl_level,
+                            ),
                             host_args=(input_fn_2d, output_fn_2d),
-                            grid_dim=grid_dim,
-                            block_dim=block_dim,
-                            attributes=pdl_launch_attributes(pdl_level),
                         )
             else:
                 comptime kernel = rms_norm_gpu_warp_per_row[
@@ -1196,10 +1155,12 @@ def rms_norm_gpu[
                     gamma,
                     Int32(rows),
                     Int32(cols),
+                    execution_config=pdl_launch_config(
+                        grid_dim=grid_dim,
+                        block_dim=block_dim,
+                        pdl_level=pdl_level,
+                    ),
                     host_args=(input_fn_2d, output_fn_2d),
-                    grid_dim=grid_dim,
-                    block_dim=block_dim,
-                    attributes=pdl_launch_attributes(pdl_level),
                 )
         elif cols <= (warp_size * simd_width * max_warps_per_block):
             # CDNA4 (MI355X): when there are enough rows to keep the GPU busy,
@@ -1212,7 +1173,18 @@ def rms_norm_gpu[
             comptime sw_wide = simd_width * 2
             comptime widen_ok = sm_version == "CDNA4"
             var enough_rows = select_rows >= 8 * sm_count
-            if widen_ok and enough_rows and cols % sw_wide == 0:
+            if (
+                sm_version == "sm_107a"
+                and enough_rows
+                and _wt_exact[simd_width, 4]()
+                and _wt_exact[simd_width, 5]()
+            ):
+                # Where both four- and five-chunk exact tilings fit (e.g.
+                # hidden 5120), five chunks put the row in four warps instead
+                # of five, reducing the block barrier's participants and
+                # allowing more resident blocks per SM.
+                _launch_warp_tiling[simd_width, 5]()
+            elif widen_ok and enough_rows and cols % sw_wide == 0:
                 _launch_warp_tiling[sw_wide, 1]()
             elif not enough_rows_to_chunk:
                 _launch_warp_tiling[simd_width, 1]()
@@ -1256,10 +1228,12 @@ def rms_norm_gpu[
             ctx.enqueue_function[kernel](
                 gamma,
                 Int32(cols),
+                execution_config=pdl_launch_config(
+                    grid_dim=grid_dim,
+                    block_dim=block_dim,
+                    pdl_level=pdl_level,
+                ),
                 host_args=(input_fn_2d, output_fn_2d),
-                grid_dim=grid_dim,
-                block_dim=block_dim,
-                attributes=pdl_launch_attributes(pdl_level),
             )
     else:
         comptime kernel = rms_norm_gpu_block[
@@ -1279,10 +1253,12 @@ def rms_norm_gpu[
         ctx.enqueue_function[kernel](
             gamma,
             Int32(cols),
+            execution_config=pdl_launch_config(
+                grid_dim=grid_dim,
+                block_dim=block_dim,
+                pdl_level=pdl_level,
+            ),
             host_args=(input_fn_2d, output_fn_2d),
-            grid_dim=grid_dim,
-            block_dim=block_dim,
-            attributes=pdl_launch_attributes(pdl_level),
         )
 
 
@@ -1410,8 +1386,8 @@ def rms_norm_cpu[
             var indices = _get_start_indices_of_nth_subvolume_static(
                 row_idx + row, shape
             )
-            indices[rank - 1] = col
-            output_fn[simd_width, alignment](Coord(indices), val)
+            indices.replace_dynamic[rank - 1](col)
+            output_fn[simd_width, alignment](indices, val)
 
         @inline(.always)
         def input_fn_2d[
@@ -1421,8 +1397,8 @@ def rms_norm_cpu[
             var indices = _get_start_indices_of_nth_subvolume_static(
                 row_idx + row, shape
             )
-            indices[rank - 1] = col
-            return input_fn[simd_width](Coord(indices))
+            indices.replace_dynamic[rank - 1](col)
+            return input_fn[simd_width](indices)
 
         rms_norm_cpu[
             epsilon=epsilon,
@@ -1454,9 +1430,6 @@ def _rms_norm_input_alignment[
         return align_of[SIMD[dtype, width]]()
 
 
-# The KV cache norms run in place: `input_0_fn` and `output_fn` may capture
-# the same cache. Every element is read before the thread reading it writes it.
-@__unsafe_nested_origins_read_only
 @inline(.always)
 def _rms_norm_impl[
     dtype: DType,
@@ -1749,9 +1722,11 @@ def apply_qk_rms_norm_gpu[
             epsilon,
             Int32(q_cols),
             Int32(k_cols),
-            grid_dim=grid_dim,
-            block_dim=block_dim,
-            attributes=pdl_launch_attributes(pdl_level),
+            execution_config=pdl_launch_config(
+                grid_dim=grid_dim,
+                block_dim=block_dim,
+                pdl_level=pdl_level,
+            ),
         )
     else:
         # General N (incl. non-multiple of vector width): scalar loads/stores.
@@ -1801,9 +1776,11 @@ def apply_qk_rms_norm_gpu[
             epsilon,
             Int32(q_cols),
             Int32(k_cols),
-            grid_dim=grid_dim,
-            block_dim=block_dim,
-            attributes=pdl_launch_attributes(pdl_level),
+            execution_config=pdl_launch_config(
+                grid_dim=grid_dim,
+                block_dim=block_dim,
+                pdl_level=pdl_level,
+            ),
         )
 
 
@@ -1980,8 +1957,8 @@ def group_norm_reshape[
     out result: TileTensor[
         dtype,
         Layout[
-            shape_types=DynamicCoord[.int64, 2].element_types,
-            stride_types=DynamicCoord[.int64, 2].element_types,
+            shape_types=DynamicCoord[.int64, 2].Ts,
+            stride_types=DynamicCoord[.int64, 2].Ts,
         ],
         buf.origin,
         address_space=buf.address_space,
@@ -2002,7 +1979,7 @@ def group_norm_reshape[
     # storage: the group dim strides by one, the row dim by a whole group.
     comptime Shape2D = DynamicCoord[.int64, 2]
     result = {
-        buf.ptr,
+        buf.unsafe_ptr(),
         Layout(
             Shape2D(Int64(prod_all_but_group_dim), Int64(group_size)),
             Shape2D(Int64(group_size), Int64(1)),
@@ -2568,10 +2545,12 @@ def group_norm_gpu[
                 Int32(num_groups),
                 Int32(channels_per_group),
                 Int32(spatial),
+                execution_config=pdl_launch_config(
+                    grid_dim=grid_dim,
+                    block_dim=block_dim,
+                    pdl_level=PDLLevel.ON,
+                ),
                 host_args=(input_fn_2d, gamma_fn, beta_fn),
-                grid_dim=grid_dim,
-                block_dim=block_dim,
-                attributes=pdl_launch_attributes(PDLLevel.ON),
             )
         else:
             # Use multi-block reduction when the grid is too small for
@@ -2635,10 +2614,12 @@ def group_norm_gpu[
                     stats,
                     Int32(num_splits),
                     Int32(group_size),
+                    execution_config=pdl_launch_config(
+                        grid_dim=mb_grid_dim,
+                        block_dim=mb_block_dim,
+                        pdl_level=PDLLevel.ON,
+                    ),
                     host_args=(input_fn_2d,),
-                    grid_dim=mb_grid_dim,
-                    block_dim=mb_block_dim,
-                    attributes=pdl_launch_attributes(PDLLevel.ON),
                 )
 
                 # Kernel 2: reduce stats and normalize each chunk.
@@ -2662,10 +2643,12 @@ def group_norm_gpu[
                     Int32(spatial),
                     Int32(num_splits),
                     Int32(group_size),
+                    execution_config=pdl_launch_config(
+                        grid_dim=mb_grid_dim,
+                        block_dim=mb_block_dim,
+                        pdl_level=PDLLevel.ON,
+                    ),
                     host_args=(input_fn_2d, gamma_fn, beta_fn),
-                    grid_dim=mb_grid_dim,
-                    block_dim=mb_block_dim,
-                    attributes=pdl_launch_attributes(PDLLevel.ON),
                 )
 
                 _ = stats_buf^
@@ -2685,10 +2668,12 @@ def group_norm_gpu[
                     Int32(num_groups),
                     Int32(channels_per_group),
                     Int32(spatial),
+                    execution_config=pdl_launch_config(
+                        grid_dim=grid_dim,
+                        block_dim=block_dim,
+                        pdl_level=PDLLevel.ON,
+                    ),
                     host_args=(input_fn_2d, gamma_fn, beta_fn),
-                    grid_dim=grid_dim,
-                    block_dim=block_dim,
-                    attributes=pdl_launch_attributes(PDLLevel.ON),
                 )
     else:
         comptime kernel = group_norm_gpu_block[
@@ -2706,10 +2691,12 @@ def group_norm_gpu[
             Int32(num_groups),
             Int32(channels_per_group),
             Int32(spatial),
+            execution_config=pdl_launch_config(
+                grid_dim=grid_dim,
+                block_dim=block_dim,
+                pdl_level=PDLLevel.ON,
+            ),
             host_args=(input_fn_2d, gamma_fn, beta_fn),
-            grid_dim=grid_dim,
-            block_dim=block_dim,
-            attributes=pdl_launch_attributes(PDLLevel.ON),
         )
 
 
@@ -3139,8 +3126,8 @@ def rms_norm_quantize_dynamic_scaled_fp8[
     `output` is `[rows, num_cols]` FP8 and `scales` is
     `[num_cols // group_size, rows]` (row `r`'s scale for column group `g`
     at `scales[g, r]`; a padded trailing scale column is left untouched).
-    Per-token scales (`group_size == num_cols`) stay on
-    `rms_norm_fused_quantize_dynamic_scaled_fp8`.
+    Per-token scales (`group_size == num_cols`) take the graph compiler's
+    generated kernel instead.
     """
     comptime assert output.rank == 2, "expected rank-2 output"
     comptime assert scales.rank == 2, "expected rank-2 scales"
@@ -3193,14 +3180,14 @@ def rms_norm_quantize_dynamic_scaled_fp8[
             multiply_before_cast=multiply_before_cast,
         ](
             input_fn,
-            output.address_space_cast[.GENERIC](),
-            scales.address_space_cast[.GENERIC](),
-            gamma.address_space_cast[.GENERIC](),
+            output.address_space_cast[.generic](),
+            scales.address_space_cast[.generic](),
+            gamma.address_space_cast[.generic](),
             epsilon,
             weight_offset,
             scale_ub.cast[scales_dtype](),
         )
-        ctx.enqueue_function(
+        ctx.enqueue_closure(
             kernel,
             grid_dim=(num_rows, 1, 1),
             block_dim=num_threads,

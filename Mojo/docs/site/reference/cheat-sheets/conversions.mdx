@@ -106,7 +106,7 @@ s.as_bytes(), s.codepoints(), s.graphemes()
 
 A same-width conversion between signed and unsigned keeps the bits exactly.
 Only the interpretation changes. For example, `UInt(Int(-1))` is
-`UInt.MAX`, the machine-width unsigned maximum.
+`UInt.max`, the machine-width unsigned maximum.
 
 ```mojo
 # convert a value, scalar, or vector with `.cast()`
@@ -134,7 +134,7 @@ Float64(f32) + f64 # widen one side to match
 - Using `.cast()` converts between dtypes, including `Int` and `Float64`
 - Integer casts wrap with two's complement
 - `Int` and `UInt` share their machine-dependent width: converting
-  `Int(-1)` produces `UInt.MAX`
+  `Int(-1)` produces `UInt.max`
 - Float to integer truncates toward zero
 
 ```mojo
@@ -223,8 +223,8 @@ a.copy() # explicit; no implicit copy
 
 ```mojo
 a[i] # ref; a constant index is checked at compile time
-a.unsafe_ptr() # -> Pointer[T] to inline, contiguous storage
-a.unsafe_ptr().unsafe_bitcast[NoneType]() # type-erased, for C void *
+a.ptr() # -> Pointer[T] to inline, contiguous storage
+a.ptr().unsafe_bitcast[NoneType]() # type-erased, for C void *
 ```
 
 Elements sit inline and back to back, like a C array, with no heap.
@@ -263,8 +263,8 @@ list.unsafe_take_allocation() # hand off the buffer as an Allocation[T]
 |--------------|----------------------------------------------------------------------------------------|---------------------------|
 | Array → List | `List(a)`                                                                              | copies                    |
 | List → Array | `l.unsafe_ptr()`<br/>&nbsp;&nbsp;&nbsp;&nbsp;`.unsafe_bitcast[Array[T, N]]()[].copy()` | `T: Copyable`             |
-| Array → SIMD | `a.unsafe_ptr()`<br/>&nbsp;&nbsp;&nbsp;&nbsp;`.unsafe_load[width=N]()`                 | numeric, `N` a power of 2 |
-| SIMD → Array | `a.unsafe_ptr()`<br/>&nbsp;&nbsp;&nbsp;&nbsp;`.unsafe_store(v)`                        | into an existing `Array`  |
+| Array → SIMD | `a.ptr()`<br/>&nbsp;&nbsp;&nbsp;&nbsp;`.unsafe_load[width=N]()`                        | numeric, `N` a power of 2 |
+| SIMD → Array | `a.ptr()`<br/>&nbsp;&nbsp;&nbsp;&nbsp;`.unsafe_store(v)`                               | into an existing `Array`  |
 | List → SIMD  | `l.unsafe_ptr()`<br/>&nbsp;&nbsp;&nbsp;&nbsp;`.unsafe_load[width=N]()`                 | numeric, `N` a power of 2 |
 | SIMD → List  | `l.unsafe_ptr()`<br/>&nbsp;&nbsp;&nbsp;&nbsp;`.unsafe_store(v)`                        | needs `len(l) >= N`       |
 
@@ -324,13 +324,13 @@ o.or_else(default) # value, or default
 <Panel title="Pointer[T]" summary="to backing buffer" table="zebra">
 
 Use `unsafe_ptr()` to access: `List`, `String`,
-`StringSpan`, `Array`, and `Span`.
+`StringSpan`, `Array`, and `Span`. For `Array`, where the compile-time
+length is greater than 0, you can use `ptr()`.
 
 <Intro>access through a pointer</Intro>
 
 ```mojo
 buf.unsafe_ptr() # -> Pointer[T]
-p[unsafe_offset=i] # deref one element
 p.unsafe_offset(i)[] # pointer arithmetic, then deref
 p.unsafe_load[width=N]() # read N lanes -> SIMD[T, N]
 ```

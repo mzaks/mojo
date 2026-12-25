@@ -168,6 +168,10 @@ struct OffloadInfo {
     /// used to name the GPU ASM output file when --emit=asm is requested.
     /// Not set when the source name could not be determined.
     std::optional<StringAttr> sourceName;
+    /// The location of the `kgen.compile_offload` op that requested this
+    /// kernel, wrapped in the host call sites of one call path that reached
+    /// it. Null when not recorded.
+    mlir::LocationAttr launchLoc;
   };
 
   struct Group {
@@ -399,6 +403,12 @@ struct LowerToLLVMOptions
       *this, "global-dtor-fn-name",
       llvm::cl::desc("The name of the global deinit function in JIT mode"),
       llvm::cl::init("kgenGlobalDtor")};
+
+  Option<bool> inlinePrecompiledMLIR{
+      *this, "inline-precompiled-mlir",
+      llvm::cl::desc("Inline precompiled MLIR conversion snippets in place "
+                     "instead of emitting a call to them."),
+      llvm::cl::init(true)};
 };
 
 /// Register the lower to LLVM pipeline.

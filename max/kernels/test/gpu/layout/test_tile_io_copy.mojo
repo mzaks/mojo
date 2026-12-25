@@ -87,7 +87,7 @@ def dram_to_sram_to_dram_kernel[
 
     var src = TileTensor(src_ptr, row_major[_N, _N]())
     var dst = TileTensor(dst_ptr, row_major[_N, _N]())
-    var smem = stack_allocation[dtype=DType.float32, address_space=.SHARED](
+    var smem = stack_allocation[dtype=DType.float32, address_space=.shared](
         row_major[_N, _N]()
     )
 
@@ -110,7 +110,7 @@ def dram_to_local_to_dram_kernel[
 
     var src = TileTensor(src_ptr, row_major[_N, _N]())
     var dst = TileTensor(dst_ptr, row_major[_N, _N]())
-    var local = stack_allocation[dtype=DType.float32, address_space=.LOCAL](
+    var local = stack_allocation[dtype=DType.float32, address_space=.local](
         row_major[2, 2]()
     )
 
@@ -134,13 +134,13 @@ def sram_local_sram_kernel[
     var src = TileTensor(src_ptr, row_major[_N, _N]())
     var dst = TileTensor(dst_ptr, row_major[_N, _N]())
 
-    var smem_in = stack_allocation[dtype=DType.float32, address_space=.SHARED](
+    var smem_in = stack_allocation[dtype=DType.float32, address_space=.shared](
         row_major[_N, _N]()
     )
-    var smem_out = stack_allocation[dtype=DType.float32, address_space=.SHARED](
+    var smem_out = stack_allocation[dtype=DType.float32, address_space=.shared](
         row_major[_N, _N]()
     )
-    var local = stack_allocation[dtype=DType.float32, address_space=.LOCAL](
+    var local = stack_allocation[dtype=DType.float32, address_space=.local](
         row_major[2, 2]()
     )
 
@@ -170,10 +170,10 @@ def swizzled_local_to_shared_kernel[
     var src = TileTensor(src_ptr, row_major[_N, _N]())
     var dst = TileTensor(dst_ptr, row_major[_N, _N]())
 
-    var smem = stack_allocation[dtype=DType.float32, address_space=.SHARED](
+    var smem = stack_allocation[dtype=DType.float32, address_space=.shared](
         row_major[_N, _N]()
     )
-    var local = stack_allocation[dtype=DType.float32, address_space=.LOCAL](
+    var local = stack_allocation[dtype=DType.float32, address_space=.local](
         row_major[2, 2]()
     )
 
@@ -198,13 +198,15 @@ def swizzled_vectorized_sram_to_dram_kernel[
     comptime swizzle = Swizzle(1, 2, 3)
 
     var dst = TileTensor(dst_ptr, row_major[_V_ROWS, _V_COLS]())
-    var smem = stack_allocation[dtype=DType.float32, address_space=.SHARED](
+    var smem = stack_allocation[dtype=DType.float32, address_space=.shared](
         row_major[_V_ROWS, _V_COLS]()
     )
 
     if thread_idx.x == 0:
         for i in range(_V_ROWS * _V_COLS):
-            smem.reshape[_V_ROWS * _V_COLS]()[swizzle(i)] = src_ptr[i]
+            smem.reshape[_V_ROWS * _V_COLS]()[
+                swizzle(i)
+            ] = src_ptr.unsafe_offset(i)[]
     barrier()
     copy_sram_to_dram[thread_layout, swizzle=swizzle](
         dst.vectorize[1, _V_WIDTH](), smem.vectorize[1, _V_WIDTH]()
@@ -228,10 +230,10 @@ def swizzled_vectorized_local_to_shared_kernel[
     comptime swizzle = Swizzle(1, 2, 3)
     comptime threads_per_row = _V_COLS // _V_WIDTH
 
-    var smem = stack_allocation[dtype=DType.float32, address_space=.SHARED](
+    var smem = stack_allocation[dtype=DType.float32, address_space=.shared](
         row_major[_V_ROWS, _V_COLS]()
     )
-    var local = stack_allocation[dtype=DType.float32, address_space=.LOCAL](
+    var local = stack_allocation[dtype=DType.float32, address_space=.local](
         row_major[1, _V_WIDTH]()
     )
 
@@ -244,7 +246,7 @@ def swizzled_vectorized_local_to_shared_kernel[
     var row = thread_idx.x // threads_per_row
     var col = (thread_idx.x % threads_per_row) * _V_WIDTH
     for j in range(_V_WIDTH):
-        local[0, j] = src_ptr[row * _V_COLS + col + j]
+        local[0, j] = src_ptr.unsafe_offset(row * _V_COLS + col + j)[]
     copy_local_to_shared[thread_layout, swizzle=swizzle](
         smem.vectorize[1, _V_WIDTH](), local.vectorize[1, _V_WIDTH]()
     )
@@ -252,7 +254,9 @@ def swizzled_vectorized_local_to_shared_kernel[
 
     if thread_idx.x == 0:
         for i in range(_V_ROWS * _V_COLS):
-            dst_ptr[i] = smem.reshape[_V_ROWS * _V_COLS]()[swizzle(i)]
+            dst_ptr.unsafe_offset(i)[] = smem.reshape[_V_ROWS * _V_COLS]()[
+                swizzle(i)
+            ]
 
 
 def async_dram_to_sram_to_dram_kernel[
@@ -272,7 +276,7 @@ def async_dram_to_sram_to_dram_kernel[
 
     var src = TileTensor(src_ptr, row_major[_N, _N]())
     var dst = TileTensor(dst_ptr, row_major[_N, _N]())
-    var smem = stack_allocation[dtype=DType.float32, address_space=.SHARED](
+    var smem = stack_allocation[dtype=DType.float32, address_space=.shared](
         row_major[_N, _N]()
     )
 
@@ -380,7 +384,7 @@ def _bounded_local_to_dram_kernel[
     var worker = thread_idx.x
     var warp = worker // 32
     var lane = worker % 32
-    var owner = stack_allocation[.float32, address_space=.LOCAL, alignment=16](
+    var owner = stack_allocation[.float32, address_space=.local, alignment=16](
         row_major[ROWS + 2]()
     )
     owner[0] = Float32(-7001)
@@ -402,7 +406,7 @@ def _bounded_local_to_dram_kernel[
         valid_rows,
     )
     comptime for i in range(ROWS + 2):
-        after_ptr[worker * (ROWS + 2) + i] = owner[i]
+        after_ptr.unsafe_offset(worker * (ROWS + 2) + i)[] = owner[i]
 
 
 def _check_bounded_local_to_dram[

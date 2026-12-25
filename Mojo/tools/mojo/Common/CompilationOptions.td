@@ -125,6 +125,9 @@ def elaboration_stats: Flag<["--", "-"], "elaboration-stats">,
     "a whole pipeline.">,
   MarshallingInfoFlag<CompilationOpts<"elaborationStats">>;
 
+include "Common/ParserStatsOptions.td"
+include "Common/RunParameterVerifierOptions.td"
+
 defm elaboration_error_verbose: CommandOptionHidden<["--", "-"],
   "elaboration-error-verbose",
   CompilationOptionGroup, MetaVarName<"ELABERRORVERBOSE">,
@@ -217,5 +220,17 @@ defm contract_prover : CommandOption<["--", "-"], "contract-prover",
   >>,
   MarshallingInfoChoice<CompilationOpts<"contractProver">, ["none", "z3"],
                         ["kProverNone", "kProverZ3"]>;
+
+defm interpreter_libs : CommandOption<["--", "-"], "interpreter-libs",
+  ExperimentalCompilationOptionGroup, MetaVarName<"LIBRARY">,
+  HelpText<
+    "Loads the shared library LIBRARY so that a comptime `external_call` can "
+    "call its functions. Repeat the option to load several libraries. "
+    "Compile results are cached by each library's file name and contents, so "
+    "put a version in the name, such as libfoo.v2.so, and bump it when "
+    "anything the library depends on changes."
+  >>,
+  MarshallingInfoCustom<CompilationOpts<"interpreterLibs">,
+                        "normalizeStringSmallVector">;
 
 #endif // KGEN_TOOLS_MOJO_COMMON_COMPILATIONOPTIONS_TD

@@ -32,6 +32,7 @@
 #include "mlir/IR/ImplicitLocOpBuilder.h"
 #include "mlir/Support/DebugStringHelper.h"
 #include "llvm/ADT/ScopeExit.h"
+#include "llvm/Support/DynamicLibrary.h"
 
 #include <regex>
 
@@ -150,10 +151,26 @@ IREvaluator::evaluateContextSpecific(ContextuallyEvaluatedAttrInterface attr) {
   if (auto typeConformsToTraitAttr = dyn_cast<TypeConformsToTraitAttr>(attr))
     return typeConformsToTraitAttr.evaluateWithContext(*this);
 
+  // A tabulate with a constant count expands by binding only its own index, so
+  // references that escape its generator stay symbolic in the elements.
+  if (auto tabulate = dyn_cast<ParamListTabulateAttr>(attr))
+    if (!EscapingReferenceFinder::check(tabulate.getCount()))
+      return tabulate.evaluateWithContext(*this);
+
   // Don't try to evaluate a parameter operator that still contains parametric
   // things in it, since it may be transitory.
-  if (EscapingReferenceFinder::check(attr))
+  if (EscapingReferenceFinder::check(attr)) {
+    // List conformance expands to an `and` of independently foldable checks.
+    if (auto op = dyn_cast<ParamOperatorAttr>(attr);
+        op && op.getOpcode() == POC::And &&
+        llvm::all_of(op.getOperands(), [](TypedAttr operand) {
+          return sugarIsa<TypeConformsToTraitAttr>(operand);
+        })) {
+      if (auto folded = op.evaluateWithContext(*this); succeeded(folded))
+        return folded;
+    }
     return cast<TypedAttr>(attr);
+  }
 
   if (auto genref = dyn_cast<TypeGeneratorRefAttr>(attr)) {
     // Attempt to concretize the function first.
@@ -388,21 +405,15 @@ FailureOr<TypedAttr> IREvaluator::evaluateApplyLike(ParamOperatorAttr op,
 }
 
 FailureOr<TypedAttr> IREvaluator::evaluateStringAddress(ParamOperatorAttr op) {
-  // Ensure the string is null-terminated. This is safe because `StringAttr`
-  // always stores a null terminator.
   auto value = dyn_cast<StringAttr>(op.getOperand(0));
   if (!value) {
     emitError({*errorLoc, "argument is not a concrete string"});
     return failure();
   }
 
-  StringRef str(value.data(), value.size() + 1);
-  if (value.getValue().empty())
-    str = "\0";
-
   auto resetState = llvm::scope_exit([&] { reset(); });
 
-  MemoryHandleAttr hdl = MemoryHandleAttr::get(getContext(), str);
+  auto hdl = MemoryHandleAttr::getNullTerminated(value);
   ErrorOr<int64_t> addr = mapConstGlobalMemory(hdl);
   if (addr.isError()) {
     emitError({*errorLoc, addr.takeError()});
@@ -479,9 +490,14 @@ void IREvaluator::withEvaluator(
   callback(nestedEvaluator);
 }
 
-void IREvaluator::emitMaterializationError(const Twine &message) {
-  // Use the ErrorTree-based emitError from IREvaluatorContext.
-  IREvaluatorContext::emitError({*errorLoc, message.str()});
+void IREvaluator::emitMaterializationError(const Twine &message,
+                                           MaterializationErrorKind kind) {
+  ErrorTree error(*errorLoc, message.str());
+  std::optional<ErrorTree> *pending = pendingUnfoldedError();
+  if (kind == MaterializationErrorKind::Illegal || !pending)
+    return IREvaluatorContext::emitError(std::move(error));
+  if (!*pending)
+    *pending = std::move(error);
 }
 
 TargetInfoAttr IREvaluator::getTargetInfo() const {
@@ -580,6 +596,21 @@ IREvaluator::compileAsm(MLIRContext *ctx, GeneratorOp func,
   return closure;
 }
 
+ErrorOr<void *> IREvaluator::lookupInterpreterLibSymbol(StringRef symbol) {
+  for (const std::string &path : elaborator->options.interpreterLibs) {
+    std::string reason;
+    llvm::sys::DynamicLibrary lib =
+        llvm::sys::DynamicLibrary::getPermanentLibrary(path.c_str(), &reason);
+    if (!lib.isValid()) {
+      return Error(Twine("cannot load interpreter library '") + path +
+                   "': " + reason);
+    }
+    if (void *entry = lib.getAddressOfSymbol(symbol.str().c_str()))
+      return entry;
+  }
+  return nullptr;
+}
+
 void IREvaluator::addDeferredFunction(OwningOpRef<FuncOp> func) {
   elaborator->addDeferredFunction(std::move(func));
 }
@@ -618,54 +649,16 @@ ErrorTreeOr<Attribute> IREvaluator::concretizeParameterExpr(ImplNode *parent,
   errorLoc = loc;
   std::optional<ErrorTree> error;
   emitError = [&](ErrorTree err) { error = std::move(err); };
+  std::optional<ErrorTree> pending;
+  auto *outerPending = std::exchange(pendingUnfoldedError(), &pending);
+  auto restorePending = llvm::scope_exit(
+      [outerPending] { pendingUnfoldedError() = outerPending; });
 
   Attribute result = evaluator.getReboundAttribute(expr);
   if (error)
     return std::move(*error);
-
-  if (!result)
-    return Attribute();
-
-  // If we can fold this to a simple constant result, do.
-  if (ParameterAttr::isSimpleConstant(result))
-    return result;
-
-  // Otherwise we had an error folding the expression tree or we just have a
-  // some foreign attribute that doesn't participate in the parameter system.
-  // Walk the attribute tree postorder - if we see any attribute that has
-  // all-simple-constant leaves, then we check to see if it is erroneous so we
-  // can report the error.  We do this in postorder because you could have:
-  //    add(4, div(8000000000, 4))
-  // and the problem is that div isn't target invariant.  The problem isn't the
-  // add outside it.
-  result.walk<mlir::WalkOrder::PostOrder>(
-      [&](Attribute attr) -> mlir::WalkResult {
-        bool allSimple = true;
-        attr.walkImmediateSubElements(
-            [&](Attribute sub) {
-              if (allSimple)
-                allSimple = ParameterAttr::isSimpleConstant(sub);
-            },
-            [&](Type T) {});
-
-        // If this is an attribute with simple operands that refused to fold,
-        // see if we're able to get a custom error message from it to explain
-        // what is going on.
-        if (allSimple) {
-          if (auto itf = ::dyn_cast<ParameterAttr>(attr)) {
-            auto errorMessage = itf.validateForElaborator(getTargetInfo());
-            if (errorMessage.isError()) {
-              emitError(ErrorTree(loc, errorMessage.takeError()));
-              return WalkResult::interrupt();
-            }
-          }
-        }
-        return WalkResult::advance();
-      });
-
-  if (error)
-    return std::move(*error);
-
+  if (pending && result && isParameterizedAttr(result))
+    return std::move(*pending);
   return result;
 }
 
@@ -677,9 +670,15 @@ ErrorTreeOr<Type> IREvaluator::concretizeParameterExpr(ImplNode *parent,
   errorLoc = loc;
   std::optional<ErrorTree> error;
   emitError = [&](ErrorTree err) { error = std::move(err); };
+  std::optional<ErrorTree> pending;
+  auto *outerPending = std::exchange(pendingUnfoldedError(), &pending);
+  auto restorePending = llvm::scope_exit(
+      [outerPending] { pendingUnfoldedError() = outerPending; });
 
   Type result = evaluator.getReboundType(expr);
   if (error)
     return std::move(*error);
+  if (pending && result && isParameterizedType(result))
+    return std::move(*pending);
   return result;
 }

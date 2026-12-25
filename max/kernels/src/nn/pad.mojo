@@ -126,8 +126,8 @@ def pad_constant[
     paddings_type: DType,
     constant_type: DType,
 ](
-    output: TileTensor[mut=True, dtype, address_space=.GENERIC, ...],
-    input: TileTensor[mut=False, dtype, address_space=.GENERIC, ...],
+    output: TileTensor[mut=True, dtype, address_space=.generic, ...],
+    input: TileTensor[mut=False, dtype, address_space=.generic, ...],
     paddings: Pointer[Scalar[paddings_type], _],
     constant: Scalar[constant_type],
 ):
@@ -161,8 +161,8 @@ def pad_constant[
     comptime output_rank = output.rank
 
     def pad_constant_wrapper(
-        output: MutPointer[Scalar[dtype], address_space=.GENERIC, ...],
-        input: Pointer[Scalar[dtype], address_space=.GENERIC, ...],
+        output: MutPointer[Scalar[dtype], address_space=.generic, ...],
+        input: Pointer[Scalar[dtype], address_space=.generic, ...],
         paddings: Pointer[Scalar[paddings_type], _],
         output_shape: DynamicCoord[.int, output_rank],
         output_strides: MutPointer[Int, _],
@@ -188,8 +188,8 @@ def pad_reflect[
     dtype: DType,
     paddings_type: DType,
 ](
-    output: TileTensor[mut=True, dtype, address_space=.GENERIC, ...],
-    input: TileTensor[mut=False, dtype, address_space=.GENERIC, ...],
+    output: TileTensor[mut=True, dtype, address_space=.generic, ...],
+    input: TileTensor[mut=False, dtype, address_space=.generic, ...],
     paddings: Pointer[Scalar[paddings_type], _],
 ):
     """
@@ -222,8 +222,8 @@ def pad_reflect[
     comptime output_rank = output.rank
 
     def pad_reflect_wrapper(
-        output: MutPointer[Scalar[dtype], address_space=.GENERIC, ...],
-        input: Pointer[Scalar[dtype], address_space=.GENERIC, ...],
+        output: MutPointer[Scalar[dtype], address_space=.generic, ...],
+        input: Pointer[Scalar[dtype], address_space=.generic, ...],
         paddings: Pointer[Scalar[paddings_type], _],
         output_shape: DynamicCoord[.int, output_rank],
         output_strides: MutPointer[Int, _],
@@ -293,8 +293,8 @@ def _do_pad[
     paddings_type: DType,
     PadImplFn: ImplicitlyCopyable
     & def(
-        MutPointer[Scalar[dtype], address_space=.GENERIC, ...],
-        Pointer[Scalar[dtype], address_space=.GENERIC, ...],
+        MutPointer[Scalar[dtype], address_space=.generic, ...],
+        Pointer[Scalar[dtype], address_space=.generic, ...],
         Pointer[Scalar[paddings_type], _],
         DynamicCoord[.int, OutputLayoutType.rank],
         MutPointer[Int, _],
@@ -302,17 +302,17 @@ def _do_pad[
     ) -> None,
 ](
     output: TileTensor[
-        mut=True, dtype, OutputLayoutType, address_space=.GENERIC, ...
+        mut=True, dtype, OutputLayoutType, address_space=.generic, ...
     ],
-    input: TileTensor[mut=False, dtype, address_space=.GENERIC, ...],
+    input: TileTensor[mut=False, dtype, address_space=.generic, ...],
     paddings: Pointer[Scalar[paddings_type], _],
     pad_impl_fn: PadImplFn,
 ):
-    var input_strides_stack = Array[Int, output.rank](uninitialized=True)
+    var input_strides_stack = Array[Int, output.rank](fill=0)
     var input_strides_buf = TileTensor(
         input_strides_stack, row_major[input.rank]()
     )
-    var output_strides_stack = Array[Int, output.rank](uninitialized=True)
+    var output_strides_stack = Array[Int, output.rank](fill=0)
     var output_strides_buf = TileTensor(
         output_strides_stack, row_major[output.rank]()
     )
@@ -325,12 +325,12 @@ def _do_pad[
         output_shape.replace_dynamic[axis](Int(output.dim[axis]()))
 
     return pad_impl_fn(
-        output.ptr,
-        input.ptr,
+        output.unsafe_ptr(),
+        input.unsafe_ptr(),
         paddings,
         output_shape,
-        output_strides_buf.ptr,
-        input_strides_buf.ptr,
+        output_strides_buf.unsafe_ptr(),
+        input_strides_buf.unsafe_ptr(),
     )
 
 
@@ -405,8 +405,8 @@ struct _PadAxis[rank: Int, paddings_type: DType](TrivialRegisterPassable):
         paddings: Pointer[Scalar[Self.paddings_type], _],
         axis_dim: Int,
     ):
-        var pre_pad = Int(paddings[2 * axis])
-        var post_pad = Int(paddings[2 * axis + 1])
+        var pre_pad = Int(paddings.unsafe_offset(2 * axis)[])
+        var post_pad = Int(paddings.unsafe_offset(2 * axis + 1)[])
         var non_pad = axis_dim - pre_pad - post_pad
 
         self.pre_pad = pre_pad
@@ -558,8 +558,8 @@ def _pad_constant_axis[
     comptime if axis == (rank - 1):
         axis_params[axis].base(output, input, constant, Int(output_shape[axis]))
     else:
-        var output_axis_stride = Int(output_strides[axis])
-        var input_axis_stride = Int(input_strides[axis])
+        var output_axis_stride = Int(output_strides.unsafe_offset(axis)[])
+        var input_axis_stride = Int(input_strides.unsafe_offset(axis)[])
         for i in range(Int(output_shape[axis])):
             axis_params[axis].pre_check(i)
 
@@ -738,8 +738,8 @@ struct _AxisParamsReflect[rank: Int, dtype: DType, paddings_type: DType](
         mut self,
         output_offset: Int,
         input_offset: Int,
-        output: MutPointer[Scalar[Self.dtype], address_space=.GENERIC, ...],
-        input: Pointer[Scalar[Self.dtype], address_space=.GENERIC, ...],
+        output: MutPointer[Scalar[Self.dtype], address_space=.generic, ...],
+        input: Pointer[Scalar[Self.dtype], address_space=.generic, ...],
     ):
         # no more dimensions to recurse, copy from input to unpadded region
         var non_pad_start_ptr = output.unsafe_offset(
@@ -775,15 +775,15 @@ def _pad_reflect_axis[
     paddings_type: DType,
     axis: Int,
 ](
-    output: MutPointer[Scalar[dtype], address_space=.GENERIC, ...],
-    input: Pointer[Scalar[dtype], address_space=.GENERIC, ...],
+    output: MutPointer[Scalar[dtype], address_space=.generic, ...],
+    input: Pointer[Scalar[dtype], address_space=.generic, ...],
     output_strides: Pointer[Int, _],
     input_strides: Pointer[Int, _],
     var axis_params: StaticTuple[
         _AxisParamsReflect[rank, dtype, paddings_type], rank
     ],
 ):
-    var output_axis_stride = Int(output_strides[axis])
+    var output_axis_stride = Int(output_strides.unsafe_offset(axis)[])
     var input_offset: Int
     var output_offset: Int
 
@@ -803,8 +803,10 @@ def _pad_reflect_axis[
     comptime if axis == rank - 1:
         axis_params[axis].base(output_offset, input_offset, output, input)
     else:
-        var output_axis_stride_next = Int(output_strides[axis + 1])
-        var input_axis_stride = Int(input_strides[axis])
+        var output_axis_stride_next = Int(
+            output_strides.unsafe_offset(axis + 1)[]
+        )
+        var input_axis_stride = Int(input_strides.unsafe_offset(axis)[])
         for _ in range(
             axis_params[axis].pre_pad(),
             axis_params[axis].pre_pad() + axis_params[axis].non_pad(),
@@ -829,8 +831,8 @@ def _pad_reflect_impl[
     dtype: DType,
     paddings_type: DType,
 ](
-    output: MutPointer[Scalar[dtype], address_space=.GENERIC, ...],
-    input: Pointer[Scalar[dtype], address_space=.GENERIC, ...],
+    output: MutPointer[Scalar[dtype], address_space=.generic, ...],
+    input: Pointer[Scalar[dtype], address_space=.generic, ...],
     paddings: Pointer[Scalar[paddings_type], _],
     output_shape: DynamicCoord[.int, rank],
     output_strides: MutPointer[Int, _],

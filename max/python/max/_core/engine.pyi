@@ -628,8 +628,8 @@ class InferenceSession:
     Args:
         devices: The devices used for compilation and execution.
         custom_extensions: The paths to custom Mojo extension libraries.
-        num_threads: The number of execution threads. Defaults to 0,
-            which lets the runtime choose automatically.
+        num_threads: A nonzero value must match the process-wide
+            ``runtime.num_threads`` setting. Defaults to 0.
     """
 
     def __init__(
@@ -670,6 +670,7 @@ class InferenceSession:
         custom_extensions: Sequence[str | os.PathLike],
         pipeline_name: str,
         tile_based_fusion: bool = False,
+        k_major_matmul_weights: bool = True,
     ) -> max._core.mlrt.AsyncValue[CompiledModels]:
         """
         Compiles a model from an in-memory capsule object.
@@ -680,6 +681,9 @@ class InferenceSession:
             pipeline_name: The name identifier for the compiled pipeline.
             tile_based_fusion: When ``True``, compiles the graph under the
                 tile-based programming model. Defaults to ``False``.
+            k_major_matmul_weights: When ``False``, fusion keeps constant matmul
+                weights on accelerators in the graph's ``[K, N]`` layout
+                instead of storing them as ``[N, K]``. Defaults to ``True``.
 
         Returns:
             A handle to the compiled artifact, ready to be initialized with
@@ -694,6 +698,34 @@ class InferenceSession:
 
         Consumes ``models``. The handle is allocated on this session's
         runtime and can be passed to :meth:`_load_all`.
+        """
+
+    def content_digest(
+        self,
+        model: types.CapsuleType,
+        custom_extensions: Sequence[str | os.PathLike],
+        tile_based_fusion: bool = False,
+        k_major_matmul_weights: bool = True,
+    ) -> str:
+        """
+        Returns the portable digest of what a model would compile to.
+
+        The digest covers the graph and the codegen options, and nothing about the
+        machine that ran the compile. A caller holding an artifact compares it
+        against the digest recorded when the artifact was exported, with the
+        contents of its kernel libraries and the MAX release added on, since those
+        are a caller's to know rather than this call's.
+
+        Args:
+            model: A capsule containing the MAX graph.
+            custom_extensions: The paths to custom Mojo extension libraries.
+            tile_based_fusion: Whether the graph compiles under the tile-based
+                programming model.
+            k_major_matmul_weights: Whether fusion may store constant matmul
+                weights on accelerators as ``[N, K]``.
+
+        Returns:
+            The digest, as base64 text.
         """
 
     def set_debug_print_options(

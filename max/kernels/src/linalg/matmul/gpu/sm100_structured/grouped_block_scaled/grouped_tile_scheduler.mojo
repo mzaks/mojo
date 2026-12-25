@@ -38,6 +38,7 @@ from std.math.uutils import ufloordiv
 from max.gpu import block_idx, grid_dim
 from max.gpu.primitives.cluster import elect_one_sync
 from max.gpu.memory import fence_async_view_proxy
+from algorithm.bisect import bisect_right
 from layout import TensorEngine
 from layout.tma_async import PipelineState, SharedMemBarrier
 from .grouped_block_scaled_matmul_kernel import _ProblemSizesTile
@@ -299,16 +300,13 @@ struct GroupedWorkIterator[
             return GroupedWorkInfo()
 
         # Binary search for group
-        var lo: UInt32 = 0
-        var hi: UInt32 = self.num_groups
-
-        while lo < hi:
-            var mid = (lo + hi) / 2
-            if linear_idx < self.cumulative_tiles[Int(mid + 1)]:
-                hi = mid
-            else:
-                lo = mid + 1
-        var group_idx = lo
+        var group_idx = UInt32(
+            bisect_right(
+                Int(self.num_groups),
+                linear_idx,
+                lambda g {self}: self.cumulative_tiles[g + 1],
+            )
+        )
 
         # Local tile index within group
         var local_idx = linear_idx - self.cumulative_tiles[Int(group_idx)]
@@ -353,7 +351,7 @@ struct GroupedTileScheduler[
     cta_group: Int = 1,
     *,
     problem_sizes_engine: TensorEngine,
-](TrivialRegisterPassable):
+](ImplicitlyCopyable, RegisterPassable):
     """Tile scheduler for grouped block-scaled GEMM.
 
     Uses linear tile iteration to map tiles across groups. Does not use CLC
@@ -619,7 +617,7 @@ struct GroupedCLCWorkIterator[
         formula), and use barriers just for synchronization.
         """
         # Wait for scheduler to signal work is ready
-        self.full_mbar[self.consumer_state.index()].wait(
+        self.full_mbar.unsafe_offset(self.consumer_state.index())[].wait(
             self.consumer_state.phase()
         )
 
@@ -632,7 +630,9 @@ struct GroupedCLCWorkIterator[
         fence_async_view_proxy()
 
         # Signal that we've consumed this work item (all CTAs arrive on CTA 0)
-        self.empty_mbar[self.consumer_state.index()].arrive_cluster(0)
+        self.empty_mbar.unsafe_offset(
+            self.consumer_state.index()
+        )[].arrive_cluster(0)
 
         # Delinearize to grouped work info
         return self._delinearize_to_group(linear_idx, self.work_info.group_idx)
@@ -683,15 +683,13 @@ struct GroupedCLCWorkIterator[
             return GroupedWorkInfo()
 
         # Binary search for group
-        var lo: UInt32 = 0
-        var hi: UInt32 = self.num_groups
-        while lo < hi:
-            var mid = (lo + hi) / 2
-            if linear_idx < self.cumulative_tiles[Int(mid + 1)]:
-                hi = mid
-            else:
-                lo = mid + 1
-        var group_idx = lo
+        var group_idx = UInt32(
+            bisect_right(
+                Int(self.num_groups),
+                linear_idx,
+                lambda g {self}: self.cumulative_tiles[g + 1],
+            )
+        )
 
         # Local tile index within group
         var local_idx = linear_idx - self.cumulative_tiles[Int(group_idx)]
@@ -906,7 +904,7 @@ struct GroupedCLCSchedulerIterator[
         # Skip wait during pipeline fill phase (first num_clc_stages iterations)
         # to avoid deadlock - no previous data to wait for yet.
         if self.signal_count >= UInt32(Self.num_clc_stages):
-            self.empty_mbar[self.producer_state.index()].wait(
+            self.empty_mbar.unsafe_offset(self.producer_state.index())[].wait(
                 self.producer_state.phase()
             )
 
@@ -926,9 +924,9 @@ struct GroupedCLCSchedulerIterator[
             response_ptr[] = UInt128(Int(next_linear_idx))
 
             comptime for cta in range(Self.cta_group):
-                self.full_mbar[self.producer_state.index()].arrive_cluster(
-                    UInt32(cta)
-                )
+                self.full_mbar.unsafe_offset(
+                    self.producer_state.index()
+                )[].arrive_cluster(UInt32(cta))
         self.signal_count += 1
 
         self.producer_state.step()
@@ -961,7 +959,7 @@ struct GroupedCLCSchedulerIterator[
             var stage = i % Self.num_clc_stages
             # Phase is 0 for first num_stages iterations, then 1, etc.
             var phase = UInt32(i // Self.num_clc_stages) & 1
-            self.empty_mbar[stage].wait(phase)
+            self.empty_mbar.unsafe_offset(stage)[].wait(phase)
 
     @inline(.always)
     def _delinearize_to_group(
@@ -971,15 +969,13 @@ struct GroupedCLCSchedulerIterator[
         if linear_idx >= self.total_tiles:
             return GroupedWorkInfo()
 
-        var lo: UInt32 = 0
-        var hi: UInt32 = self.num_groups
-        while lo < hi:
-            var mid = (lo + hi) / 2
-            if linear_idx < self.cumulative_tiles[Int(mid + 1)]:
-                hi = mid
-            else:
-                lo = mid + 1
-        var group_idx = lo
+        var group_idx = UInt32(
+            bisect_right(
+                Int(self.num_groups),
+                linear_idx,
+                lambda g {self}: self.cumulative_tiles[g + 1],
+            )
+        )
 
         var local_idx = linear_idx - self.cumulative_tiles[Int(group_idx)]
         var m = self.problem_m[Int(group_idx)]

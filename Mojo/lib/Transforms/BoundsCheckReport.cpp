@@ -43,6 +43,7 @@
 #include "Mojo/ToolCommon/KGENPasses.h"
 
 #include "Mojo/HLCFDialect/HLCFOps.h"
+#include "Mojo/Interpreter/InterpreterAttrs.h"
 #include "Mojo/KGENDialect/KGENAttrs.h"
 #include "Mojo/KGENDialect/KGENOps.h"
 #include "Mojo/KGENDialect/KGENTypes.h"
@@ -276,21 +277,50 @@ struct TryInfo {
   SmallVector<Edge> raises;
 };
 
+/// The indices of a `kgen.struct.gep` or `kgen.struct.extract`, outermost
+/// field first; none if one is not a constant.
+std::optional<SmallVector<int>> constantIndices(ArrayAttr indices) {
+  SmallVector<int> result;
+  for (Attribute attr : indices) {
+    auto index = dyn_cast<IntegerAttr>(attr);
+    if (!index)
+      return std::nullopt;
+    result.push_back(index.getInt());
+  }
+  return result;
+}
+
 struct ObligationLocation {
   StringRef file;
   int64_t line = 0, col = 0;
 };
 
+/// The text of a constant pointer to NUL-terminated bytes, as `kgen.source_loc`
+/// folds its file name to.
+std::optional<StringRef> constantCString(Value value) {
+  MemRefAttr ref;
+  if (!mlir::matchPattern(value, mlir::m_Constant(&ref)) || ref.getOffset())
+    return std::nullopt;
+  MemorySpaceAttr blobs = ref.getModel().getMemory();
+  if (ref.getIndex() < 0 || ref.getIndex() >= int64_t(blobs.size()))
+    return std::nullopt;
+  MemoryBlobAttr blob = blobs[ref.getIndex()];
+  if (blob.getKind() != MemoryKind::ConstGlobal)
+    return std::nullopt;
+  MemoryHandleAttr handle = blob.getHandle();
+  StringRef bytes(handle.getData(), handle.getSize());
+  return bytes.take_until([](char c) { return c == '\0'; });
+}
+
 /// A source location given as constant line, column and file operands.
 std::optional<ObligationLocation>
 constantLocation(Value lineValue, Value colValue, Value fileValue) {
   IntegerAttr line, col;
-  StringAttr file;
-  if (!mlir::matchPattern(lineValue, mlir::m_Constant(&line)) ||
-      !mlir::matchPattern(colValue, mlir::m_Constant(&col)) ||
-      !mlir::matchPattern(fileValue, mlir::m_Constant(&file)))
+  std::optional<StringRef> file = constantCString(fileValue);
+  if (!file || !mlir::matchPattern(lineValue, mlir::m_Constant(&line)) ||
+      !mlir::matchPattern(colValue, mlir::m_Constant(&col)))
     return std::nullopt;
-  return ObligationLocation{file.getValue(), line.getInt(), col.getInt()};
+  return ObligationLocation{*file, line.getInt(), col.getInt()};
 }
 
 std::optional<ObligationLocation> getObligationLocation(ObligationOp op) {
@@ -1230,9 +1260,8 @@ private:
     noteUnknown(name, describe(value));
     // A string literal's address is static data, outside every allocation
     // (whose regions count from 1).
-    if (Operation *def = value.getDefiningOp())
-      if (def->getName().getStringRef() == "pop.string.address")
-        assertGlobal("(= " + region(name) + " " + bvConst(APInt(64, 0)) + ")");
+    if (constantCString(value))
+      assertGlobal("(= " + region(name) + " " + bvConst(APInt(64, 0)) + ")");
     return name;
   }
 
@@ -1424,10 +1453,10 @@ private:
       } else if (auto view = dyn_cast<POP::UnionBitcastOp>(def)) {
         ptr = view.getValue();
       } else if (auto gep = dyn_cast<StructGEPOp>(def)) {
-        auto index = dyn_cast<IntegerAttr>(gep.getIndexAttr());
-        if (!index)
+        auto indices = constantIndices(gep.getIndices());
+        if (!indices)
           return std::nullopt;
-        reversed.push_back(index.getInt());
+        reversed.append(indices->rbegin(), indices->rend());
         ptr = gep.getContainer();
       } else {
         break;
@@ -2333,10 +2362,10 @@ private:
   std::optional<HeapAddr> heapAddress(Value ptr) {
     SmallVector<int> reversed;
     while (auto gep = ptr.getDefiningOp<StructGEPOp>()) {
-      auto index = dyn_cast<IntegerAttr>(gep.getIndexAttr());
-      if (!index)
+      auto indices = constantIndices(gep.getIndices());
+      if (!indices)
         return std::nullopt;
-      reversed.push_back(index.getInt());
+      reversed.append(indices->rbegin(), indices->rend());
       ptr = gep.getContainer();
     }
     Type element = cast<PointerType>(ptr.getType()).getElementType();
@@ -3311,10 +3340,9 @@ private:
     }
     // An aggregate that is itself a field or union member of another one.
     if (auto extract = dyn_cast<StructExtractOp>(def)) {
-      if (auto index = dyn_cast<IntegerAttr>(extract.getIndexAttr())) {
-        SmallVector<int> outer = {int(index.getInt())};
-        outer.append(path.begin(), path.end());
-        return resolveAccess(extract.getContainer(), outer, sort, depth + 1);
+      if (auto outer = constantIndices(extract.getIndices())) {
+        outer->append(path.begin(), path.end());
+        return resolveAccess(extract.getContainer(), *outer, sort, depth + 1);
       }
     }
     if (def->getName().getStringRef() == "pop.union.unwrap") {
@@ -3398,10 +3426,10 @@ private:
     SmallVector<int> reversed;
     while (Operation *def = value.getDefiningOp()) {
       if (auto extract = dyn_cast<StructExtractOp>(def)) {
-        auto index = dyn_cast<IntegerAttr>(extract.getIndexAttr());
-        if (!index)
+        auto indices = constantIndices(extract.getIndices());
+        if (!indices)
           break;
-        reversed.push_back(index.getInt());
+        reversed.append(indices->rbegin(), indices->rend());
         value = extract.getContainer();
       } else if (def->getName().getStringRef() == "pop.union.unwrap") {
         reversed.push_back(kUnwrap);
@@ -3638,11 +3666,11 @@ private:
         }
     }
     if (auto extract = dyn_cast<StructExtractOp>(op)) {
-      auto index = dyn_cast<IntegerAttr>(extract.getIndexAttr());
-      if (!index)
+      auto indices = constantIndices(extract.getIndices());
+      if (!indices || indices->size() != 1)
         return;
       Value container = extract.getContainer();
-      unsigned idx = index.getInt();
+      unsigned idx = indices->front();
       // The same field of the same struct value is the same value.
       auto key = std::make_pair(container, idx);
       auto &memo = extractMap();
@@ -4163,7 +4191,7 @@ private:
 
   std::string encodeTry(LIT::TryOp tryOp, StringRef reach) {
     std::string r = reachName(reach);
-    if (!tryOp.getFinallyRegions().empty()) {
+    if (tryOp.hasFinally() || tryOp.getExceptRegions().size() != 1) {
       for (Region &region : tryOp->getRegions())
         for (Block &block : region)
           encodeBlock(block, r);

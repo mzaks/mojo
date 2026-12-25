@@ -96,8 +96,11 @@ LogicalResult BitcastOp::verify() {
     return success();
 
   TargetInfoAttr target = lookupTargetInfo(*this);
-  ssize_t inputDTypeWidth = inputDType->getWidthInBits(target);
-  ssize_t outputDTypeWidth = outputDType->getWidthInBits(target);
+  // A bool value is 1 bit, but KGENDType gives the 8 bits it takes in memory.
+  ssize_t inputDTypeWidth =
+      inputDType->isBool() ? 1 : inputDType->getWidthInBits(target);
+  ssize_t outputDTypeWidth =
+      outputDType->isBool() ? 1 : outputDType->getWidthInBits(target);
 
   // If we have a simd type, then the bitwidths must match.
   std::optional<int64_t> inputSize = 1, outputSize = 1;
@@ -110,10 +113,6 @@ LogicalResult BitcastOp::verify() {
       return success();
   }
 
-  if (inputDType->isBool())
-    return success(*inputSize == outputDTypeWidth * *outputSize);
-  if (outputDType->isBool())
-    return success(*outputSize == inputDTypeWidth * *inputSize);
   // If the sizes do not match, then we cannot cast.
   if (inputDTypeWidth * *inputSize == outputDTypeWidth * *outputSize)
     return success();
@@ -404,7 +403,8 @@ static Type getPointerToArrayElementType(Type arrayPtr) {
   if (!ptr)
     return Type();
   auto array = dyn_cast<POP::ArrayType>(ptr.getElementType());
-  return array ? PointerType::get(array.getElementType()) : Type();
+  return array ? PointerType::get(array.getElementType(), ptr.getAddressSpace())
+               : Type();
 }
 
 //===----------------------------------------------------------------------===//
@@ -601,8 +601,8 @@ void ExternalCallOp::build(OpBuilder &b, OperationState &state, Type result,
                            StringRef func, ValueRange operands) {
   build(b, state, result,
         StringAttr::get(func, StringType::get(b.getContext())), operands,
-        mlir::IntegerAttr(), mlir::ArrayAttr(), mlir::ArrayAttr(),
-        mlir::DictionaryAttr(), Attribute());
+        mlir::IntegerAttr(), mlir::IntegerAttr(), mlir::ArrayAttr(),
+        mlir::ArrayAttr(), mlir::DictionaryAttr(), Attribute());
 }
 
 void ExternalCallOp::build(OpBuilder &b, OperationState &state, Type result,
@@ -610,8 +610,8 @@ void ExternalCallOp::build(OpBuilder &b, OperationState &state, Type result,
                            int64_t numFixedArgs) {
   build(b, state, result,
         StringAttr::get(func, StringType::get(b.getContext())), operands,
-        b.getIndexAttr(numFixedArgs), mlir::ArrayAttr(), mlir::ArrayAttr(),
-        mlir::DictionaryAttr(), Attribute());
+        b.getIndexAttr(numFixedArgs), mlir::IntegerAttr(), mlir::ArrayAttr(),
+        mlir::ArrayAttr(), mlir::DictionaryAttr(), Attribute());
 }
 
 LogicalResult
@@ -620,10 +620,13 @@ ExternalCallOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
 }
 
 LogicalResult ExternalCallOp::verify() {
+  if (failed(verifyPackOperand(*this, getExpandPackOperandIdxAttr())))
+    return failure();
+
   // `numFixedArgs` may still be an unresolved parameter expression here, so
   // only a materialized count can be checked. The operand count is not an
-  // upper bound either: argument packs are expanded into individual operands
-  // later, by LowerArgConventions, so the post-expansion bound is checked when
+  // upper bound either: LowerArgConventions expands the pack operand into
+  // individual operands later, so the post-expansion bound is checked when
   // lowering to LLVM.
   auto fixedArgCount = dyn_cast_or_null<IntegerAttr>(getNumFixedArgsAttr());
   if (fixedArgCount && fixedArgCount.getInt() < 0)
@@ -634,6 +637,8 @@ LogicalResult ExternalCallOp::verify() {
     size_t numArgs;
     if (fixedArgCount)
       numArgs = fixedArgCount.getInt();
+    else if (getExpandPackOperandIdxAttr())
+      return success();
     else
       numArgs = getNumOperands();
     if (argAttrs.size() != numArgs) {
@@ -730,11 +735,23 @@ void CallLLVMIntrinsicOp::getEffects(
     effects.emplace_back(mlir::MemoryEffects::Write::get());
 }
 
+LogicalResult CallLLVMIntrinsicOp::verify() {
+  return verifyPackOperand(*this, getExpandPackOperandIdxAttr());
+}
+
 mlir::Speculation::Speculatability CallLLVMIntrinsicOp::getSpeculatability() {
   auto hasSideEffects = dyn_cast<IntegerAttr>(getHasSideEffects());
   if (hasSideEffects && !hasSideEffects.getInt())
     return mlir::Speculation::Speculatable;
   return mlir::Speculation::NotSpeculatable;
+}
+
+//===----------------------------------------------------------------------===//
+// InlineAsmOp
+//===----------------------------------------------------------------------===//
+
+LogicalResult InlineAsmOp::verify() {
+  return verifyPackOperand(*this, getExpandPackOperandIdxAttr());
 }
 
 //===----------------------------------------------------------------------===//

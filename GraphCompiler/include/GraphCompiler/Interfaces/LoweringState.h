@@ -70,19 +70,6 @@ public:
           return getTypeBuilder(MO::getDeviceOrDefault(type))
               .tensorType(MGP::createTensorSpecType(type), /*mut=*/true);
         });
-    typeConverter.addConversion([this](
-                                    MO::ListType type) -> std::optional<Type> {
-      auto tensorTy = dyn_cast<MO::TensorType>(type.getElementType());
-      // TODO(#29947): Support other element types
-      ASSERT_STREAM(tensorTy, << "only support lowering list of tensors");
-
-      MLIRContext *ctx = type.getContext();
-      MGP::TensorSpecType tensorSpecTy = MGP::createTensorSpecType(tensorTy);
-      DeviceRefAttr tensorDeviceRef = MO::getDeviceOrDefault(tensorTy);
-      auto mgpTensorTy =
-          getTypeBuilder(tensorDeviceRef).tensorType(tensorSpecTy);
-      return MGP::ListType::get(ctx, mgpTensorTy);
-    });
     typeConverter.addConversion([](MO::ScalarType type) -> std::optional<Type> {
       auto errOrDtype = MO::toMLIRType(type.getContext(), type.getDtype());
 
@@ -93,12 +80,8 @@ public:
       return *errOrDtype;
     });
 
-    typeConverter.addConversion([](MO::OpaqueType type) -> std::optional<Type> {
-      return OpaqueType::get(type.getContext(), type.getSymbol(), std::nullopt);
-    });
-
     typeConverter.addConversion([](MO::ChainType type) -> std::optional<Type> {
-      return MEF::ChainType::get(type.getContext());
+      return MLRT::MEF::ChainType::get(type.getContext());
     });
 
     // Foreign types.
@@ -129,7 +112,7 @@ public:
   struct InitState {
     InitState(MLIRContext *ctx) : builder(ctx) {}
 
-    Value chain;
+    TypedValue<MLRT::MEF::ChainType> chain;
 
     MGP::ContextCreateOp mgpContext;
 
@@ -146,10 +129,10 @@ public:
 
     /// The input chain passed as the first argument to the 'execute' block,
     /// or an equivalent SSA value in a control flow sub-block.
-    TypedValue<MEF::ChainType> rootChain;
+    TypedValue<MLRT::MEF::ChainType> rootChain;
 
     /// Sequences side-effecting operations such as printing.
-    TypedValue<MEF::ChainType> currentChain;
+    TypedValue<MLRT::MEF::ChainType> currentChain;
 
     /// Out-chains of control flow ops not yet folded into currentChain. An op
     /// after control flow waits on one only if it reads a result of the
@@ -218,9 +201,11 @@ public:
 
   TypeConverter &getTypeConverter() { return typeConverter; }
 
-  Value getInitChain() { return init.chain; }
+  TypedValue<MLRT::MEF::ChainType> getInitChain() { return init.chain; }
 
-  void setInitChain(Value chain) { init.chain = chain; }
+  void setInitChain(Value chain) {
+    init.chain = cast<TypedValue<MLRT::MEF::ChainType>>(chain);
+  }
 
   TypedValue<DeviceContextType> getInitDevice(DeviceRefAttr dev) {
     return initDevices[dev];
@@ -238,8 +223,8 @@ public:
 
   MGP::ContextCreateOp &getInitMgpContext() { return init.mgpContext; }
 
-  TypedValue<MGP::OpaqueType> getInitWeightsRegistry() {
-    return cast<TypedValue<MGP::OpaqueType>>(
+  TypedValue<MGP::WeightsRegistryType> getInitWeightsRegistry() {
+    return cast<TypedValue<MGP::WeightsRegistryType>>(
         common.modelOp.getInitWeightsRegistry());
   }
 
@@ -281,25 +266,27 @@ public:
 
   void clearExecuteDeviceOverride(DeviceRefAttr dev) { execDevices.erase(dev); }
 
-  TypedValue<MGP::OpaqueType> getExecuteWeightsRegistry() {
-    return cast<TypedValue<MGP::OpaqueType>>(
+  TypedValue<MGP::WeightsRegistryType> getExecuteWeightsRegistry() {
+    return cast<TypedValue<MGP::WeightsRegistryType>>(
         common.modelOp.getExecuteWeightsRegistry());
   }
 
   void setRootExecuteChain(Value chain) {
-    execute.rootChain = cast<TypedValue<MEF::ChainType>>(chain);
+    execute.rootChain = cast<TypedValue<MLRT::MEF::ChainType>>(chain);
   }
 
   /// The 'root' chain of the 'execute' block, for non-side-effecting
   /// operations.
-  TypedValue<MEF::ChainType> getExecuteChain() { return execute.rootChain; }
+  TypedValue<MLRT::MEF::ChainType> getExecuteChain() {
+    return execute.rootChain;
+  }
 
   /// The 'current' chain of the 'execute' block, for side-effecting
   /// operations.
   Value getCurrentExecuteChain() { return execute.currentChain; }
 
   void setCurrentExecuteChain(Value chain) {
-    execute.currentChain = cast<TypedValue<MEF::ChainType>>(chain);
+    execute.currentChain = cast<TypedValue<MLRT::MEF::ChainType>>(chain);
   }
 
   /// Records a control flow op's out-chain without ordering later ops after
@@ -359,11 +346,6 @@ public:
 
   size_t getExecuteNextConstId() { return execute.nextConstId++; }
 
-  /// Returns the shape of a lowered tensor which is on the given device.
-  TypedValue<MGP::TensorSpecType> getShape(Location loc, Value loweredTensor,
-                                           DeviceRefAttr device);
-
-  /// Assumes the rank is known.
   SmallVector<Value> getDynamicDims(Location loc, Value loweredTensor,
                                     DeviceRefAttr device);
 
@@ -507,7 +489,7 @@ struct MOOpLoweringState {
   mlir::Operation *opBeingLowered;
   mlir::Location loc;
   TypedValue<MGP::ContextType> context;
-  TypedValue<MGP::OpaqueType> weightsRegistry;
+  TypedValue<MGP::WeightsRegistryType> weightsRegistry;
   uint64_t minimumCpuAlignment;
 
   MOOpLoweringState(MGP::MOGraphLoweringState &loweringState,
@@ -612,14 +594,14 @@ struct MOOpLoweringState {
     return tensor;
   }
 
-  Value hostBufferConstant(TypedValue<MEF::ChainType> inChain,
+  Value hostBufferConstant(TypedValue<MLRT::MEF::ChainType> inChain,
                            ElementsAttr value, Type moTensorType) {
     return loweringState.getHostBufferBuilder().bufferConstant(
         builder, loc, inChain, context, value);
   }
 
-  Value hostBufferConstantExternal(TypedValue<MEF::ChainType> inChain,
-                                   TypedValue<MGP::OpaqueType> name,
+  Value hostBufferConstantExternal(TypedValue<MLRT::MEF::ChainType> inChain,
+                                   TypedValue<MGP::StringType> name,
                                    uint64_t size, uint64_t align, bool hasAlias,
                                    bool isPlaceholder) {
     return loweringState.getHostBufferBuilder().bufferConstantExternal(
@@ -628,8 +610,8 @@ struct MOOpLoweringState {
   }
 
   Value deviceBufferConstantExternal(DeviceRefAttr device,
-                                     TypedValue<MEF::ChainType> inChain,
-                                     TypedValue<MGP::OpaqueType> name,
+                                     TypedValue<MLRT::MEF::ChainType> inChain,
+                                     TypedValue<MGP::StringType> name,
                                      uint64_t size, uint64_t align,
                                      bool hasAlias, bool isPlaceholder) {
     return loweringState.getBufferBuilder(device).bufferConstantExternal(
@@ -725,7 +707,7 @@ struct MOOpLoweringState {
         .bufferSetWithIndex(builder, loc, context, buffer, values);
   }
 
-  Value hostBufferAlloc(TypedValue<MEF::ChainType> inChain, Value size,
+  Value hostBufferAlloc(TypedValue<MLRT::MEF::ChainType> inChain, Value size,
                         uint64_t align) {
     auto deviceContext =
         loweringState.getExecuteDevice(loweringState.getHostDevice());
@@ -733,7 +715,7 @@ struct MOOpLoweringState {
         builder, loc, context, inChain, size, deviceContext, align);
   }
 
-  Value bufferAlloc(TypedValue<MEF::ChainType> inChain, Value size,
+  Value bufferAlloc(TypedValue<MLRT::MEF::ChainType> inChain, Value size,
                     uint64_t align, Type moTensorType) {
     auto deviceRef = getStorageBufferBuilder(moTensorType).getDevice();
     auto deviceContext = loweringState.getExecuteDevice(deviceRef);

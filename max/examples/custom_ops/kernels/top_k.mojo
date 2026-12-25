@@ -30,7 +30,7 @@ from max.gpu.memory import external_memory
 from std.collections import Span
 
 from extensibility import Input, Output, Tensor, TileTensorable
-from layout import TensorLayout, TileTensor, coord_to_index_list
+from layout import TensorLayout, TileTensor
 
 from std.utils.coord import Coord
 
@@ -117,8 +117,8 @@ struct TopK:
             ctx.target.is_gpu() and K > WARP_SIZE
         ), "K can't be larger than warp size"
 
-        var shape = coord_to_index_list(in_vals.layout.shape_coord())
-        var batch_size = shape[0]
+        var shape = in_vals.layout.shape_coord()
+        var batch_size = Int(shape[0])
         var dev_ctx = ctx
 
         comptime OutVals = type_of(out_vals)
@@ -137,7 +137,7 @@ struct TopK:
             # Get a pointer to shared memory for the indices and values
             var top_k_sram = external_memory[
                 TopKElement[dtype],
-                address_space=.SHARED,
+                address_space=.shared,
                 alignment=align_of[TopKElement[dtype]](),
             ]()
 
@@ -149,14 +149,14 @@ struct TopK:
             if tid < K:
                 value = in_vals[bid, tid][0]
                 active = 1
-            top_k_sram[unsafe_offset=tid] = TopKElement(
+            top_k_sram.unsafe_offset(tid)[] = TopKElement(
                 Int32(tid), value, active
             )
             # Finish packing the values across threads in this block
             barrier()
 
             comptime for i in range(K):
-                var reduced = top_k_sram[unsafe_offset=tid]
+                var reduced = top_k_sram.unsafe_offset(tid)[]
                 comptime limit = log2_floor(WARP_SIZE)
 
                 # TODO(KERN-1544): `gpu.shuffle.warp_max` support index/value
@@ -183,7 +183,7 @@ struct TopK:
                     out_idxs[bid, i] = reduced.idx
 
                     # Remove found maximum from consideration in the next iter
-                    top_k_sram[unsafe_offset=reduced.idx].active = 0
+                    top_k_sram.unsafe_offset(reduced.idx)[].active = 0
 
                 # Retirement must be visible before the next candidate reload.
                 barrier()

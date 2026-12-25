@@ -14,7 +14,9 @@
 #include "CABICallHelpers.h"
 #include "LLVMLoweringUtils.h"
 #include "LowerKGENToLLVMRewriteCABIFns.h"
+#include "LowerKGENToLLVMUtils.h"
 #include "Mojo/HLCFDialect/HLCFOps.h"
+#include "Mojo/Interpreter/InterpreterAttrs.h"
 #include "Mojo/KGENDialect/KGENAttrs.h"
 #include "Mojo/KGENDialect/KGENOps.h"
 #include "Mojo/KGENDialect/KGENTypes.h"
@@ -42,6 +44,8 @@
 #include "mlir/IR/Threading.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/TypeSwitch.h"
+
+#include <mutex>
 
 using namespace M;
 using namespace KGEN;
@@ -184,9 +188,10 @@ mapToTypedLLVMFuncAttr(LLVM::LLVMFuncOp func, NamedAttrList &attrs,
                  "' is temporarily not supported via @__llvm_metadata");
   }
 
+  if (suffix == "denormal_fp_math" || suffix == "denormal_fp_math_f32")
+    return setDenormalFPEnv(func, attrs, suffix, value);
+
   static llvm::StringMap<llvm::StringLiteral> allowedAttrsMap = {
-      {"denormal_fp_math", "denormal-fp-math"},
-      {"denormal_fp_math_f32", "denormal-fp-math-f32"},
       {"fp_contract", "fp-contract"},
       {"unsafe_fp_math", "unsafe-fp-math"},
       {"no_infs_fp_math", "no-infs-fp-math"},
@@ -409,7 +414,7 @@ static LogicalResult convertLLVMMetadata(LLVM::LLVMFuncOp func, FuncType sig,
                                          DictionaryAttr metadata,
                                          ArrayAttr argMetadata,
                                          const AttributeIdentifiers &ids,
-                                         const TypeConverter *tc,
+                                         const POPToLLVMTypeConverter *tc,
                                          TargetInfoAttr target) {
   NamedAttrList attrs = func->getAttrDictionary();
   SmallVector<Attribute> passthrough =
@@ -535,6 +540,8 @@ static LogicalResult convertLLVMMetadata(LLVM::LLVMFuncOp func, FuncType sig,
     applyNonNullAttributes(list, type);
 
     switch (conv) {
+    case ArgConvention::Unresolved:
+      llvm_unreachable("unresolved convention in a resolved signature");
     case ArgConvention::OwnedMem:
     case ArgConvention::DeinitMem:
     case ArgConvention::ImmMem:
@@ -559,14 +566,16 @@ static LogicalResult convertLLVMMetadata(LLVM::LLVMFuncOp func, FuncType sig,
     case ArgConvention::Ref:
       // We know the pointers that back in-memory arguments are nonnull.
       list.set(ids.nonnull, b.getUnitAttr());
-      [[fallthrough]];
+      list.set(ids.noundef, b.getUnitAttr());
+      break;
 
     case ArgConvention::ImmReg:
+    case ArgConvention::DeinitReg:
     case ArgConvention::OwnedReg:
-      // The only thing we can say about values passed in-register is `noundef`,
-      // which is equivalent to saying that they are known initialized. This
-      // also applies to all the pointers passed for in-memory arguments.
-      list.set(ids.noundef, b.getUnitAttr());
+      // An initialized value is `noundef` unless it has bits that are never
+      // written.
+      if (tc->canBeNoUndef(type))
+        list.set(ids.noundef, b.getUnitAttr());
       break;
     case ArgConvention::PackImmMem:
     case ArgConvention::PackMut:
@@ -695,8 +704,7 @@ static void dropEmptyStructArguments(LLVM::LLVMFuncOp &func,
 /// Attribute stamped onto llvm.func ops that were converted from kgen.func ops
 /// with the abi("C") effect. Used by ConvertKGENCall to identify C-ABI
 /// callees regardless of whether the callee was converted before or after the
-/// call site. Its value holds the signedness of each result, which the LLVM
-/// types no longer carry, for the C ABI extension of a narrow integer result.
+/// call site.
 static constexpr StringLiteral kCABIFuncAttr = "kgen.c_abi";
 
 /// Returns true if the callee identified by `sym` has the abi("C") effect.
@@ -710,6 +718,15 @@ static bool isCABICallee(const SymbolTable &symtab, FlatSymbolRefAttr sym) {
   if (auto llvmFunc = dyn_cast_or_null<LLVM::LLVMFuncOp>(calleeOp))
     return llvmFunc->hasAttr(kCABIFuncAttr);
   return false;
+}
+
+/// Get the type of the C ABI result: the KGEN type of one result, or
+/// `packedType`, the LLVM struct that packs several results. Returns null if
+/// there is no result.
+static Type getCABIResultType(TypeRange resultTypes, Type packedType) {
+  if (resultTypes.empty())
+    return {};
+  return resultTypes.size() == 1 ? resultTypes.front() : packedType;
 }
 
 /// The C ABI result form of each converted abi("C") definition, for
@@ -755,7 +772,7 @@ public:
     if (failed(convertLLVMMetadata(funcOp,
                                    func.getFuncTypeGenerator().getBody(),
                                    func.getFnAttrsAttr(), func.getFnArgAttrs(),
-                                   ids, typeConverter, target)))
+                                   ids, getTypeConverter(), target)))
       return failure();
 
     if (func.getCoroutineType()) {
@@ -773,13 +790,8 @@ public:
     // Mark abi("C") functions so ConvertKGENCall can identify them via
     // symbol lookup regardless of conversion order.
     bool isCABI = func.getFuncTypeGenerator().getBody().getFnEffects().isCABI();
-    if (isCABI) {
-      funcOp->setAttr(kCABIFuncAttr,
-                      b.getDenseBoolArrayAttr(llvm::map_to_vector(
-                          func.getFunctionType().getResults(), [](Type type) {
-                            return isSignedIntegerScalar(type);
-                          })));
-    }
+    if (isCABI)
+      funcOp->setAttr(kCABIFuncAttr, b.getUnitAttr());
 
     // And move the func's body into the new function.
     if (!func.isExternal()) {
@@ -788,19 +800,18 @@ public:
       (void)b.convertRegionTypes(&funcOp.getBody(), *getTypeConverter());
     }
 
-    // Drop empty struct arguments.
-    dropEmptyStructArguments(funcOp, b);
-
-    // Give an abi("C") function its C ABI signature. ConvertKGENReturn
-    // applies the result coercion when it converts the returns.
+    // Give an abi("C") function its C ABI signature, in which the C ABI
+    // classification drops empty arguments. ConvertKGENReturn applies the
+    // result coercion when it converts the returns.
     if (isCABI) {
       std::unique_ptr<CABIInfo> abiInfo =
           createCABIInfo(target.getTriple(), getContext(), *getTypeConverter());
-      bool isResultSigned =
-          func.getFunctionType().getNumResults() == 1 &&
-          isSignedIntegerScalar(func.getFunctionType().getResults().front());
-      cabiDefinitions[funcOp] =
-          rewriteCABIFunctionEntry(funcOp, *abiInfo, isResultSigned);
+      cabiDefinitions[funcOp] = rewriteCABIFunctionEntry(
+          funcOp, *abiInfo, func.getFunctionType().getInputs(),
+          getCABIResultType(func.getFunctionType().getResults(),
+                            funcOp.getFunctionType().getReturnType()));
+    } else {
+      dropEmptyStructArguments(funcOp, b);
     }
 
     // Remove the function.
@@ -843,35 +854,29 @@ struct ConvertKGENCall : public ConvertPOPToLLVMPattern<CallOp> {
       return emitError(op.getLoc(),
                        "cannot lower call to nested symbol to LLVM");
 
-    // Drop empty struct arguments.
-    auto filteredOperands = to_vector(
-        llvm::make_filter_range(adaptor.getOperands(), [](Value operand) {
-          return !isEmptyType(operand.getType());
-        }));
-
     // If the callee is a abi("C") function definition, apply C ABI coercion
     // at the call site so that struct args/returns are passed correctly.
     if (isCABICallee(symtab, flatSymbol)) {
       CABICallHelper cabi(getTypeConverter(), getContext(), op.getOperation());
       Location loc = op.getLoc();
-      Type origRetTy = types.empty() ? Type{} : types.front();
-      SmallVector<Type> filteredOrigTypes;
-      for (auto [orig, converted] :
-           llvm::zip_equal(op.getOperandTypes(), adaptor.getOperands())) {
-        if (!isEmptyType(converted.getType()))
-          filteredOrigTypes.push_back(orig);
-      }
-      auto prep = cabi.prepareCall(filteredOrigTypes, filteredOperands,
-                                   origRetTy, loc, rewriter);
+      auto prep = cabi.prepareCall(
+          op.getOperandTypes(), adaptor.getOperands(),
+          getCABIResultType(op.getResultTypes(),
+                            types.empty() ? Type() : types.front()),
+          loc, rewriter);
       LLVM::CallOp llvmCall = LLVM::CallOp::create(
           rewriter, loc, prep.signature, flatSymbol, prep.callArgs);
-      if (Value result =
-              cabi.finishCall(llvmCall, prep, op.getTailKind(), loc, rewriter))
-        rewriter.replaceOp(op, result);
-      else
-        rewriter.eraseOp(op);
+      replaceCallWithResult(
+          rewriter, op,
+          cabi.finishCall(llvmCall, prep, op.getTailKind(), loc, rewriter));
       return success();
     }
+
+    // Drop empty struct arguments.
+    auto filteredOperands = to_vector(
+        llvm::make_filter_range(adaptor.getOperands(), [](Value operand) {
+          return !isEmptyType(operand.getType());
+        }));
 
     // Create the LLVM call operation (Mojo ABI).
     LLVM::CallOp llvmCall = createLLVMCall(rewriter, op.getLoc(), types,
@@ -942,21 +947,16 @@ struct ConvertKGENCallIndirect
       CABICallHelper cabi(getTypeConverter(), getContext(), op.getOperation());
       Location loc = op.getLoc();
 
-      // Original LLVM return type (null for void functions).
-      Type origRetTy = op.getNumResults() > 0 ? resultType : Type{};
-
-      auto prep =
-          cabi.prepareCall(op.getArguments().getTypes(), adaptor.getArguments(),
-                           origRetTy, loc, rewriter);
+      auto prep = cabi.prepareCall(
+          op.getArguments().getTypes(), adaptor.getArguments(),
+          getCABIResultType(op.getResultTypes(), resultType), loc, rewriter);
       // Insert the indirect call target.
       prep.callArgs.insert(prep.callArgs.begin(), adaptor.getCallee());
 
       llvmCall = createLLVMCall(rewriter, loc, prep.signature, prep.callArgs);
-      if (Value result =
-              cabi.finishCall(llvmCall, prep, op.getTailKind(), loc, rewriter))
-        rewriter.replaceOp(op, result);
-      else
-        rewriter.eraseOp(op);
+      replaceCallWithResult(
+          rewriter, op,
+          cabi.finishCall(llvmCall, prep, op.getTailKind(), loc, rewriter));
       return success();
     }
 
@@ -969,20 +969,7 @@ struct ConvertKGENCallIndirect
     llvmCall = createLLVMCall(rewriter, op.getLoc(), wrapperFnType,
                               adaptor.getOperands());
     applyTailKind(llvmCall, op.getTailKind());
-
-    if (op.getNumResults() <= 1) {
-      rewriter.replaceOp(op, llvmCall.getResults());
-      return success();
-    }
-
-    // Unpack the struct if necessary.
-    SmallVector<Value> results;
-    results.reserve(op.getNumResults());
-    for (unsigned i = 0, e = op.getNumResults(); i < e; ++i)
-      results.push_back(LLVM::ExtractValueOp::create(rewriter, op.getLoc(),
-                                                     llvmCall.getResult(), i));
-
-    rewriter.replaceOp(op, results);
+    replaceCallWithLLVMCall(rewriter, op, llvmCall);
     return success();
   }
 };
@@ -1097,8 +1084,8 @@ handleConstantLoweringError(ErrorOr<Value> &value, Operation *op,
 
   // FIXME: the pattern rewrite infra really sucks, we should move off it.
   auto type = typeConverter.convertType(op->getResult(0).getType());
-  // Type lowering can fail with things like !kgen.intliteral which should never
-  // have been a runtime type in the first place (MOCO-1628)
+  // Compile-time-only types such as !pop.int_literal and !kgen.string have no
+  // LLVM type to use for a placeholder.
   if (!type)
     return failure();
 
@@ -1323,12 +1310,45 @@ struct ConvertKGENSourceLoc : ConvertPOPToLLVMPattern<SourceLocOp> {
     Value col = ParamConstantOp::create(
         rewriter, loc, op.getCol().getType(),
         rewriter.getIndexAttr(frame ? frame.getColumn() : 0));
+    StringAttr fileName = frame ? frame.getFilename()
+                                : rewriter.getStringAttr("<unknown location>");
     Value file = ParamConstantOp::create(
-        rewriter, loc, op.getFileName().getType(),
-        StringAttr::get(frame ? frame.getFilename().getValue()
-                              : StringRef("<unknown location>"),
-                        rewriter.getType<StringType>()));
-    rewriter.replaceOp(op, {line, col, file});
+        rewriter, loc,
+        MemRefAttr::getConstGlobal(
+            MemoryHandleAttr::getNullTerminated(fileName),
+            op.getFileName().getType()));
+    Value fileSize = ParamConstantOp::create(
+        rewriter, loc, rewriter.getIndexAttr(fileName.size()));
+    rewriter.replaceOp(op, {line, col, file, fileSize});
+    return success();
+  }
+};
+
+//===----------------------------------------------------------------------===//
+// ConvertKGENUntaggedUnionInit
+//===----------------------------------------------------------------------===//
+
+struct ConvertKGENUntaggedUnionInit
+    : ConvertPOPToLLVMPattern<UntaggedUnionInitOp> {
+  using ConvertPOPToLLVMPattern::ConvertPOPToLLVMPattern;
+
+  LogicalResult matchAndRewrite(UntaggedUnionInitOp op,
+                                UntaggedUnionInitOpAdaptor adaptor,
+                                DirectRewriter &rewriter) const override {
+    auto type =
+        cast<UntaggedUnionType>(op.getStorage().getType().getElementType());
+    auto size = type.getTypeSize(getTypeConverter()->getTarget());
+    if (!size)
+      return op.emitOpError(
+          "cannot initialize unresolved untagged union field");
+    if (*size != 0) {
+      ImplicitLocOpBuilder b(op.getLoc(), rewriter);
+      LLVM::MemsetOp::create(b, adaptor.getStorage(),
+                             LLVM::ConstantOp::create(b, b.getI8Type(), 0),
+                             LLVM::ConstantOp::create(b, b.getI64Type(), *size),
+                             /*isVolatile=*/false);
+    }
+    rewriter.eraseOp(op);
     return success();
   }
 };
@@ -1352,10 +1372,13 @@ struct ConvertKGENStructCreate : ConvertPOPToLLVMPattern<StructCreateOp> {
     Value container = LLVM::UndefOp::create(b, llvmStructType);
 
     // Use remapped field indices to account for padding fields.
-    for (auto [logicalIdx, element] : llvm::enumerate(adaptor.getOperands())) {
+    for (auto [logicalIdx, operand, element] :
+         llvm::enumerate(op.getOperands(), adaptor.getOperands())) {
       int64_t llvmIdx =
           getTypeConverter()->getRemappedFieldIndex(kgenStructType, logicalIdx);
-      container = LLVM::InsertValueOp::create(b, container, element, llvmIdx);
+      Value field = getTypeConverter()->convertToMemoryValue(
+          b, op.getLoc(), element, operand.getType());
+      container = LLVM::InsertValueOp::create(b, container, field, llvmIdx);
     }
 
     rewriter.replaceOp(op, container);
@@ -1367,17 +1390,37 @@ struct ConvertKGENStructCreate : ConvertPOPToLLVMPattern<StructCreateOp> {
 // ConvertKGENStructReplace
 //===----------------------------------------------------------------------===//
 
+/// Maps each level of a struct index chain to its LLVM field position.
+/// `getRemappedFieldIndex` requires a level to be converted first, and
+/// converting the outermost struct converts every struct nested in it.
+static FailureOr<SmallVector<int64_t>>
+remappedFieldIndices(const POPToLLVMTypeConverter *converter,
+                     Type containerType, ArrayRef<Attribute> indices) {
+  FailureOr<StructIndexChain> chain = walkStructIndices(containerType, indices);
+  if (failed(chain))
+    return failure();
+  SmallVector<int64_t> positions;
+  positions.reserve(chain->indices.size());
+  for (auto [level, index] : llvm::zip_equal(chain->levels, chain->indices))
+    positions.push_back(converter->getRemappedFieldIndex(level, index));
+  return positions;
+}
+
 struct ConvertKGENStructReplace : ConvertPOPToLLVMPattern<StructReplaceOp> {
   using ConvertPOPToLLVMPattern::ConvertPOPToLLVMPattern;
 
   LogicalResult matchAndRewrite(StructReplaceOp op,
                                 StructReplaceOpAdaptor adaptor,
                                 DirectRewriter &rewriter) const override {
-    auto kgenStructType = cast<StructType>(op.getContainer().getType());
-    int64_t llvmIdx = getTypeConverter()->getRemappedFieldIndex(
-        kgenStructType, op.getIndexAttr().getInt());
-    rewriter.replaceOpWithNewOp<LLVM::InsertValueOp>(
-        op, adaptor.getContainer(), adaptor.getValue(), llvmIdx);
+    FailureOr<SmallVector<int64_t>> positions =
+        remappedFieldIndices(getTypeConverter(), op.getContainer().getType(),
+                             op.getIndices().getValue());
+    if (failed(positions))
+      return op.emitError("index chain does not walk concrete struct types");
+    Value field = getTypeConverter()->convertToMemoryValue(
+        rewriter, op.getLoc(), adaptor.getValue(), op.getValue().getType());
+    rewriter.replaceOpWithNewOp<LLVM::InsertValueOp>(op, adaptor.getContainer(),
+                                                     field, *positions);
     return success();
   }
 };
@@ -1392,14 +1435,15 @@ struct ConvertKGENStructGet : ConvertPOPToLLVMPattern<StructExtractOp> {
   LogicalResult matchAndRewrite(StructExtractOp op,
                                 StructExtractOpAdaptor adaptor,
                                 DirectRewriter &rewriter) const override {
-    auto indexAttr = dyn_cast<IntegerAttr>(op.getIndexAttr());
-    if (!indexAttr)
-      return op.emitOpError("expected constant index for LLVM lowering");
-    auto kgenStructType = cast<StructType>(op.getContainer().getType());
-    int64_t llvmIdx = getTypeConverter()->getRemappedFieldIndex(
-        kgenStructType, indexAttr.getInt());
-    rewriter.replaceOpWithNewOp<LLVM::ExtractValueOp>(
-        op, adaptor.getContainer(), llvmIdx);
+    FailureOr<SmallVector<int64_t>> positions =
+        remappedFieldIndices(getTypeConverter(), op.getContainer().getType(),
+                             op.getIndices().getValue());
+    if (failed(positions))
+      return op.emitError("index chain does not walk concrete struct types");
+    Value field = LLVM::ExtractValueOp::create(
+        rewriter, op.getLoc(), adaptor.getContainer(), *positions);
+    rewriter.replaceOp(op, getTypeConverter()->convertFromMemoryValue(
+                               rewriter, op.getLoc(), field, op.getType()));
     return success();
   }
 };
@@ -1414,18 +1458,29 @@ struct ConvertKGENStructGEP : ConvertPOPToLLVMPattern<StructGEPOp> {
   LogicalResult matchAndRewrite(StructGEPOp op, StructGEPOpAdaptor adaptor,
                                 DirectRewriter &rewriter) const override {
     PointerType ptrType = cast<PointerType>(op.getContainer().getType());
-    auto kgenStructType = cast<StructType>(ptrType.getElementType());
-    Type elementType = convertType(kgenStructType);
+    FailureOr<StructIndexChain> chain =
+        walkStructIndices(ptrType.getElementType(), op.getIndices().getValue());
+    if (failed(chain))
+      return op.emitError("index chain does not walk concrete struct types");
+
+    // Converting the outermost struct converts every struct below it, so each
+    // level's padding-aware field index is in the converter's cache.
+    Type elementType = convertType(chain->levels.front());
     if (!elementType)
       return op.emitError("failed to convert result type");
-    auto indexAttr = cast<IntegerAttr>(op.getIndex());
-    int64_t llvmIdx = getTypeConverter()->getRemappedFieldIndex(
-        kgenStructType, indexAttr.getInt());
+
+    SmallVector<LLVM::GEPArg> gepArgs;
+    gepArgs.reserve(chain->indices.size() + 1);
+    gepArgs.emplace_back(0);
+    for (auto [level, index] : llvm::zip_equal(chain->levels, chain->indices)) {
+      gepArgs.emplace_back(static_cast<int32_t>(
+          getTypeConverter()->getRemappedFieldIndex(level, index)));
+    }
+
     unsigned addrSpace = ptrType.getAddrSpaceOrZero();
     auto opaquePtr = LLVM::LLVMPointerType::get(getContext(), addrSpace);
-    rewriter.replaceOpWithNewOp<LLVM::GEPOp>(
-        op, opaquePtr, elementType, adaptor.getContainer(),
-        ArrayRef<LLVM::GEPArg>{0, static_cast<int32_t>(llvmIdx)});
+    rewriter.replaceOpWithNewOp<LLVM::GEPOp>(op, opaquePtr, elementType,
+                                             adaptor.getContainer(), gepArgs);
     return success();
   }
 };
@@ -1452,6 +1507,7 @@ static void populateKGENToLLVMPatterns(
       ConvertKGENRequires,
       ConvertKGENSameElements,
       ConvertKGENSourceLoc,
+      ConvertKGENUntaggedUnionInit,
       ConvertKGENStructCreate,
       ConvertKGENStructGEP,
       ConvertKGENStructGet,
@@ -1555,11 +1611,15 @@ void LowerKGENToLLVMPass::runOnOperation() {
   // KGEN must fully lower here, except the struct instances erased below.
   // HLCF's return and unreachable also lower to LLVM here, and a debug op must
   // not keep types the converter cannot handle.
-  auto mustConvert = [&typeConverter](Operation *op) {
+  // The driver calls `mustConvert` from several threads, and the struct
+  // conversion of the type converter writes a cache without a lock.
+  std::mutex typeConverterMutex;
+  auto mustConvert = [&](Operation *op) {
     if (isa<HLCF::ReturnOp, HLCF::UnreachableOp>(op)) {
       return true;
     }
     if (isa_and_present<DebugInfo::DebugInfoDialect>(op->getDialect())) {
+      std::lock_guard<std::mutex> lock(typeConverterMutex);
       return !typeConverter.isLegal(op);
     }
     return isa_and_present<KGENDialect>(op->getDialect()) &&

@@ -59,7 +59,7 @@ from std.utils.index import Index
 def swiglu_bias_reference(
     full_ptr: ImmPointer[Float32, _],
     bias_ptr: ImmPointer[BFloat16, _],
-    ref_ptr: MutPointer[BFloat16, MutAnyOrigin],
+    ref_ptr: MutPointer[BFloat16, _],
     M: Int,
     N: Int,
 ):
@@ -76,11 +76,12 @@ def swiglu_bias_reference(
     for m in range(M):
         for h in range(H):
             var gate = (
-                full_ptr[m * N + 2 * h] + bias_ptr[2 * h].cast[.float32]()
+                full_ptr.unsafe_offset(m * N + 2 * h)[]
+                + bias_ptr.unsafe_offset(2 * h)[].cast[.float32]()
             )
             var up = (
-                full_ptr[m * N + 2 * h + 1]
-                + bias_ptr[2 * h + 1].cast[.float32]()
+                full_ptr.unsafe_offset(m * N + 2 * h + 1)[]
+                + bias_ptr.unsafe_offset(2 * h + 1)[].cast[.float32]()
             )
             var sigmoid = recip(Float32(1.0) + exp(-gate))
             ref_ptr.unsafe_store(
@@ -170,17 +171,18 @@ def test_swiglu_bias[
     swiglu_bias_reference(
         full_host._storage,
         bias_host._storage,
-        c_ref._storage.as_unsafe_any_origin(),
+        c_ref._storage,
         M,
         N,
     )
 
     var c_tensor = TileTensor(c_device, c_shape)
-    var bias_immut_ptr = rebind[ImmPointer[Scalar[dtype], ImmutAnyOrigin]](
-        bias_tensor.ptr
-    )
     matmul_swiglu_dispatch_sm100[config](
-        c_tensor, a_tensor, b_tensor, ctx, OptionalReg(bias_immut_ptr)
+        c_tensor,
+        a_tensor,
+        b_tensor,
+        ctx,
+        OptionalReg(bias_tensor.unsafe_ptr().as_imm()),
     )
 
     ctx.enqueue_copy(c_host_buf, c_device)

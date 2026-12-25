@@ -63,8 +63,7 @@ from max.gpu import WARP_SIZE, block_idx, lane_id, thread_idx, warp_id
 from std.math import ceildiv
 from max.gpu.sync import barrier
 from max.gpu.compute.arch.mma_apple import _mma_apple_transposable
-from max.gpu.host import DeviceContext
-from std.memory import unsafe_stack_allocation
+from max.gpu.host import DeviceContext, GridBlockLaunchConfig
 
 from layout import Idx, TensorEngine, TileTensor
 from layout.coord import Coord
@@ -599,6 +598,7 @@ struct Matmul2dFp4[
 
     @__name(t"apple_matmul2d_fp4_run_{Self.c_type}")
     @staticmethod
+    @__allow_legacy_any_origin_fields
     def run[
         c_layout: TensorLayout,
         a_layout: TensorLayout,
@@ -610,12 +610,12 @@ struct Matmul2dFp4[
         scale_engine: TensorEngine,
     ](
         c: TileTensor[Self.c_type, c_layout, MutAnyOrigin, Engine=c_engine],
-        a: TileTensor[Self.in_type, a_layout, ImmutAnyOrigin, Engine=a_engine],
+        a: TileTensor[Self.in_type, a_layout, ImmAnyOrigin, Engine=a_engine],
         packed: TileTensor[
-            .uint8, packed_layout, ImmutAnyOrigin, Engine=packed_engine
+            .uint8, packed_layout, ImmAnyOrigin, Engine=packed_engine
         ],
         scales: TileTensor[
-            .float8_e4m3fn, scale_layout, ImmutAnyOrigin, Engine=scale_engine
+            .float8_e4m3fn, scale_layout, ImmAnyOrigin, Engine=scale_engine
         ],
         M_arg: Int32,
         N_arg: Int32,
@@ -660,16 +660,12 @@ struct Matmul2dFp4[
         )
 
         # A frag: base map. B frag: transpose_right map (n, k) w/ k contiguous.
-        var a_rc = Array[_, 8](
-            fill_with_unrolled=lambda [i: Int]() -> Tuple[
-                Int, Int
-            ]: a_frag_coord(lane, i)
+        var a_rc = Array[Tuple[Int, Int], 8](
+            fill_with_unrolled=lambda [i](): a_frag_coord(lane, i)
         )
         # C store: UNCHANGED base bc map (transpose_right permutes only B).
-        var c_rc = Array[_, 16](
-            fill_with_unrolled=lambda [i: Int]() -> Tuple[
-                Int, Int
-            ]: bc_frag_coord(lane, i)
+        var c_rc = Array[Tuple[Int, Int], 16](
+            fill_with_unrolled=lambda [i](): bc_frag_coord(lane, i)
         )
 
         # This lane's fragment (n, k) base for the transpose_right B map. The 16
@@ -699,19 +695,15 @@ struct Matmul2dFp4[
             # zero-fill them (the ragged-M A over-read fix) rather than reading
             # OOB. (The reg `run` is the test-only path; the deep-K production
             # path is `run_smem_decode` below.)
-            var a_frag = Array[_, Self.tm](
-                fill_with_unrolled=lambda [im: Int]() -> SIMD[
-                    .bfloat16, 8
-                ]: loader.load_a_frag[bounded=True](
-                    sg_row0 + im * Self.MMA_M, k0, a_rc
-                )
+            var a_frag = Array[SIMD[.bfloat16, 8], Self.tm](
+                fill_with_unrolled=lambda [im](): loader.load_a_frag[
+                    bounded=True
+                ](sg_row0 + im * Self.MMA_M, k0, a_rc)
             )
 
             # B fragments: decode packed FP4 -> bf16, K-contiguous (coalesced).
-            var b_frag = Array[_, Self.tn](
-                fill_with_unrolled=lambda [jn: Int]() -> SIMD[
-                    .bfloat16, 16
-                ]: loader.decode_b_frag_regc(
+            var b_frag = Array[SIMD[.bfloat16, 16], Self.tn](
+                fill_with_unrolled=lambda [jn](): loader.decode_b_frag_regc(
                     sg_col0 + jn * Self.MMA_N, k0, rb, cb
                 )
             )
@@ -751,12 +743,12 @@ struct Matmul2dFp4[
         scale_engine: TensorEngine,
     ](
         c: TileTensor[Self.c_type, c_layout, MutAnyOrigin, Engine=c_engine],
-        a: TileTensor[Self.in_type, a_layout, ImmutAnyOrigin, Engine=a_engine],
+        a: TileTensor[Self.in_type, a_layout, ImmAnyOrigin, Engine=a_engine],
         packed: TileTensor[
-            .uint8, packed_layout, ImmutAnyOrigin, Engine=packed_engine
+            .uint8, packed_layout, ImmAnyOrigin, Engine=packed_engine
         ],
         scales: TileTensor[
-            .float8_e4m3fn, scale_layout, ImmutAnyOrigin, Engine=scale_engine
+            .float8_e4m3fn, scale_layout, ImmAnyOrigin, Engine=scale_engine
         ],
         M_arg: Int32,
         N_arg: Int32,
@@ -832,26 +824,22 @@ struct Matmul2dFp4[
         # TileTensor view so the cooperative decode store and the per-SG B read
         # are TileTensor indexed (`b_view[n, col]`), in-bounds by construction --
         # no raw SMEM pointer arithmetic.
-        var b_sm = unsafe_stack_allocation[
-            BN * BK, Scalar[Self.in_type], address_space=.SHARED
-        ]()
+        @__address_space(.shared)
+        var b_sm_storage = Array[Scalar[Self.in_type], BN * BK](
+            uninitialized=True
+        )
+        var b_sm = b_sm_storage.unsafe_ptr()
         var b_view = TileTensor(b_sm, Layout(Coord(BN, BK), Coord(BK, Idx[1])))
 
-        var a_rc = Array[_, 8](
-            fill_with_unrolled=lambda [i: Int]() -> Tuple[
-                Int, Int
-            ]: a_frag_coord(lane, i)
+        var a_rc = Array[Tuple[Int, Int], 8](
+            fill_with_unrolled=lambda [i](): a_frag_coord(lane, i)
         )
         # B fragment (n, k) local coords under transpose_right; k contiguous.
-        var b_nk = Array[_, 16](
-            fill_with_unrolled=lambda [i: Int]() -> Tuple[
-                Int, Int
-            ]: bt_frag_coord(lane, i)
+        var b_nk = Array[Tuple[Int, Int], 16](
+            fill_with_unrolled=lambda [i](): bt_frag_coord(lane, i)
         )
-        var c_rc = Array[_, 16](
-            fill_with_unrolled=lambda [i: Int]() -> Tuple[
-                Int, Int
-            ]: bc_frag_coord(lane, i)
+        var c_rc = Array[Tuple[Int, Int], 16](
+            fill_with_unrolled=lambda [i](): bc_frag_coord(lane, i)
         )
 
         # The FP4 decode / A-gather owner: all packed/scale/A/SMEM addressing
@@ -882,6 +870,7 @@ struct Matmul2dFp4[
         var is_m_edge = tg_m_end > M
 
         @inline(.always)
+        @__allow_legacy_any_origin_fields
         def _kloop[bounded: Bool]() {mut accs, imm}:
             var k0 = 0
             while k0 < K:
@@ -894,12 +883,10 @@ struct Matmul2dFp4[
                 # ---- per-SG: read tn register B frags from SMEM, matmul2d ----
                 var ks = 0
                 while ks < BK:
-                    var a_frag = Array[_, Self.tm](
-                        fill_with_unrolled=lambda [im: Int]() -> SIMD[
-                            Self.in_type, 8
-                        ]: loader.load_a_frag[bounded=bounded](
-                            sg_row0 + im * Self.MMA_M, k0 + ks, a_rc
-                        )
+                    var a_frag = Array[SIMD[Self.in_type, 8], Self.tm](
+                        fill_with_unrolled=lambda [im](): loader.load_a_frag[
+                            bounded=bounded
+                        ](sg_row0 + im * Self.MMA_M, k0 + ks, a_rc)
                     )
 
                     def b_frag_at[jn: Int]() {imm} -> SIMD[Self.in_type, 16]:
@@ -1046,8 +1033,10 @@ def enqueue_matmul2d_fp4[
         Int32(m),
         Int32(n),
         Int32(k),
-        grid_dim=(grid_n, grid_m),
-        block_dim=(MM.THREADS_PER_BLOCK),
+        execution_config=GridBlockLaunchConfig(
+            grid_dim=(grid_n, grid_m),
+            block_dim=(MM.THREADS_PER_BLOCK),
+        ),
     )
 
 
@@ -1167,6 +1156,8 @@ def enqueue_matmul2d_fp4_smem[
         Int32(m),
         Int32(n),
         Int32(k),
-        grid_dim=(grid_n, grid_m),
-        block_dim=(MM.THREADS_PER_BLOCK),
+        execution_config=GridBlockLaunchConfig(
+            grid_dim=(grid_n, grid_m),
+            block_dim=(MM.THREADS_PER_BLOCK),
+        ),
     )

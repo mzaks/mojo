@@ -59,12 +59,15 @@ def gemv_tma_kernel[
     BLOCK_SIZE_K: Int,
     ROWS_PER_WARP: Int,
     NUM_PIPELINE_STAGES: Int,
+    c_origin: MutOrigin,
+    a_origin: ImmOrigin,
+    b_origin: ImmOrigin,
 ](
     descriptor_a: TMADescriptor,
     descriptor_b: TMADescriptor,
-    c: TileTensor[dtype, c_layout, MutAnyOrigin],
-    a: TileTensor[dtype, a_layout, MutAnyOrigin],
-    b: TileTensor[dtype, b_layout, MutAnyOrigin],
+    c: TileTensor[dtype, c_layout, c_origin],
+    a: TileTensor[dtype, a_layout, a_origin],
+    b: TileTensor[dtype, b_layout, b_origin],
     M_dev: Int32,
     N_dev: Int32,
     K_dev: Int32,
@@ -75,7 +78,6 @@ def gemv_tma_kernel[
 
     # `Int` is not device-passable; widen the fixed-width args.
     var M = Int(M_dev)
-    var N = Int(N_dev)
     var K = Int(K_dev)
     var bidx = block_idx.x
     var block_row = bidx * BLOCK_SIZE_M
@@ -93,11 +95,13 @@ def gemv_tma_kernel[
     var descriptor_b_ptr = Pointer(to=descriptor_b).unsafe_bitcast[NoneType]()
 
     var a_smem_base = rebind[
-        MutPointer[Scalar[dtype], address_space=.SHARED, MutUntrackedOrigin]
+        MutPointer[
+            Scalar[dtype], address_space=.shared, MutUnsafeUntrackedOrigin
+        ]
     ](
         external_memory[
             Scalar[dtype],
-            address_space=.SHARED,
+            address_space=.shared,
             alignment=128,
             name="tmem_A_dynamic_shared_memory",
         ]()
@@ -120,7 +124,7 @@ def gemv_tma_kernel[
 
     if thread_idx.x == 0:
         comptime for i in range(NUM_PIPELINE_STAGES):
-            tma_mbar[unsafe_offset=i].init()
+            tma_mbar.unsafe_offset(i)[].init()
 
     barrier()
 
@@ -134,7 +138,7 @@ def gemv_tma_kernel[
         # Producer: Thread 0 loads data.
         if thread_idx.x == 0:
             var stage = producer_phase.index()
-            tma_mbar[unsafe_offset=stage].expect_bytes(
+            tma_mbar.unsafe_offset(stage)[].expect_bytes(
                 Int32(
                     BLOCK_SIZE_M * current_block_size * size_of[dtype]()
                     + current_block_size * size_of[dtype]()
@@ -146,7 +150,7 @@ def gemv_tma_kernel[
             ](
                 a_smem_base.unsafe_offset(Int(stage) * a_size),
                 descriptor_a_ptr,
-                Pointer(to=tma_mbar[unsafe_offset=stage]),
+                Pointer(to=tma_mbar.unsafe_offset(stage)[]),
                 (col_offset, block_row),
             )
             cp_async_bulk_tensor_shared_cluster_global[
@@ -154,7 +158,7 @@ def gemv_tma_kernel[
             ](
                 b_smem_base.unsafe_offset(Int(stage) * b_size),
                 descriptor_b_ptr,
-                Pointer(to=tma_mbar[unsafe_offset=stage]),
+                Pointer(to=tma_mbar.unsafe_offset(stage)[]),
                 (col_offset,),
             )
             producer_phase.step()
@@ -163,7 +167,7 @@ def gemv_tma_kernel[
         var stage = consumer_phase.index()
         var phase = consumer_phase.phase()
 
-        tma_mbar[unsafe_offset=stage].wait(phase)
+        tma_mbar.unsafe_offset(stage)[].wait(phase)
 
         # Process current buffer.
         # View this stage's slice of shared memory as the A and B tiles.
@@ -202,7 +206,6 @@ def gemv_tma_kernel[
 def gemv_tma[
     dtype: DType,
 ](
-    c_device: DeviceBuffer[dtype],
     c: TileTensor[mut=True, dtype, ...],
     a_device: DeviceBuffer[dtype],
     a: TileTensor[dtype, ...],
@@ -255,14 +258,17 @@ def gemv_tma[
         BLOCK_SIZE_K,
         ROWS_PER_WARP,
         NUM_PIPELINE_STAGES,
+        c_origin=c.origin,
+        a_origin=ImmOrigin(a.origin),
+        b_origin=ImmOrigin(b.origin),
     ]
 
     ctx.enqueue_function[kernel](
         tma_desc_a,
         tma_desc_b,
         c,
-        a,
-        b,
+        a.as_imm(),
+        b.as_imm(),
         Int32(M),
         Int32(N),
         Int32(K),
@@ -310,9 +316,9 @@ def test_gemv_tma[
     var c_device = ctx.enqueue_create_buffer[dtype](c_size)
     var c_device_ref = ctx.enqueue_create_buffer[dtype](c_size)
 
-    var a_tt = TileTensor(a_device, row_major(a_shape)).as_unsafe_any_origin()
-    var b_tt = TileTensor(b_device, row_major(b_shape)).as_unsafe_any_origin()
-    var c_tt = TileTensor(c_device, row_major(c_shape)).as_unsafe_any_origin()
+    var a_tt = TileTensor(a_device, row_major(a_shape)).as_imm()
+    var b_tt = TileTensor(b_device, row_major(b_shape)).as_imm()
+    var c_tt = TileTensor(c_device, row_major(c_shape))
 
     ctx.enqueue_copy(a_device, a_host_ptr)
     ctx.enqueue_copy(b_device, b_host_ptr)
@@ -321,7 +327,6 @@ def test_gemv_tma[
     ctx.enqueue_copy(c_device_ref, c_host_ref_ptr)
 
     gemv_tma(
-        c_device,
         c_tt,
         a_device,
         a_tt,
@@ -342,7 +347,6 @@ def test_gemv_tma[
         @inline(.always)
         def run_func(ctx: DeviceContext[]) raises {imm}:
             gemv_tma(
-                c_device,
                 c_tt,
                 a_device,
                 a_tt,

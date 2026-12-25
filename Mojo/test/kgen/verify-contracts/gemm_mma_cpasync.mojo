@@ -40,10 +40,8 @@ def ok_launch_cpasync[
     b_engine: TensorEngine,
 ](
     c: TileTensor[DType.bfloat16, c_layout, MutAnyOrigin, Engine=c_engine],
-    act: TileTensor[DType.bfloat16, a_layout, ImmutAnyOrigin, Engine=a_engine],
-    weight: TileTensor[
-        DType.bfloat16, b_layout, ImmutAnyOrigin, Engine=b_engine
-    ],
+    act: TileTensor[DType.bfloat16, a_layout, ImmAnyOrigin, Engine=a_engine],
+    weight: TileTensor[DType.bfloat16, b_layout, ImmAnyOrigin, Engine=b_engine],
     m: Int,
     k: Int,
     n: Int,
@@ -60,7 +58,7 @@ def ok_launch_cpasync[
         or batch < 1
         or batch >= 2147483648
         or batch * m >= 2147483648
-        or c.ptr._extent() < batch * m * n
+        or c.unsafe_ptr()._extent() < batch * m * n
         or Int(act.dim[0]()) < batch
         or Int(act.dim[1]()) < m
         or Int(act.dim[2]()) < k
@@ -110,10 +108,8 @@ def ok_launcher_batched[
     b_engine: TensorEngine,
 ](
     c: TileTensor[DType.bfloat16, c_layout, MutAnyOrigin, Engine=c_engine],
-    act: TileTensor[DType.bfloat16, a_layout, ImmutAnyOrigin, Engine=a_engine],
-    weight: TileTensor[
-        DType.bfloat16, b_layout, ImmutAnyOrigin, Engine=b_engine
-    ],
+    act: TileTensor[DType.bfloat16, a_layout, ImmAnyOrigin, Engine=a_engine],
+    weight: TileTensor[DType.bfloat16, b_layout, ImmAnyOrigin, Engine=b_engine],
     m: Int,
     k: Int,
     n: Int,
@@ -134,7 +130,7 @@ def ok_launcher_batched[
         or batch >= 2147483648
         or batch * m >= 2147483648
         or batch * n >= 2147483648
-        or c.ptr._extent() < batch * m * n
+        or c.unsafe_ptr()._extent() < batch * m * n
         or Int(act.dim[0]()) < batch
         or Int(act.dim[1]()) < m
         or Int(act.dim[2]()) < k
@@ -155,10 +151,8 @@ def ok_launcher_2d[
     b_engine: TensorEngine,
 ](
     c: TileTensor[DType.bfloat16, c_layout, MutAnyOrigin, Engine=c_engine],
-    act: TileTensor[DType.bfloat16, a_layout, ImmutAnyOrigin, Engine=a_engine],
-    weight: TileTensor[
-        DType.bfloat16, b_layout, ImmutAnyOrigin, Engine=b_engine
-    ],
+    act: TileTensor[DType.bfloat16, a_layout, ImmAnyOrigin, Engine=a_engine],
+    weight: TileTensor[DType.bfloat16, b_layout, ImmAnyOrigin, Engine=b_engine],
     m: Int,
     k: Int,
     n: Int,
@@ -174,7 +168,7 @@ def ok_launcher_2d[
         or n > 2147483648 - 16
         or k < 0
         or k >= 2147483648
-        or c.ptr._extent() < m * n
+        or c.unsafe_ptr()._extent() < m * n
         or Int(act.dim[0]()) < m
         or Int(act.dim[1]()) < k
         or Int(weight.dim[0]()) < n

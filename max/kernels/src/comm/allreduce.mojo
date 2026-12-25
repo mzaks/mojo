@@ -105,7 +105,7 @@ For the naive allreduce (no P2P) per-device flow and staging details, see the
 `_allreduce_naive_single` docstring in this file.
 """
 
-from std.atomic import Atomic, Ordering, fence
+from std.atomic import fence
 from std.collections import Array
 from std.math.uutils import ualign_down
 from std.math import ceildiv, clamp
@@ -138,9 +138,14 @@ from max.gpu.sync import barrier
 from max.gpu.primitives.grid_controls import (
     PDL,
     PDLLevel,
-    pdl_launch_attributes,
+    pdl_launch_config,
 )
-from max.gpu.host import DeviceBuffer, DeviceContext, get_gpu_target
+from max.gpu.host import (
+    DeviceBuffer,
+    DeviceContext,
+    GridBlockLaunchConfig,
+    default_accelerator,
+)
 
 from std.utils import StaticTuple
 from std.utils.numerics import get_accum_type
@@ -165,6 +170,7 @@ from .lamport import (
     Lamport,
     LamportGeneration,
     has_neg_zero,
+    lamport_arrive,
     remove_neg_zero,
     set_neg_zero,
 )
@@ -215,11 +221,42 @@ comptime LAMPORT_NARROW_BAND_MIN_BYTES = 16 * KB
 comptime LAMPORT_NARROW_BAND_MAX_BYTES = 128 * KB
 """Per-rank message size (exclusive) below which the narrow launch wins."""
 
+comptime LAMPORT_TWO_SHOT_BLOCK_SIZE = 256
+"""Block size of the two-shot Lamport kernel; one thread owns a partition pack."""
+
+comptime LAMPORT_TWO_SHOT_MIN_BYTES = 768 * KB
+"""Per-rank message size (exclusive) above which 4x sm_100a takes the two-shot
+Lamport kernel.
+
+In device graphs over a producer kernel (bench_allreduce_graph.yaml, bf16), the
+two-shot kernel loses to the one-shot kernel at 768 KiB (8.87 vs 8.40 us) and
+beats it at 1 MiB (9.34 vs 9.78 us)."""
+
+
+@inline(.always)
+def _lamport_max_bytes[ngpus: Int]() -> Int:
+    """Returns the largest per-rank message a Lamport kernel takes.
+
+    The one-shot kernel fills a whole slot of every peer, so it takes
+    `Lamport.MAX_SMALL_MESSAGE_BYTES`. The two-shot kernel's two phases each
+    fill a `1 / ngpus` share of the slots, so it takes `ngpus / 2` times that.
+
+    Parameters:
+        ngpus: Number of ranks in the collective.
+
+    Returns:
+        The larger of the two kernels' limits, in bytes.
+    """
+    return max(
+        Lamport.MAX_SMALL_MESSAGE_BYTES,
+        ngpus * (Lamport.MAX_PACKS // 2) * Lamport.ATOMIC_BYTES,
+    )
+
+
 # Tuning table to get num_blocks for allreduce.
 
 
-@fieldwise_init
-struct AllReduceAlgorithm(EnumLike, TrivialRegisterPassable, Writable):
+enum AllReduceAlgorithm(Equatable, TrivialRegisterPassable, Writable):
     """Selects which P2P allreduce kernel `_allreduce_p2p` launches.
 
     Replaces the former pair of `use_2stage` / `use_lamport` booleans with a
@@ -227,44 +264,12 @@ struct AllReduceAlgorithm(EnumLike, TrivialRegisterPassable, Writable):
     combinations such as "2-stage and Lamport").
     """
 
-    var _value: Int
-
-    comptime ONE_STAGE = Self(0)
+    case ONE_STAGE
     """Latency-bound: every block reads all peers and reduces directly."""
-    comptime TWO_STAGE = Self(1)
+    case TWO_STAGE
     """Bandwidth-bound: reduce-scatter into peer payloads, then all-gather."""
-    comptime LAMPORT = Self(2)
+    case LAMPORT
     """Barrier-free negative-zero sentinel path (small messages only)."""
-
-    comptime _enum_case_names = ParameterList.of[
-        "ONE_STAGE".value,
-        "TWO_STAGE".value,
-        "LAMPORT".value,
-    ].values
-
-    comptime _enum_case_types = TypeList.splat[
-        ParameterList[Self._enum_case_names].length, Tuple[]
-    ].values
-
-    @inline(.always)
-    def _get_enum_discriminant(self) -> Int:
-        return Int(self._value)
-
-    @inline(.always)
-    def _unsafe_get_enum_payload[
-        id: Int
-    ](ref self) -> ref[self] TypeList[Trait=AnyType, Self._enum_case_types]()[
-        id
-    ]:
-        comptime assert False, "AllReduceAlgorithm has no payload"
-
-    @inline(.always)
-    def __eq__(self, other: Self) -> Bool:
-        return self._value == other._value
-
-    @inline(.always)
-    def __ne__(self, other: Self) -> Bool:
-        return self._value != other._value
 
     def write_to(self, mut writer: Some[Writer]):
         """Writes the human-readable algorithm name.
@@ -277,7 +282,7 @@ struct AllReduceAlgorithm(EnumLike, TrivialRegisterPassable, Writable):
                 writer.write("1_stage")
             case .TWO_STAGE:
                 writer.write("2_stage")
-            case _:
+            case .LAMPORT:
                 writer.write("lamport")
 
 
@@ -433,9 +438,13 @@ comptime allreduce_tuning_table = Table(
             num_blocks=512,
             algorithm=AllReduceAlgorithm.ONE_STAGE,
         ),
+        # 4xB200: Lamport through 2 MiB, the two-shot kernel's limit. In
+        # device graphs over a producer kernel (bench_allreduce_graph.yaml,
+        # bf16), it beats 1-stage by 1.98 us at 1.125 MiB (9.50 vs 11.48 us),
+        # 2.67 us at 1.5 MiB and 3.06 us at 2 MiB.
         AllReduceTuningConfig(
             ngpus=4,
-            num_bytes=(1 * MB),
+            num_bytes=(2 * MB),
             sm_version="sm_100a",
             num_blocks=512,
             algorithm=AllReduceAlgorithm.LAMPORT,
@@ -530,6 +539,27 @@ comptime allreduce_tuning_table = Table(
             num_blocks=64,
             algorithm=AllReduceAlgorithm.ONE_STAGE,
         ),
+        # 4xMI355 2-stage: fewer blocks win between 4 MB and 64 MB (32 blocks
+        # 2-4% faster than 64; 128 and 256 blocks 5-15% slower). Outside that
+        # range 64 blocks stay. `allreduce` applies the override only to the
+        # P2P 2-stage kernel.
+        AllReduceTuningConfig(
+            ngpus=4,
+            # An entry covers sizes up to its `num_bytes`, so this ends just
+            # below 4 MB, the first measured size.
+            num_bytes=(4 * MB - 1),
+            sm_version="CDNA4",
+            num_blocks=64,
+            algorithm=AllReduceAlgorithm.TWO_STAGE,
+        ),
+        AllReduceTuningConfig(
+            ngpus=4,
+            num_bytes=(64 * MB),
+            sm_version="CDNA4",
+            num_blocks=64,
+            algorithm=AllReduceAlgorithm.TWO_STAGE,
+            allreduce_num_blocks=32,
+        ),
         AllReduceTuningConfig(
             ngpus=4,
             num_bytes=(2 * GB),
@@ -576,7 +606,7 @@ def _naive_reduce_kernel[
     dtype: DType
 ](
     dst_buf: MutPointer[Scalar[dtype], MutAnyOrigin],
-    src_buf: ImmPointer[Scalar[dtype], ImmutAnyOrigin],
+    src_buf: ImmPointer[Scalar[dtype], ImmAnyOrigin],
     num_elements: Int32,
 ):
     """
@@ -598,7 +628,7 @@ def _naive_reduce_kernel[
 
     # Each thread handles multiple elements with striding
     for i in range(tid, _num_elements, stride):
-        dst_buf[i] += src_buf[i]
+        dst_buf.unsafe_offset(i)[] += src_buf.unsafe_offset(i)[]
 
 
 @__name(t"naive_reduce_with_lambda_{dtype}")
@@ -609,7 +639,7 @@ def _naive_reduce_kernel_with_lambda[
     OutputLambdaType: CollectiveEpilogueFn,
 ](
     output_layout: out_layout,
-    src_buf: ImmPointer[Scalar[dtype], ImmutAnyOrigin],
+    src_buf: ImmPointer[Scalar[dtype], ImmAnyOrigin],
     num_elements: Int32,
     output_lambda: OutputLambdaType,
 ):
@@ -619,7 +649,7 @@ def _naive_reduce_kernel_with_lambda[
     pre-ragged vector epilogue), then grid-strided scalar loads for any tail when
     ``num_elements`` is not a multiple of SIMD width.
     """
-    comptime simd_width = simd_width_of[dtype, target=get_gpu_target()]()
+    comptime simd_width = simd_width_of[dtype, target=default_accelerator()]()
     comptime simd_align = align_of[SIMD[dtype, simd_width]]()
     comptime scalar_align = align_of[SIMD[dtype, 1]]()
     var global_tid = global_idx.x
@@ -813,8 +843,10 @@ def _allreduce_naive_single_ptr[
                 accum,
                 dev_inputs[my_rank],
                 Int32(num_elements),
-                grid_dim=grid_size,
-                block_dim=BLOCK_SIZE,
+                execution_config=GridBlockLaunchConfig(
+                    grid_dim=grid_size,
+                    block_dim=BLOCK_SIZE,
+                ),
             )
         else:
             ctx.enqueue_copy(scratch, dev_inputs[i])
@@ -822,8 +854,10 @@ def _allreduce_naive_single_ptr[
                 accum,
                 scratch,
                 Int32(num_elements),
-                grid_dim=grid_size,
-                block_dim=BLOCK_SIZE,
+                execution_config=GridBlockLaunchConfig(
+                    grid_dim=grid_size,
+                    block_dim=BLOCK_SIZE,
+                ),
             )
 
     # Apply elementwise epilogue to write into the output buffer.
@@ -836,9 +870,11 @@ def _allreduce_naive_single_ptr[
         output_layout,
         accum,
         Int32(num_elements),
+        execution_config=GridBlockLaunchConfig(
+            grid_dim=grid_epilogue,
+            block_dim=BLOCK_SIZE,
+        ),
         host_args=(output_lambda,),
-        grid_dim=grid_epilogue,
-        block_dim=BLOCK_SIZE,
     )
 
 
@@ -846,6 +882,7 @@ def _allreduce_naive_single_ptr[
     MAX_THREADS_PER_BLOCK_METADATA=StaticTuple[Int32, 1](Int32(BLOCK_SIZE))
 )
 @__name(t"allreduce_2stage_{dtype}_{use_multimem}")
+@__allow_legacy_any_origin_fields
 def _allreduce_2stage_kernel[
     dtype: DType,
     ngpus: Int,
@@ -860,7 +897,7 @@ def _allreduce_2stage_kernel[
 ](
     output_layout: out_layout,
     src_tensors: Array[
-        TileTensor[dtype, in_layout, ImmutAnyOrigin, Engine=in_engine],
+        TileTensor[dtype, in_layout, ImmAnyOrigin, Engine=in_engine],
         1 if use_multimem else ngpus,
     ],
     rank_sigs: Array[MutPointer[Signal, MutAnyOrigin], ngpus],
@@ -919,8 +956,8 @@ def _allreduce_2stage_kernel[
         # Round-robin access pattern to balance NVLink traffic across GPUs.
         # Skip Signal header.
         comptime PtrType = MutPointer[Scalar[dtype], MutAnyOrigin]
-        var tmps = Array[_, ngpus](
-            fill_with_unrolled=lambda [i: Int]() -> PtrType: (
+        var tmps = Array[PtrType, ngpus](
+            fill_with_unrolled=lambda [i](): (
                 rank_sigs[circular_add[ngpus](_my_rank, i)].unsafe_offset(1)
             ).unsafe_bitcast[Scalar[dtype]]()
         )
@@ -962,8 +999,8 @@ def _allreduce_2stage_kernel[
             src_tensors[0][elem_start : (elem_start + n_elements)]
         )
         # Round-robin access pattern to balance NVLink traffic across GPUs.
-        var sliced_tiles = Array[_, num_tensors](
-            fill_with_unrolled=lambda [i: Int]() -> SlicedTile: src_tensors[
+        var sliced_tiles = Array[SlicedTile, num_tensors](
+            fill_with_unrolled=lambda [i](): src_tensors[
                 0 if num_tensors
                 == 1 else circular_add[num_tensors](_my_rank, i)
             ][elem_start : (elem_start + n_elements)]
@@ -1108,7 +1145,7 @@ def _allreduce_1stage_reduce_store_one[
 ](
     elem_idx: Int,
     ptrs: Array[
-        TileTensor[dtype, in_layout, ImmutAnyOrigin, Engine=in_engine],
+        TileTensor[dtype, in_layout, ImmAnyOrigin, Engine=in_engine],
         num_tensors,
     ],
     output_layout: out_layout,
@@ -1141,6 +1178,7 @@ def _allreduce_1stage_reduce_store_one[
     MAX_THREADS_PER_BLOCK_METADATA=StaticTuple[Int32, 1](Int32(BLOCK_SIZE))
 )
 @__name(t"allreduce_1stage_{dtype}_{use_multimem}")
+@__allow_legacy_any_origin_fields
 def _allreduce_1stage_kernel[
     dtype: DType,
     ngpus: Int,
@@ -1155,7 +1193,7 @@ def _allreduce_1stage_kernel[
 ](
     output_layout: out_layout,
     src_tensors: Array[
-        TileTensor[dtype, in_layout, ImmutAnyOrigin, Engine=in_engine],
+        TileTensor[dtype, in_layout, ImmAnyOrigin, Engine=in_engine],
         1 if use_multimem else ngpus,
     ],
     rank_sigs: Array[MutPointer[Signal, MutAnyOrigin], ngpus],
@@ -1201,7 +1239,7 @@ def _allreduce_1stage_kernel[
     ``simd_width`` vectors (input size must remain SIMD-aligned).
     """
     comptime accum_type = get_accum_type[dtype]()
-    comptime simd_width = simd_width_of[dtype, target=get_gpu_target()]()
+    comptime simd_width = simd_width_of[dtype, target=default_accelerator()]()
     comptime alignment = align_of[SIMD[dtype, simd_width]]()
 
     var global_tid = global_idx.x
@@ -1211,7 +1249,7 @@ def _allreduce_1stage_kernel[
     var my_sig = rank_sigs[_my_rank]
 
     comptime TileType = TileTensor[
-        dtype, in_layout, ImmutAnyOrigin, Engine=in_engine
+        dtype, in_layout, ImmAnyOrigin, Engine=in_engine
     ]
     # Input pointers in GLOBAL rank order (0, 1, ..., ngpus - 1) on every
     # rank, so every rank rounds the float sum identically and replicas agree
@@ -1222,8 +1260,8 @@ def _allreduce_1stage_kernel[
         # Two terms sum to the same bits in either order, so keep the
         # round-robin order, which also balances the reads.
         ptrs = rebind[type_of(ptrs)](
-            Array[_, ngpus](
-                fill_with_unrolled=lambda [i: Int]() -> TileType: src_tensors[
+            Array[TileType, ngpus](
+                fill_with_unrolled=lambda [i](): src_tensors[
                     circular_add[ngpus](_my_rank, i)
                 ]
             )
@@ -1265,7 +1303,7 @@ def _allreduce_1stage_kernel[
                     # loads of every iteration.
                     comptime PeerPtr = type_of(ptrs_ngpus[0].unsafe_ptr())
                     var peer_ptrs = Array[PeerPtr, ngpus](
-                        fill_with_unrolled=lambda [i: Int]() -> PeerPtr: (
+                        fill_with_unrolled=lambda [i](): (
                             ptrs_ngpus[i].unsafe_ptr()
                         )
                     )
@@ -1347,6 +1385,7 @@ def _lamport_supported() -> Bool:
     MAX_THREADS_PER_BLOCK_METADATA=StaticTuple[Int32, 1](Int32(BLOCK_SIZE))
 )
 @__name(t"allreduce_lamport_{dtype}_{use_fence}")
+@__allow_legacy_any_origin_fields
 def _allreduce_lamport_kernel[
     dtype: DType,
     ngpus: Int,
@@ -1360,7 +1399,7 @@ def _allreduce_lamport_kernel[
 ](
     output_layout: out_layout,
     src_tensors: Array[
-        TileTensor[dtype, in_layout, ImmutAnyOrigin, Engine=in_engine], ngpus
+        TileTensor[dtype, in_layout, ImmAnyOrigin, Engine=in_engine], ngpus
     ],
     rank_sigs: Array[MutPointer[Signal, MutAnyOrigin], ngpus],
     num_elements: Int32,
@@ -1393,7 +1432,11 @@ def _allreduce_lamport_kernel[
        writer wrote (`prev_num_packs`, 16-byte packs), priming it for reuse (a
        short tail loop covers any leftover when the previous call was larger);
     7. advance this rank's generation counter exactly once (grid-barrier
-       epilogue), recording this call's pack count for the next call's clear.
+       epilogue, counted by `lamport_arrive`), recording this call's pack count
+       for the next call's clear.
+
+    The 4-GPU Moka component of this kernel is
+    `Kernels/moka/test/allreduce/lamport_allreduce_plan.mojo`.
 
     The generation counter (`flag`) and clear extent (`prev_num_packs`) are
     read from and advanced in this rank's device-resident `Signal.lamport_state`
@@ -1449,8 +1492,8 @@ def _allreduce_lamport_kernel[
     # Peer comm-region bases in round-robin order (balances NVLink/XGMI traffic
     # the same way the existing kernels do).
     comptime PtrType = MutPointer[Scalar[dtype], MutAnyOrigin]
-    var peer_regions = Array[_, ngpus](
-        fill_with_unrolled=lambda [i: Int]() -> PtrType: rank_sigs[
+    var peer_regions = Array[PtrType, ngpus](
+        fill_with_unrolled=lambda [i](): rank_sigs[
             circular_add[ngpus](_my_rank, i)
         ][].lamport_region_ptr[dtype]()
     )
@@ -1509,7 +1552,7 @@ def _allreduce_lamport_kernel[
 
             # (c) Optional release fence (default off; see slice-2 result).
             comptime if use_fence:
-                fence[ordering=Ordering.RELEASE, scope=StaticString("")]()
+                fence[ordering=.release, scope=StaticString("")]()
 
             # (d) Poll the `ngpus - 1` remote slots in this rank's own buffer,
             # re-reading every slot until none still hold the sentinel. This
@@ -1537,7 +1580,7 @@ def _allreduce_lamport_kernel[
                     ](slot_off * atomic_width)
                     done = not has_neg_zero[dtype, atomic_width](packs[1])
                 comptime if use_fence:
-                    fence[ordering=Ordering.ACQUIRE, scope=StaticString("")]()
+                    fence[ordering=.acquire, scope=StaticString("")]()
                 accum = local.cast[accum_type]() + packs[1].cast[accum_type]()
             else:
                 comptime for r in range(ngpus):
@@ -1560,7 +1603,7 @@ def _allreduce_lamport_kernel[
                                     done = False
                         comptime if use_fence:
                             fence[
-                                ordering=Ordering.ACQUIRE,
+                                ordering=.acquire,
                                 scope=StaticString(""),
                             ]()
                         accum = packs[0].cast[accum_type]()
@@ -1602,8 +1645,8 @@ def _allreduce_lamport_kernel[
         # intra-GPU block-arrival counter.
         barrier()
         if thread_idx.x == 0:
-            var arrived = Atomic.fetch_add(
-                state.unsafe_offset(Lamport.STATE_ARRIVAL), UInt32(1)
+            var arrived = lamport_arrive[ngpus](
+                state.unsafe_offset(Lamport.STATE_ARRIVAL)
             )
             if Int(arrived) == grid_dim.x - 1:
                 state.unsafe_store[volatile=True](
@@ -1612,6 +1655,241 @@ def _allreduce_lamport_kernel[
                 )
                 state.unsafe_store[volatile=True](
                     Lamport.STATE_PREV_PACKS, UInt32(num_packs)
+                )
+                state.unsafe_store[volatile=True](
+                    Lamport.STATE_ARRIVAL, UInt32(0)
+                )
+
+
+@__llvm_metadata(
+    MAX_THREADS_PER_BLOCK_METADATA=StaticTuple[Int32, 1](Int32(BLOCK_SIZE))
+)
+@__name(t"allreduce_lamport_2shot_{dtype}")
+@__allow_legacy_any_origin_fields
+def _allreduce_lamport_2shot_kernel[
+    dtype: DType,
+    ngpus: Int,
+    in_layout: TensorLayout,
+    in_engine: TensorEngine,
+    out_layout: TensorLayout,
+    *,
+    BLOCK_SIZE: Int,
+    OutputLambdaType: CollectiveEpilogueFn,
+](
+    output_layout: out_layout,
+    src_tensors: Array[
+        TileTensor[dtype, in_layout, ImmAnyOrigin, Engine=in_engine], ngpus
+    ],
+    rank_sigs: Array[MutPointer[Signal, MutAnyOrigin], ngpus],
+    num_elements: Int32,
+    my_rank: Int32,
+    output_lambda: OutputLambdaType,
+):
+    """Two-shot Lamport allreduce: a reduce-scatter, then an all-gather, each a
+    push-then-poll exchange on the negative-zero sentinel.
+
+    Rank `r` owns the `part_packs = ceil(num_packs / ngpus)` packs from
+    `r * part_packs`. In phase 1 each thread pushes pack `i` of every peer's
+    partition to that peer, polls the peers' pushes of pack `i` of its own
+    partition, and sums them with its own in global rank order. In phase 2 it
+    writes that sum, pushes it to every peer, then polls and writes the peers'
+    sums. A rank pushes `(ngpus - 1) * part_packs` packs a phase, which at four
+    ranks is half of what the one-shot kernel pushes, for one more
+    push-then-poll round trip.
+
+    It shares the one-shot kernel's region, generations and clear protocol:
+    slot `s` of a generation holds rank `s`'s phase-1 packs at
+    `[0, part_packs)` and its phase-2 packs at `[part_packs, 2 * part_packs)`,
+    so the call records `2 * part_packs` as its written extent, and the next
+    call of either kernel clears that much of every peer slot.
+
+    A sum that rounds to `-0.0` is pushed as `+0.0`, so every rank writes
+    `+0.0` for it, where the other kernels may write `-0.0`.
+
+    Parameters:
+        dtype: Data dtype of tensor elements (bf16/fp16/fp32 transport).
+        ngpus: Number of GPUs participating.
+        in_layout: Layout of the input TileTensors.
+        in_engine: Storage engine of the input TileTensors.
+        out_layout: Layout of the output TileTensor.
+        BLOCK_SIZE: Number of threads per block.
+        OutputLambdaType: The type of `output_lambda`.
+
+    Args:
+        output_layout: Layout of the output, which `output_lambda` writes.
+        src_tensors: Input buffers from all GPUs.
+        rank_sigs: Signal pointers; the Lamport comm region and
+            `lamport_state` follow the header.
+        num_elements: Number of elements to reduce, a whole number of 128-bit
+            packs.
+        my_rank: Current GPU rank.
+        output_lambda: Elementwise output epilogue, passed by host layout.
+    """
+    comptime assert (
+        _lamport_supported()
+    ), "Lamport allreduce support not established on this hardware."
+    comptime accum_type = get_accum_type[dtype]()
+    comptime atomic_width = Lamport.ATOMIC_BYTES // size_of[dtype]()
+    comptime assert (
+        atomic_width * size_of[dtype]() == 16
+    ), "Lamport pack must be exactly 16 bytes (the 128-bit atomic width)."
+    comptime alignment = align_of[SIMD[dtype, atomic_width]]()
+    comptime slot_packs = Lamport.MAX_PACKS
+    comptime gen_stride_packs = ngpus * slot_packs
+
+    # The setup sits inside the PDL scope: values live across its wait call
+    # are spilled around it.
+    with PDL():
+        var global_tid = global_idx.x
+        var total_threads = grid_dim.x * BLOCK_SIZE
+        var _my_rank = Int(my_rank)
+        var num_packs = Int(num_elements) // atomic_width
+        var part_packs = ceildiv(num_packs, ngpus)
+
+        var my_region = rank_sigs[_my_rank][].lamport_region_ptr[dtype]()
+        comptime PtrType = MutPointer[Scalar[dtype], MutAnyOrigin]
+        var peer_regions = Array[PtrType, ngpus](
+            fill_with_unrolled=lambda [i](): rank_sigs[
+                circular_add[ngpus](_my_rank, i)
+            ][].lamport_region_ptr[dtype]()
+        )
+        var sentinel = set_neg_zero[dtype, atomic_width]()
+        var src = src_tensors[_my_rank].address_space_cast[
+            _target_address_space
+        ]()
+
+        var state = rank_sigs[_my_rank][].lamport_state_ptr()
+        var flag = Int(
+            state.unsafe_load[width=1, volatile=True](Lamport.STATE_FLAG)
+        )
+        var clear_packs = Int(
+            state.unsafe_load[width=1, volatile=True](Lamport.STATE_PREV_PACKS)
+        )
+        var data_gen_off = LamportGeneration.data_index(flag) * gen_stride_packs
+        var clear_gen_off = (
+            LamportGeneration.clear_index(flag) * gen_stride_packs
+        )
+        var push_off = data_gen_off + _my_rank * slot_packs
+
+        for i in range(global_tid, part_packs, total_threads):
+            # Phase 1: send pack `i` of each peer's partition to that peer.
+            comptime for k in range(1, ngpus):
+                var pack = circular_add[ngpus](_my_rank, k) * part_packs + i
+                if pack < num_packs:
+                    var v = remove_neg_zero[dtype, atomic_width](
+                        src.load[width=atomic_width, alignment=alignment](
+                            (pack * atomic_width,)
+                        )
+                    )
+                    peer_regions[k].unsafe_store[
+                        width=atomic_width, alignment=alignment, volatile=True
+                    ]((push_off + i) * atomic_width, v)
+
+            var own = _my_rank * part_packs + i
+            if own < num_packs:
+                var packs = Array[SIMD[dtype, atomic_width], ngpus](
+                    uninitialized=True
+                )
+                var accum = SIMD[accum_type, atomic_width](0)
+                comptime for r in range(ngpus):
+                    if _my_rank == r:
+                        packs[r] = remove_neg_zero[dtype, atomic_width](
+                            src.load[width=atomic_width, alignment=alignment](
+                                (own * atomic_width,)
+                            )
+                        )
+                        var done = False
+                        while not done:
+                            done = True
+                            comptime for k in range(1, ngpus):
+                                comptime g = (r + k) % ngpus
+                                packs[g] = my_region.unsafe_load[
+                                    width=atomic_width,
+                                    alignment=alignment,
+                                    volatile=True,
+                                ](
+                                    (data_gen_off + g * slot_packs + i)
+                                    * atomic_width
+                                )
+                                if has_neg_zero[dtype, atomic_width](packs[g]):
+                                    done = False
+                        accum = packs[0].cast[accum_type]()
+                        comptime for g in range(1, ngpus):
+                            accum += packs[g].cast[accum_type]()
+                var reduced = remove_neg_zero[dtype, atomic_width](
+                    accum.cast[dtype]()
+                )
+
+                # Phase 2: write the sum and send it to every peer.
+                output_lambda[width=atomic_width, alignment=alignment](
+                    output_layout.idx2crd(own * atomic_width), reduced
+                )
+                comptime for k in range(1, ngpus):
+                    peer_regions[k].unsafe_store[
+                        width=atomic_width, alignment=alignment, volatile=True
+                    ]((push_off + part_packs + i) * atomic_width, reduced)
+
+            # Phase 2: poll and write the peers' sums of their pack `i`.
+            comptime for k in range(1, ngpus):
+                var g = circular_add[ngpus](_my_rank, k)
+                var pack = g * part_packs + i
+                if pack < num_packs:
+                    var slot_off = (
+                        data_gen_off + g * slot_packs + part_packs + i
+                    ) * atomic_width
+                    var v = my_region.unsafe_load[
+                        width=atomic_width, alignment=alignment, volatile=True
+                    ](slot_off)
+                    while has_neg_zero[dtype, atomic_width](v):
+                        v = my_region.unsafe_load[
+                            width=atomic_width,
+                            alignment=alignment,
+                            volatile=True,
+                        ](slot_off)
+                    output_lambda[width=atomic_width, alignment=alignment](
+                        output_layout.idx2crd(pack * atomic_width), v
+                    )
+
+            # Clear this thread's two indices of every peer slot in the
+            # generation reused two calls from now, within the previous
+            # writer's extent.
+            comptime for k in range(1, ngpus):
+                var peer = circular_add[ngpus](_my_rank, k)
+                var base = clear_gen_off + peer * slot_packs
+                if i < clear_packs:
+                    my_region.unsafe_store[
+                        width=atomic_width, alignment=alignment, volatile=True
+                    ]((base + i) * atomic_width, sentinel)
+                if part_packs + i < clear_packs:
+                    my_region.unsafe_store[
+                        width=atomic_width, alignment=alignment, volatile=True
+                    ]((base + part_packs + i) * atomic_width, sentinel)
+
+        # The previous call may have written past this call's `2 * part_packs`.
+        for cp in range(
+            2 * part_packs + global_tid, clear_packs, total_threads
+        ):
+            comptime for k in range(1, ngpus):
+                var peer = circular_add[ngpus](_my_rank, k)
+                my_region.unsafe_store[
+                    width=atomic_width, alignment=alignment, volatile=True
+                ](
+                    (clear_gen_off + peer * slot_packs + cp) * atomic_width,
+                    sentinel,
+                )
+
+        barrier()
+        if thread_idx.x == 0:
+            var arrived = lamport_arrive[ngpus](
+                state.unsafe_offset(Lamport.STATE_ARRIVAL)
+            )
+            if Int(arrived) == grid_dim.x - 1:
+                state.unsafe_store[volatile=True](
+                    Lamport.STATE_FLAG,
+                    UInt32(LamportGeneration.advance(flag)),
+                )
+                state.unsafe_store[volatile=True](
+                    Lamport.STATE_PREV_PACKS, UInt32(2 * part_packs)
                 )
                 state.unsafe_store[volatile=True](
                     Lamport.STATE_ARRIVAL, UInt32(0)
@@ -1630,6 +1908,7 @@ def _allreduce_lamport_p2p[
     out_layout: TensorLayout,
     pdl_level: PDLLevel,
     use_fence: Bool = False,
+    shots: Int = get_defined_int["ALLREDUCE_LAMPORT_SHOTS", 0](),
 ](
     list_of_in_tensors: Array[
         TileTensor[dtype, in_layout, in_origin, Engine=in_engine], ngpus
@@ -1644,9 +1923,13 @@ def _allreduce_lamport_p2p[
     """Launches the barrier-free Lamport allreduce on this GPU.
 
     Requires whole 128-bit packs (`num_elements % atomic_width == 0`) and a
-    per-rank message no larger than `Lamport.MAX_SMALL_MESSAGE_BYTES`; callers
+    per-rank message no larger than `_lamport_max_bytes[ngpus]()`; callers
     that cannot meet these must route to `_allreduce_p2p` (the 1-stage fallback)
-    instead. The generation counter and clear extent are device-resident in each
+    instead. `shots` picks the kernel: 1 for the one-shot kernel, 2 for the
+    two-shot kernel, and 0 for the size rule (`LAMPORT_TWO_SHOT_MIN_BYTES` at
+    4 GPUs on sm_100a, the one-shot kernel elsewhere). A message too large for
+    the one-shot kernel takes the two-shot kernel whatever `shots` says. The
+    `ALLREDUCE_LAMPORT_SHOTS` define sets its default for benchmarking. The generation counter and clear extent are device-resident in each
     rank's `Signal.lamport_state` (advanced in-kernel); the signal buffers must
     have been sentinel-initialized once (e.g. via `Signals.buffers()` /
     `init_signal_buffer`) before the first call.
@@ -1664,12 +1947,12 @@ def _allreduce_lamport_p2p[
             "Lamport allreduce requires the element count to be a multiple of"
             " the 128-bit pack width (whole 128-bit packs)"
         )
-    if num_bytes > Lamport.MAX_SMALL_MESSAGE_BYTES:
+    comptime max_bytes = _lamport_max_bytes[ngpus]()
+    if num_bytes > max_bytes:
         raise Error(
             String(
                 t"Lamport allreduce message exceeds reserved workspace ("
-                t"{num_bytes} > {Lamport.MAX_SMALL_MESSAGE_BYTES} bytes); route"
-                t" to the 1-stage path"
+                t"{num_bytes} > {max_bytes} bytes); route to the 1-stage path"
             )
         )
 
@@ -1682,8 +1965,8 @@ def _allreduce_lamport_p2p[
         .as_unsafe_any_origin()
     )
     comptime FlatLayout = FlatIn.LayoutType
-    var flat_inputs = Array[_, ngpus](
-        fill_with=lambda (i: Int) -> FlatIn: list_of_in_tensors[i]
+    var flat_inputs = Array[FlatIn, ngpus](
+        fill_with=lambda i: list_of_in_tensors[i]
         .reshape(row_major(num_elements))
         .as_imm()
         .as_unsafe_any_origin()
@@ -1732,6 +2015,51 @@ def _allreduce_lamport_p2p[
         num_bytes > LAMPORT_NARROW_BAND_MIN_BYTES
         and num_bytes < LAMPORT_NARROW_BAND_MAX_BYTES
     )
+
+    # The two-shot kernel pushes `(ngpus - 1) / ngpus` of the message a phase
+    # where the one-shot kernel pushes `ngpus - 1` messages, for one more
+    # round trip, so it takes the larger messages.
+    # `ALLREDUCE_LAMPORT_TWO_SHOT_MIN_BYTES` moves the size rule for
+    # benchmarking.
+    comptime two_shot_min_bytes = get_defined_int[
+        "ALLREDUCE_LAMPORT_TWO_SHOT_MIN_BYTES",
+        LAMPORT_TWO_SHOT_MIN_BYTES if ngpus == 4
+        and sm_version == "sm_100a" else Int.max,
+    ]()
+    var part_packs = ceildiv(num_elements // atomic_width, ngpus)
+    var use_two_shot = 2 * part_packs <= Lamport.MAX_PACKS and (
+        num_bytes > Lamport.MAX_SMALL_MESSAGE_BYTES
+        or shots == 2
+        or (shots == 0 and num_bytes > two_shot_min_bytes)
+    )
+    if use_two_shot:
+        comptime two_shot_kernel = _allreduce_lamport_2shot_kernel[
+            dtype,
+            ngpus,
+            FlatLayout,
+            in_engine,
+            out_layout,
+            BLOCK_SIZE=LAMPORT_TWO_SHOT_BLOCK_SIZE,
+            OutputLambdaType=OutputLambdaType,
+        ]
+        ctx.enqueue_function[two_shot_kernel](
+            output_layout,
+            flat_inputs,
+            rank_sigs,
+            Int32(num_elements),
+            Int32(my_rank),
+            host_args=(output_lambda,),
+            execution_config=pdl_launch_config(
+                grid_dim=clamp(
+                    ceildiv(part_packs, LAMPORT_TWO_SHOT_BLOCK_SIZE),
+                    1,
+                    dispatch_config.num_blocks,
+                ),
+                block_dim=LAMPORT_TWO_SHOT_BLOCK_SIZE,
+                pdl_level=pdl_level,
+            ),
+        )
+        return
 
     comptime if narrow_block_size == wide_block_size:
         # One geometry covers every message size, so there is no band to pick.
@@ -1815,7 +2143,7 @@ def _enqueue_lamport[
 ](
     output_layout: out_layout,
     flat_inputs: Array[
-        TileTensor[dtype, flat_layout, ImmutAnyOrigin, Engine=in_engine], ngpus
+        TileTensor[dtype, flat_layout, ImmAnyOrigin, Engine=in_engine], ngpus
     ],
     rank_sigs: Array[MutPointer[Signal, MutAnyOrigin], ngpus],
     num_elements: Int,
@@ -1871,14 +2199,17 @@ def _enqueue_lamport[
         rank_sigs,
         Int32(num_elements),
         Int32(my_rank),
+        execution_config=pdl_launch_config(
+            grid_dim=grid_size,
+            block_dim=BLOCK_SIZE,
+            pdl_level=pdl_level,
+        ),
         host_args=(output_lambda,),
-        grid_dim=grid_size,
-        block_dim=BLOCK_SIZE,
-        attributes=pdl_launch_attributes(pdl_level),
     )
 
 
 @inline(.always)
+@__allow_legacy_any_origin_fields
 def _allreduce_p2p[
     in_engine: TensorEngine,
     OutputLambdaType: CollectiveEpilogueFn,
@@ -1984,8 +2315,8 @@ def _allreduce_p2p[
         .as_unsafe_any_origin()
     )
     comptime FlatLayout = FlatIn.LayoutType
-    var flat_inputs = Array[_, num_tensors](
-        fill_with=lambda (i: Int) -> FlatIn: list_of_in_tensors[
+    var flat_inputs = Array[FlatIn, num_tensors](
+        fill_with=lambda i: list_of_in_tensors[
             0 if use_multimem else group_start + i
         ]
         .reshape(row_major(num_elements))
@@ -1995,13 +2326,25 @@ def _allreduce_p2p[
 
     # This device's GROUP's signal pointers, re-indexed to [0, group_size).
     # Byte-identical to `rank_sigs` for a full-world collective.
-    var group_sigs = Array[_, group_size](
-        fill_with_unrolled=lambda [i: Int]() -> Pointer[
-            Signal, MutAnyOrigin
-        ]: rank_sigs[group_start + i]
+    var group_sigs = Array[Pointer[Signal, MutAnyOrigin], group_size](
+        fill_with_unrolled=lambda [i](): rank_sigs[group_start + i]
     )
 
     var max_num_blocks = dispatch_config.num_blocks
+
+    # Benchmark knob: `ALLREDUCE_FORCE_ALGORITHM` pins one kernel at every
+    # message size (1 = 1-stage, 2 = 2-stage, 3 = Lamport; 0 keeps the table)
+    # so a sweep can time the kernels against each other on either side of a
+    # table boundary. A size the pinned kernel cannot take still falls back as
+    # the dispatch does.
+    comptime force_algorithm = get_defined_int["ALLREDUCE_FORCE_ALGORITHM", 0]()
+    var algorithm = dispatch_config.algorithm
+    comptime if force_algorithm == 1:
+        algorithm = AllReduceAlgorithm.ONE_STAGE
+    elif force_algorithm == 2:
+        algorithm = AllReduceAlgorithm.TWO_STAGE
+    elif force_algorithm == 3:
+        algorithm = AllReduceAlgorithm.LAMPORT
 
     # Barrier-free Lamport path. The tuning table selects Lamport by byte
     # bucket, but the kernel additionally requires whole 128-bit packs and a
@@ -2016,10 +2359,9 @@ def _allreduce_p2p[
     comptime lamport_atomic_width = Lamport.ATOMIC_BYTES // size_of[dtype]()
     comptime if not use_multimem and domain_id == 0:
         if (
-            dispatch_config.algorithm == AllReduceAlgorithm.LAMPORT
+            algorithm == AllReduceAlgorithm.LAMPORT
             and num_elements % lamport_atomic_width == 0
-            and num_elements * size_of[dtype]()
-            <= Lamport.MAX_SMALL_MESSAGE_BYTES
+            and num_elements * size_of[dtype]() <= _lamport_max_bytes[ngpus]()
         ):
             comptime InTensor = TileTensor[
                 dtype, in_layout, in_origin, Engine=in_engine
@@ -2044,7 +2386,7 @@ def _allreduce_p2p[
     # 1-stage unless the config explicitly selects 2-stage (a non-2-stage
     # algorithm that reached here -- including a multimem Lamport fall-through --
     # runs 1-stage).
-    var use_1stage = dispatch_config.algorithm != AllReduceAlgorithm.TWO_STAGE
+    var use_1stage = algorithm != AllReduceAlgorithm.TWO_STAGE
     # TODO(KERN-2632): Incorporate this into dispatch table
     comptime sm_version = ctx.default_device_info.version
     comptime BLOCK_SIZE = 512 if sm_version == "CDNA4" else 256
@@ -2088,10 +2430,12 @@ def _allreduce_p2p[
             group_sigs,
             Int32(num_elements),
             Int32(loc_rank),
+            execution_config=pdl_launch_config(
+                grid_dim=grid_size,
+                block_dim=BLOCK_SIZE,
+                pdl_level=pdl_level,
+            ),
             host_args=(output_lambda,),
-            grid_dim=grid_size,
-            block_dim=BLOCK_SIZE,
-            attributes=pdl_launch_attributes(pdl_level),
         )
     else:
         # Each 2-stage thread handles SIMD vectors of this rank's 1/group_size
@@ -2127,10 +2471,12 @@ def _allreduce_p2p[
             group_sigs,
             Int32(num_elements),
             Int32(loc_rank),
+            execution_config=pdl_launch_config(
+                grid_dim=grid_size,
+                block_dim=block_size,
+                pdl_level=pdl_level,
+            ),
             host_args=(output_lambda,),
-            grid_dim=grid_size,
-            block_dim=block_size,
-            attributes=pdl_launch_attributes(pdl_level),
         )
 
 
@@ -2358,11 +2704,16 @@ def allreduce[
     var dispatch_config = dispatch_select_comm_config[
         group_size, sm_version, allreduce_tuning_table
     ](num_bytes)
-    if case .Some(allreduce_num_blocks) = dispatch_config.allreduce_num_blocks:
-        dispatch_config.num_blocks = allreduce_num_blocks
+    comptime if sm_version != "CDNA4":
+        if case .some(
+            allreduce_num_blocks
+        ) = dispatch_config.allreduce_num_blocks:
+            dispatch_config.num_blocks = allreduce_num_blocks
 
-    if case .Some(max_num_blocks) = _max_num_blocks:
+    var block_cap_given = False
+    if case .some(max_num_blocks) = _max_num_blocks:
         dispatch_config.num_blocks = max_num_blocks
+        block_cap_given = True
 
     if dispatch_config.num_blocks > MAX_NUM_BLOCKS_UPPER_BOUND:
         raise Error(
@@ -2392,6 +2743,26 @@ def allreduce[
             dispatch_config.num_blocks,
             ctx,
         )
+
+    # CDNA4's block count was measured on the P2P 2-stage kernel alone: a
+    # naive fallback, the 1-stage fallback for a scalar tail, and a benchmark
+    # pin to 1-stage or Lamport (`ALLREDUCE_FORCE_ALGORITHM`) keep the table's
+    # `num_blocks`. A pin to 2-stage takes the override.
+    comptime if sm_version == "CDNA4":
+        comptime force_algorithm = get_defined_int[
+            "ALLREDUCE_FORCE_ALGORITHM", 0
+        ]()
+        comptime simd_width = simd_width_of[dtype, target=ctx.target]()
+        if (
+            not block_cap_given
+            and force_algorithm in (0, 2)
+            and dispatch_config.algorithm == AllReduceAlgorithm.TWO_STAGE
+            and num_elements % simd_width == 0
+        ):
+            if case .some(
+                allreduce_num_blocks
+            ) = dispatch_config.allreduce_num_blocks:
+                dispatch_config.num_blocks = allreduce_num_blocks
 
     # P2P path: hand the collective the whole world plus the group width, and
     # let it derive the group-local slice, rank, and barrier domain itself.

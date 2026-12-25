@@ -55,7 +55,7 @@ from nn.attention.gpu.nvidia.common import (
     Pack,
     PositionSummary,
 )
-from nn.attention.mha_mask import MHAMask, TileMaskStatus
+from nn.attention.mha_mask import CausalMask, MHAMask, TileMaskStatus
 from nn.attention.mha_operand import MHAOperand
 from nn.attention.gpu.nvidia.mha_tile_scheduler import (
     MHATileScheduler,
@@ -103,8 +103,7 @@ struct SM100MHA2Q[
         MaskType: Causal or unmasked attention mask type.
         SchedulerType: Tile scheduler controlling iteration over KV tiles.
         config: Comptime FA4 tile and pipeline configuration. The type is
-            unbound so any `cross_p` value instantiates; the dtype pin the
-            old `FA4Config[KVLUTType.dtype]` spelling enforced lives in
+            unbound; the dtype pin the old `FA4Config[KVLUTType.dtype]` spelling enforced lives in
             `with_fa4_config`'s signature, the only constructor.
         ValidLengthType: Optional pointer type for valid sequence lengths.
         SinkType: Optional pointer type for attention sink weights.
@@ -348,6 +347,14 @@ struct SM100MHA2Q[
         pack: Self.PackType,
         num_rows_q: UInt32,
     ):
+        # Programmatic Dependent Launch (PDL): the previous grid in the stream
+        # may still be running, and it may write the ragged row offsets that
+        # `get_seq_info` loads (see `rebase_row_offsets`). Its stores are not
+        # guaranteed to be visible until the wait returns, so no load of
+        # device memory may come before it.
+        comptime if MHA_PDL_LEVEL > PDLLevel.OFF:
+            wait_on_dependent_grids()
+
         # When this 2Q config admits a type-compatible 1Q variant
         # (`can_switch_to_1q`), route any tile whose REMAINING valid rows fit a
         # single 1Q tile through the cheaper 1Q body:
@@ -367,7 +374,7 @@ struct SM100MHA2Q[
         var seq_info: SeqInfo = get_seq_info[
             Self.BM_mask,
             Self.config.num_kv_heads if Self.fuse_gqa else Self.num_q_heads,
-            Self.MaskType.get_type_name() == "CausalMask",
+            Self.MaskType == CausalMask,
             pair_cta=Self.pair_cta,
             splitk_partitions=UInt32(Self.config.splitk_partitions),
         ](batch_size, pack.max_seq_len, pack.valid_length, pack.partition)
@@ -536,14 +543,6 @@ struct SM100MHA2Q[
             if warp_idx == 0:
                 # Initialize all barriers (S/C/order/Q1Sync/K/V/O) in one call
                 misc_mbars.init(lane_idx=Int32(thread_idx.x))
-                # BLASST: zero the skip-vote region ("don't skip") before it's
-                # published CTA-wide; the peel writes no vote, so this makes the
-                # peel's P@V never skip.
-                comptime if Self.SmemType.blasst_vote_slots > 0:
-                    var blasst_vote = smem.blasst_vote_smem()
-                    var blasst_lane = UInt32(thread_idx.x)
-                    if blasst_lane < UInt32(Self.SmemType.blasst_vote_slots):
-                        blasst_vote[blasst_lane] = UInt8(0)
             else:  # warp_idx == 1
                 tcgen05_alloc[Int32(Self.cta_group)](
                     smem.tmem_addr_ptr(),
@@ -590,12 +589,9 @@ struct SM100MHA2Q[
         # fall through), so it is the only divergence-free place to honor the
         # contract that *every* CTA signal launch-dependents — otherwise a
         # back-to-back consumer grid's `wait` hangs (see MLA decode).  The
-        # data-independent prologue above (barrier init, tmem alloc, TMA
-        # descriptor prefetch) overlaps the predecessor grid's tail; `wait`
-        # fences here before the data-dependent Q/K/V loads in `fa4_load`;
-        # `launch` lets the successor grid's prologue overlap our compute.
+        # `wait` is the first statement of `_entry_body`; `launch` here lets
+        # the successor grid's prologue overlap our compute.
         comptime if MHA_PDL_LEVEL > PDLLevel.OFF:
-            wait_on_dependent_grids()
             # `do_partition` (workspace/unfused split-K) feeds a SEPARATE
             # combine consumer that reads `o_partial`/`lse_partial` after this
             # grid's egress store. Releasing it from the prologue would be

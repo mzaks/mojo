@@ -28,8 +28,6 @@ Run:
   mojo -D seq=8192 -D causal=true \
     max/kernels/benchmarks/gpu/nn/bench_apple_fa_prefill.mojo
 """
-
-from std.collections import OptionalReg
 from std.os import getenv
 from std.sys import get_defined_bool, get_defined_int
 from std.sys.info import _accelerator_arch
@@ -110,10 +108,11 @@ def _bench_prefill[
     var vl_d = ctx.enqueue_create_buffer[.uint32](batch + 1)
     var vl_t = TileTensor(vl_d, row_major(batch + 1))
 
-    comptime SinkOpt = OptionalReg[ImmutTileTensor1D[qkv_type]]
+    comptime SinkOpt = Optional[ImmutTileTensor1D[qkv_type]]
     var sink_opt = SinkOpt(None)
 
     @inline(.always)
+    @__allow_legacy_any_origin_fields
     def _launch() raises {
         var q_t,
         var o_t,

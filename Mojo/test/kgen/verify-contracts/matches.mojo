@@ -19,9 +19,9 @@
 def ok_after_match(xs: List[Int], o: Optional[Int]) -> Int:
     var t = 0
     match o:
-        case .None:
+        case .none:
             pass
-        case .Some(v):
+        case .some(v):
             t = v
     if len(xs) > 3:
         return xs[3] + t  # the length is known through the match
@@ -44,7 +44,7 @@ def ok_set_in_cases(xs: List[Int], k: Int) -> Int:
 
 def ok_if_case(xs: List[Int], o: Optional[Int]) -> Int:
     if len(xs) > 0:
-        if case .Some(v) = o:
+        if case .some(v) = o:
             return xs[0] + v
         return xs[0]
     return 0
@@ -60,7 +60,27 @@ def ok_index_in_case(xs: List[Int], k: Int) -> Int:
     return 0
 
 
+def ok_guard(xs: List[Int], k: Int) -> Int:
+    match k:
+        case 0:
+            pass
+        case _ if k > 0 and k < len(xs):
+            return xs[k]  # the guard is its bounds
+        case _:
+            pass
+    return 0
+
+
 # --- must stay UNPROVEN ---
+def bad_guard(xs: List[Int], k: Int) -> Int:
+    match k:
+        case _ if k > 0:
+            return xs[k]  # nothing bounds `k` above
+        case _:
+            pass
+    return 0
+
+
 def bad_set_in_case(xs: List[Int], k: Int) -> Int:
     var i = 0
     match k:
@@ -86,4 +106,5 @@ def main():
     var xs: List[Int] = [1, 2, 3, 4]
     print(ok_after_match(xs, Optional[Int](1)), ok_set_in_cases(xs, 1))
     print(ok_if_case(xs, None), ok_index_in_case(xs, 0))
+    print(ok_guard(xs, 2), bad_guard(xs, 2))
     print(bad_set_in_case(xs, 1), bad_index_in_case(xs, 0))

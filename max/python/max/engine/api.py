@@ -19,6 +19,7 @@ import os
 import signal
 import sys
 import threading
+import warnings
 from collections.abc import Iterable, Mapping, Sequence
 from enum import Enum, IntEnum, auto
 from inspect import Parameter, Signature
@@ -38,13 +39,13 @@ from max._core.mlrt import AsyncValue as _AsyncValue
 from max._core.profiler import (
     set_gpu_profiling_state,
 )
-from max.driver import CPU, Buffer, Device, DLPackArray, is_virtual_device_mode
+from max.driver import Buffer, Device, DLPackArray, is_virtual_device_mode
 from max.engine._compilation_stats import _record_phase
 from max.graph import Graph, Module
 from max.profiler import traced
 from mojo.paths import _build_mojo_source_package, is_mojo_source_package_path
 
-from ._precompiled_mefs import MefStore
+from ._precompiled_mefs import MefStore, _kernels, _toolchain
 
 # Manually define dlpack compatible types since MyPy isn't aware that ndarray
 
@@ -334,6 +335,32 @@ def _process_custom_extensions_object(
 
     # Pass the path through as is.
     return custom_extension
+
+
+def _final_extensions(
+    model: str | Path | Module | Graph,
+    custom_extensions: CustomExtensionsType | None,
+) -> list[CustomExtensionType]:
+    """Returns the extensions a compile of ``model`` links against.
+
+    The one place the caller's extensions and the model's own are put together,
+    so a compile and a digest taken for it agree on what that list is.
+
+    Args:
+        model: The model being compiled.
+        custom_extensions: The extensions the caller named, if any.
+
+    Returns:
+        The extension paths, with source packages built.
+    """
+    extensions: list[CustomExtensionType] = []
+    if custom_extensions is not None:
+        extensions = _process_custom_extensions_objects(custom_extensions)
+    if isinstance(model, Graph):
+        extensions.extend(
+            _process_custom_extensions_objects(model.kernel_libraries_paths)
+        )
+    return extensions
 
 
 def _process_custom_extensions_objects(
@@ -671,8 +698,12 @@ class InferenceSession:
     Args:
         devices: A list of devices on which to run inference. The host CPU
             is always included automatically.
-        num_threads: The number of execution threads. Defaults to ``None``,
-            which lets the runtime choose automatically.
+        num_threads: Deprecated. Omit this argument to use the process-wide
+            ``runtime.num_threads`` setting. For example, run
+            ``MODULAR_RUNTIME_NUM_THREADS=1 python app.py`` and call
+            ``InferenceSession()`` in the app. Passing ``0`` or a matching
+            positive count emits a :exc:`DeprecationWarning`. A different
+            positive count raises :exc:`ValueError`.
         custom_extensions: The extensions to load for the model. Supports
             paths to a ``.mojoc`` custom ops library or a ``.mojo`` source file.
         precompiled_mefs: A directory of compiled-graph artifacts written by an
@@ -680,11 +711,18 @@ class InferenceSession:
             of graphs is often split across producers. Every graph this session
             loads is initialized from its artifact instead of being compiled,
             which lets the compiling and the executing run happen on different
-            machines. Raises if a graph has no artifact.
+            machines. Raises if a graph has no artifact, and raises
+            :class:`ArtifactBodyMismatch` if the artifact was built from a
+            different program: another body, other kernel libraries, other
+            compile options, or a different MAX build.
         export_mefs: A directory to write a compiled-graph artifact into for
             every graph this session loads, alongside a manifest describing
             them. Pass the same directory as another session's
             ``precompiled_mefs`` to reuse them. Mutually exclusive with it.
+        verify_body: Whether to check each ``precompiled_mefs`` artifact
+            against the graph claiming it. On by default; turn it off for a
+            split whose graphs are knowingly built differently on the two
+            sides, such as a compiling run under virtual devices.
     """
 
     _impl: _InferenceSession
@@ -717,7 +755,15 @@ class InferenceSession:
         custom_extensions: CustomExtensionsType | None = None,
         precompiled_mefs: str | Path | Iterable[str | Path] | None = None,
         export_mefs: str | Path | None = None,
+        verify_body: bool = True,
     ) -> None:
+        if num_threads is not None:
+            max_threads = np.iinfo(np.uintp).max
+            if not 0 <= num_threads <= max_threads:
+                raise ValueError(
+                    f"num_threads must be between 0 and {max_threads}. "
+                    "Omit it to use runtime.num_threads."
+                )
         if precompiled_mefs is not None and export_mefs is not None:
             raise ValueError(
                 "pass at most one of precompiled_mefs and export_mefs: a "
@@ -727,7 +773,9 @@ class InferenceSession:
         # tracks its position through the graphs this session loads.
         self._mef_store: MefStore | None = None
         if precompiled_mefs is not None:
-            self._mef_store = MefStore.for_import(precompiled_mefs)
+            self._mef_store = MefStore.for_import(
+                precompiled_mefs, verify_body=verify_body
+            )
         elif export_mefs is not None:
             self._mef_store = MefStore.for_export(export_mefs)
 
@@ -740,10 +788,6 @@ class InferenceSession:
             if device not in seen_devices:
                 final_devices.append(device)
                 seen_devices.add(device)
-        host_cpu = CPU()
-        if host_cpu not in seen_devices:
-            final_devices.append(host_cpu)
-            seen_devices.add(host_cpu)
 
         custom_extensions_final = []
 
@@ -752,11 +796,23 @@ class InferenceSession:
                 custom_extensions
             )
 
+        # Kept as the caller named them, not as the built libraries above: an
+        # artifact records what the extension paths held, and the same paths
+        # name it on both sides of a split.
+        self._custom_extensions = custom_extensions
+
         self._impl = _InferenceSession(
             final_devices,
             custom_extensions_final,
             num_threads or 0,
         )
+        if num_threads is not None:
+            warnings.warn(
+                "InferenceSession(num_threads=...) is deprecated. Omit num_threads "
+                "and use MODULAR_RUNTIME_NUM_THREADS to configure CPU threads.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
 
         # Register async-safe Python stack trace handler
         # This enables Python stack traces in crash reports without GIL deadlocks
@@ -834,6 +890,7 @@ class InferenceSession:
         custom_extensions: CustomExtensionsType | None = None,
         weights_registry: Mapping[str, DLPackArray] | None = None,
         tile_based_fusion: bool = False,
+        k_major_matmul_weights: bool = True,
     ) -> Model:
         """Loads a trained model and compiles it for inference.
 
@@ -866,6 +923,13 @@ class InferenceSession:
                 Experimental: tile-based fusion is still in development, so
                 do not use it in new code.
 
+            k_major_matmul_weights: When ``False``, fusion keeps constant
+                matmul weights on accelerators in the graph's ``[K, N]``
+                layout instead of storing them transposed as ``[N, K]``. For
+                a device whose matmul kernels read ``[K, N]`` better. Only
+                applies when ``model`` is a :class:`Graph` or
+                :class:`max.graph.Module`. Defaults to ``True``.
+
         Returns:
             The loaded model, compiled and ready to execute.
 
@@ -877,6 +941,7 @@ class InferenceSession:
             custom_extensions=custom_extensions,
             weights_registry=weights_registry,
             tile_based_fusion=tile_based_fusion,
+            k_major_matmul_weights=k_major_matmul_weights,
         )
         if len(models) != 1:
             raise ValueError(
@@ -892,6 +957,7 @@ class InferenceSession:
         custom_extensions: CustomExtensionsType | None = None,
         weights_registry: Mapping[str, DLPackArray] | None = None,
         tile_based_fusion: bool = False,
+        k_major_matmul_weights: bool = True,
     ) -> dict[str, Model]:
         """Loads multiple models and compiles them for inference.
 
@@ -932,6 +998,13 @@ class InferenceSession:
                 Experimental: tile-based fusion is still in development, so
                 do not use it in new code.
 
+            k_major_matmul_weights: When ``False``, fusion keeps constant
+                matmul weights on accelerators in the graph's ``[K, N]``
+                layout instead of storing them transposed as ``[N, K]``. For
+                a device whose matmul kernels read ``[K, N]`` better. Only
+                applies when ``model`` is a :class:`Graph` or
+                :class:`max.graph.Module`. Defaults to ``True``.
+
         Returns:
             A mapping from each model's ``sym_name`` to its loaded
             :class:`Model`, ready to execute.
@@ -943,6 +1016,7 @@ class InferenceSession:
             model,
             custom_extensions=custom_extensions,
             tile_based_fusion=tile_based_fusion,
+            k_major_matmul_weights=k_major_matmul_weights,
         )
         return self.init_all(compiled, weights_registry=weights_registry)
 
@@ -952,6 +1026,7 @@ class InferenceSession:
         *,
         custom_extensions: CustomExtensionsType | None = None,
         tile_based_fusion: bool = False,
+        k_major_matmul_weights: bool = True,
     ) -> CompiledModel:
         """Compiles ``model``, or reuses an artifact if the session has a store.
 
@@ -964,17 +1039,26 @@ class InferenceSession:
 
         Behaves exactly like :meth:`compile` on a session with no store at all,
         and only :class:`~max.graph.Graph` models participate: the store
-        identifies an artifact by a graph's name and signature. A session
-        constructed with neither consults the process-wide store installed with
+        identifies an artifact by a graph's name and signature, then checks that
+        the artifact was built from that graph, its kernel libraries, its
+        compile options and this MAX build. A session constructed with neither
+        consults the process-wide store installed with
         :attr:`default_mef_store`, if one is installed; an explicit
-        ``precompiled_mefs``/``export_mefs`` always wins.
+        ``precompiled_mefs``/``export_mefs`` always wins. A caching store
+        (:meth:`MefStore.for_cache`) instead identifies an artifact by that
+        check's digest alone, reusing the artifact when it holds one and
+        compiling and writing it when it does not.
 
         Args:
             model: As :meth:`compile`.
-            custom_extensions: As :meth:`compile`. Ignored when reusing an
-                artifact, which is already compiled.
-            tile_based_fusion: As :meth:`compile`. Ignored when reusing an
-                artifact.
+            custom_extensions: As :meth:`compile`. Nothing is built from them
+                when reusing an artifact, which is already compiled, but an
+                artifact recorded with other extensions does not answer for
+                this graph and raises.
+            tile_based_fusion: As :meth:`compile`. An artifact built without it
+                does not answer for a graph asking for it, and raises.
+            k_major_matmul_weights: As :meth:`compile`. An artifact built with
+                the other value does not answer for this graph, and raises.
 
         Returns:
             The compiled artifact, ready for :meth:`init` or :meth:`init_all`.
@@ -982,6 +1066,8 @@ class InferenceSession:
         Raises:
             RuntimeError: If reusing and no recorded artifact matches
                 ``model``'s name and signature.
+            ArtifactBodyMismatch: If reusing and the artifact was built from a
+                different program or build than the graph compiles to.
         """
         # See `_precompiled_mefs` for why a caller would want this: it lets the
         # compile happen somewhere that holds no accelerator.
@@ -995,10 +1081,32 @@ class InferenceSession:
                 model,
                 custom_extensions=custom_extensions,
                 tile_based_fusion=tile_based_fusion,
+                k_major_matmul_weights=k_major_matmul_weights,
+            )
+
+        # An empty list means "none given", not "none load": the session's own
+        # extensions reach every compile it runs, so a per-load empty list must
+        # not hide them from what the artifact records.
+        extensions = custom_extensions or self._custom_extensions
+
+        digest = self._mef_digest(
+            model, extensions, tile_based_fusion, k_major_matmul_weights
+        )
+
+        if store.caching:
+            return store.compile_cached(
+                digest,
+                load=self.compile,
+                compile=lambda: self.compile(
+                    model,
+                    custom_extensions=custom_extensions,
+                    tile_based_fusion=tile_based_fusion,
+                    k_major_matmul_weights=k_major_matmul_weights,
+                ),
             )
 
         if not store.exporting:
-            artifact = store.claim_import(model)
+            artifact = store.claim_import(model, digest=digest)
             # A store with nothing to say about this graph declines it, and
             # the compile happens here as it would with no store at all.
             if artifact is not None:
@@ -1007,14 +1115,16 @@ class InferenceSession:
                 model,
                 custom_extensions=custom_extensions,
                 tile_based_fusion=tile_based_fusion,
+                k_major_matmul_weights=k_major_matmul_weights,
             )
 
         compiled = self.compile(
             model,
             custom_extensions=custom_extensions,
             tile_based_fusion=tile_based_fusion,
+            k_major_matmul_weights=k_major_matmul_weights,
         )
-        compiled.export_mef(store.claim_export(model))
+        compiled.export_mef(store.claim_export(model, digest=digest))
         store.write_manifest()
         return compiled
 
@@ -1024,6 +1134,7 @@ class InferenceSession:
         *,
         custom_extensions: CustomExtensionsType | None = None,
         tile_based_fusion: bool = False,
+        k_major_matmul_weights: bool = True,
     ) -> CompiledModel:
         """Compiles a model without blocking on the compilation finishing.
 
@@ -1055,6 +1166,13 @@ class InferenceSession:
                 Experimental: tile-based fusion is still in development, so
                 do not use it in new code.
 
+            k_major_matmul_weights: When ``False``, fusion keeps constant
+                matmul weights on accelerators in the graph's ``[K, N]``
+                layout instead of storing them transposed as ``[N, K]``. For
+                a device whose matmul kernels read ``[K, N]`` better. Only
+                applies when ``model`` is a :class:`Graph` or
+                :class:`max.graph.Module`. Defaults to ``True``.
+
         Returns:
             A :class:`CompiledModel` artifact wrapping the pending compilation.
         """
@@ -1085,9 +1203,8 @@ class InferenceSession:
                     for name, weight in model._weights.items()
                 }
 
-            # Seed the model module with kernel decls + the opaque-type
-            # mapping from the graph's KernelLibrary. The GC pipeline
-            # detects the mapping attribute and skips
+            # Seed the model module with kernel decls from the graph's
+            # KernelLibrary. The GC pipeline detects the seeded marker and skips
             # `mogg-import-packages`, so the expensive package-loading
             # step (run once at KernelLibrary construction) doesn't
             # repeat on every compile.
@@ -1096,12 +1213,18 @@ class InferenceSession:
                 kernel_library._analysis.seed_kernel_decls(module.mlir_module)
 
             handle = self._compile_module(
-                module, custom_extensions_final, tile_based_fusion
+                module,
+                custom_extensions_final,
+                tile_based_fusion,
+                k_major_matmul_weights,
             )
         elif isinstance(model, Module):
             module = model
             handle = self._compile_module(
-                module, custom_extensions_final, tile_based_fusion
+                module,
+                custom_extensions_final,
+                tile_based_fusion,
+                k_major_matmul_weights,
             )
         else:
             raise RuntimeError("The model is not a valid path or module.")
@@ -1119,6 +1242,7 @@ class InferenceSession:
         *,
         custom_extensions: CustomExtensionsType | None = None,
         tile_based_fusion: bool = False,
+        k_major_matmul_weights: bool = True,
     ) -> CompiledModel:
         """Compiles a model without binding weights or device memory.
 
@@ -1149,6 +1273,13 @@ class InferenceSession:
                 Experimental: tile-based fusion is still in development, so
                 do not use it in new code.
 
+            k_major_matmul_weights: When ``False``, fusion keeps constant
+                matmul weights on accelerators in the graph's ``[K, N]``
+                layout instead of storing them transposed as ``[N, K]``. For
+                a device whose matmul kernels read ``[K, N]`` better. Only
+                applies when ``model`` is a :class:`Graph` or
+                :class:`max.graph.Module`. Defaults to ``True``.
+
         Returns:
             A :class:`CompiledModel` artifact ready to be initialized.
 
@@ -1161,6 +1292,7 @@ class InferenceSession:
                 model,
                 custom_extensions=custom_extensions,
                 tile_based_fusion=tile_based_fusion,
+                k_major_matmul_weights=k_major_matmul_weights,
             )
             handle = compiled._compiled
             assert isinstance(handle, _AsyncValue)
@@ -1325,11 +1457,55 @@ class InferenceSession:
             )
         return msg
 
+    def _mef_digest(
+        self,
+        graph: Graph,
+        custom_extensions: CustomExtensionsType | None,
+        tile_based_fusion: bool,
+        k_major_matmul_weights: bool = True,
+    ) -> str:
+        """Returns what ``graph`` compiles to, as the store records it.
+
+        Seeds the graph the way a compile does first, because the seed is part
+        of the module the digest covers. The compiler's part is what the graph
+        is; what its kernel libraries hold is added here, because a library is
+        named by a path and a path belongs to the machine that wrote it.
+
+        Args:
+            graph: The graph to digest.
+            custom_extensions: The extensions the caller named, if any.
+            tile_based_fusion: Whether this run asks for the tile-based
+                programming model.
+            k_major_matmul_weights: Whether this run lets fusion store constant
+                matmul weights as ``[N, K]``.
+
+        Returns:
+            The digest: the compiler's, then one hex digest per kernel library,
+            then the MAX release that built it.
+        """
+        module = graph.module
+        kernel_library = getattr(graph, "_kernel_library", None)
+        if kernel_library is not None:
+            kernel_library._analysis.seed_kernel_decls(module.mlir_module)
+        program = self._impl.content_digest(
+            module.mlir_module._CAPIPtr,
+            _final_extensions(graph, custom_extensions),
+            tile_based_fusion,
+            k_major_matmul_weights,
+        )
+        # Two parts the compiler leaves to the store: what its kernel libraries
+        # hold, which a caller names by path, and which MAX release built the
+        # artifact. A path and a build are both about the machine that wrote
+        # it; the release is what the two halves of a split agree on.
+        kernels = ",".join(_kernels(graph, custom_extensions))
+        return f"{program}:{kernels}:{_toolchain()}"
+
     def _compile_module(
         self,
         module: Module,
         custom_extensions_final: list[CustomExtensionType],
         tile_based_fusion: bool = False,
+        k_major_matmul_weights: bool = True,
     ) -> _AsyncValue[_CompiledModels]:
         """Compiles an MLIR module under the process-global compilation lock.
 
@@ -1348,6 +1524,7 @@ class InferenceSession:
                 custom_extensions_final,
                 _derive_pipeline_name(module),
                 tile_based_fusion,
+                k_major_matmul_weights,
             )
         except Exception as e:
             _COMPILATION_LOCK.release()
@@ -1597,15 +1774,41 @@ class InferenceSession:
 
         self._set_mojo_define("MODULAR_USE_VENDOR_CCL", 1)
 
-    def _dump_gpu_asm(self, option: bool | str | Path = True) -> None:
-        """Enables dumping of gpu asm.
+    def _dump_accel(
+        self, forms: str | Sequence[str], path: str | Path | None = None
+    ) -> None:
+        """Dumps each accelerator kernel the session's models launch.
 
-        Specifying a True would print the kernel output to screen, specifying a
-        string or Path would write the kernel output to the specified path. If
-        a path contains '%' it is replaced with a unique identifier for the
-        kernel.
+        Sets ``DUMP_ACCEL=ALL`` and the forms and path it dumps with. The
+        forms are ``asm`` for the assembly (SASS on NVIDIA GPUs, which needs
+        the CUDA toolkit, and AMDGCN on AMD GPUs), ``vendor_ir`` for the
+        vendor IR (PTX on NVIDIA GPUs and AIR on Apple GPUs), ``llvm`` for
+        the optimized LLVM IR, and a plugin's own, such as
+        ``cuda.ptxas_info``. A form a target lacks is skipped. Each kernel is
+        dumped once, to ``path`` with each ``%`` replaced by the kernel's name
+        and a short hash, and the form's file extension appended. Without a
+        path, each kernel prints after a line that names it.
+
+        Args:
+            forms: The forms to dump, as a list or a comma-separated string.
+            path: Where to write each kernel's dumps. It must contain a ``%``,
+                so each kernel gets its own files. When omitted, the dumps
+                print.
+
+        Raises:
+            ValueError: If ``path`` has no ``%``.
         """
-        self._set_mojo_define("DUMP_GPU_ASM", str(option))
+        if path is not None and "%" not in str(path):
+            raise ValueError(
+                f"the dump path needs a `%` for each kernel's name: {path}"
+            )
+        if not isinstance(forms, str):
+            forms = ",".join(forms)
+        self._set_mojo_define("DUMP_ACCEL", "ALL")
+        self._set_mojo_define("DUMP_ACCEL_FORMS", forms)
+        self._set_mojo_define(
+            "DUMP_ACCEL_PATH", "" if path is None else str(path)
+        )
 
     def _set_mojo_define(self, key: str, value: bool | int | str) -> None:
         """Enables overwriting of any mojo config directly."""

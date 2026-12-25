@@ -24,7 +24,6 @@ from typing import Any
 
 import numpy as np
 import numpy.typing as npt
-from max.pipelines.architectures.qwen2_5vl.nn.qwen_vl_utils import to_rgb
 from max.pipelines.context import (
     ImageMetadata,
     TokenBuffer,
@@ -45,6 +44,7 @@ from max.pipelines.lib.tokenizer import (
     open_image,
     resolve_token_id_bound,
     run_with_default_executor,
+    to_rgb,
 )
 from max.pipelines.modeling.types import (
     TextGenerationRequest,
@@ -734,7 +734,6 @@ class Gemma4Tokenizer(ReasoningDelimitersMixin, TextAndVisionTokenizer):
         context = Gemma4Context(
             request_id=request.request_id,
             eos_tracker=eos_tracker,
-            target_endpoint=request.target_endpoint,
             dkv_cache_hint=encode_dkv_cache_hint(request.dkv_cache_hint),
             mm_token_type_ids=mm_token_type_ids.astype(np.int64, copy=False),
             pixel_position_ids=pixel_position_ids_ordered,

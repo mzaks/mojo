@@ -61,6 +61,10 @@ def lam_sub(grammar: Grammar, node: RawNode) -> NL:
     return Node(type=node[0], children=node[3], context=node[2])
 
 
+# The soft keywords that start a contract clause of a Mojo declaration.
+_CLAUSE_KEYWORDS = frozenset({"requires", "ensures", "invariant"})
+
+
 # A placeholder node, used when parser is backtracking.
 DUMMY_NODE = (-1, None, None, None)
 
@@ -294,6 +298,12 @@ class Parser:
             recorder = Recorder(self, ilabels, context)
             recorder.add_token(type, value, raw=True)
 
+            # Where a contract clause can start, its keyword starts one.
+            # Looking ahead does not decide it: `requires f(x)` also reads as
+            # the effects `requires` and `f(x)`, to the end of the file.
+            if value in _CLAUSE_KEYWORDS and ilabels[0] in recorder.ilabels:
+                return self._addtoken(ilabels[0], type, value, context)
+
             next_token_value = value
             while recorder.determine_route(next_token_value) is None:
                 if not proxy.can_advance(counter):
@@ -380,10 +390,12 @@ class Parser:
                     is_mojo
                     and self._prev_value in self.grammar.declaration_keywords
                 ):
-                    # In Mojo, keywords can sometimes be used as names. Force
-                    # the NAME label so the parser treats the keyword as an
-                    # ordinary identifier.
-                    return [self.grammar.tokens[type]]
+                    # A declaration keyword can be an attribute (`x.struct`), so
+                    # `if` in `x.struct if c else d` keeps its keyword reading.
+                    return [
+                        self.grammar.keywords[value],
+                        self.grammar.tokens[type],
+                    ]
                 if is_mojo and self._prev_value == ".":
                     # Member access, `x.keyword()`, treat as a soft keyword.
                     return [

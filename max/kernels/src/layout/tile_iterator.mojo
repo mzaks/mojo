@@ -32,11 +32,11 @@ struct TileTensorIter[
     origin: Origin[mut=mut],
     /,
     *,
-    address_space: AddressSpace = .GENERIC,
+    address_space: AddressSpace = .generic,
     circular: Bool = False,
     masked: Bool = False,
     linear_idx_type: DType = _get_index_type[LayoutType](address_space),
-](TrivialRegisterPassable):
+](ImplicitlyCopyable, RegisterPassable):
     """Iterates over equally shaped tiles of a buffer.
 
     Every tile shares `LayoutType`; the iterator advances by `stride` elements

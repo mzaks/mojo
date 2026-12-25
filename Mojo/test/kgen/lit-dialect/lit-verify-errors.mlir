@@ -16,6 +16,20 @@ lit.fn @struct_attr() {
 
 // -----
 
+lit.fn @invalid_try_handler() {
+  lit.try "try0" {
+    // expected-error @below {{'lit.try.raise' op handler index is out of range}}
+    lit.try.raise "try0" handler 1
+  } except {
+    lit.try.yield
+  } else {
+    lit.try.yield
+  }
+  hlcf.return
+}
+
+// -----
+
 // expected-note @below {{see struct declaration here}}
 lit.struct.decl @TwoFields {
   lit.struct.field a : index
@@ -67,5 +81,47 @@ lit.struct.decl @ParamField<ty: type> {
 lit.fn @struct_attr() {
   // expected-error @below {{'kgen.param.constant' op invalid use of parameter with no declaration "A"}}
   kgen.param.constant: @ParamField<:type i1> = <#lit.struct<{a: i1 = A}>>
+  hlcf.return
+}
+
+// -----
+
+lit.fn @empty_origins() {
+  // expected-error @below {{requires at least one read-only origin}}
+  lit.access.scope readonly [] {
+    lit.access.yield
+  }
+  hlcf.return
+}
+
+// -----
+
+lit.fn @region_arguments[mut a]() {
+  // expected-error @below {{region should have no arguments}}
+  lit.access.scope readonly [mut a] {
+  ^bb0(%arg: i32):
+    lit.access.yield
+  }
+  hlcf.return
+}
+
+// -----
+
+lit.fn @yield_mismatch[mut a](%input: i32) {
+  // expected-note @below {{to end of parent operation here}}
+  %result = lit.access.scope readonly [mut a] -> i64 {
+    // expected-error @below {{branch input #0 has type 'i32' but target expected 'i64'}}
+    lit.access.yield %input : i32
+  }
+  hlcf.return
+}
+
+// -----
+
+lit.fn @non_origin() {
+  // expected-error @below {{expected a read-only origin}}
+  lit.access.scope readonly [42 : index] {
+    lit.access.yield
+  }
   hlcf.return
 }

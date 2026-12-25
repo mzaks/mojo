@@ -18,6 +18,7 @@ from collections.abc import Callable, Iterable
 from typing import Any
 
 from max._core import Value as _Value
+from max.dtype import DType
 from max.mlir.dialects import mo
 
 from ..graph import Graph, GraphBlock
@@ -121,12 +122,18 @@ def while_loop(
         return mo.WhileConditionOp(condition, yielded)
 
     def fold_new_chains(live_on_entry: set[DeviceRef]) -> None:
-        new_devices = set(graph.device_chains) - live_on_entry
+        # A list in the map's sorted order, not a set difference: set order
+        # follows the per-process string hash and would reach the IR.
+        new_devices = [
+            device
+            for device in graph.device_chains
+            if device not in live_on_entry
+        ]
         graph.device_chains.merge_for(new_devices)
         for device in new_devices:
             del graph.device_chains[device]
 
-    with GraphBlock(arg_types=carried_types) as pred_block:
+    with GraphBlock(arg_types=carried_types, hoist_weights=True) as pred_block:
         live_on_entry = set(graph.device_chains)
         loop_vars = adopt_block_args(pred_block.arguments)
         condition = predicate(*loop_vars)
@@ -136,6 +143,11 @@ def while_loop(
                 f" but got a tensor on {condition.device}. Transfer it"
                 " explicitly with `ops.transfer_to(pred, CPU())`."
             )
+        if condition.dtype != DType.bool or condition.rank != 0:
+            raise ValueError(
+                "The predicate for `ops.while_loop` must return a scalar bool"
+                f" tensor, but got {condition.type}."
+            )
         fold_new_chains(live_on_entry)
         pred_block.output(
             *graph.device_chains.pack([condition, *loop_vars]),
@@ -143,7 +155,7 @@ def while_loop(
         )
 
     user_carry_types = [v.type for v in initial_values]
-    with GraphBlock(arg_types=carried_types) as body_block:
+    with GraphBlock(arg_types=carried_types, hoist_weights=True) as body_block:
         live_on_entry = set(graph.device_chains)
         loop_vars = adopt_block_args(body_block.arguments)
         body_results = as_values(

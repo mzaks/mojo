@@ -24,6 +24,7 @@
 # RUN: FileCheck %s --enable-var-scope --check-prefixes=S9 < %t.mlir
 # RUN: FileCheck %s --enable-var-scope --check-prefixes=S10 < %t.mlir
 # RUN: FileCheck %s --enable-var-scope --check-prefixes=S11 < %t.mlir
+# RUN: FileCheck %s --enable-var-scope --check-prefixes=S12 < %t.mlir
 # COM: Thin Closures With Concrete Captures Are Properly Lifted
 # S0-DAG: lit.fn @"compute_gpu
 
@@ -148,7 +149,7 @@ def can_mutate[FuncType: def() -> None](impl: FuncType):
 
 def s4_demo[
     o: Origin[mut=True]
-](ptr: Pointer[Int, o, address_space=.GENERIC],):
+](ptr: Pointer[Int, o, address_space=.generic],):
     def write() {imm ptr}:
         ptr.store(0, 3)
 
@@ -162,13 +163,13 @@ def s4_demo[
 
 def must_be_imm_only[
     Mut: Bool, //, o: Origin[mut=Mut], FuncType: def() -> None
-](impl: FuncType, ptr: Pointer[Int, o, address_space=.GENERIC],):
+](impl: FuncType, ptr: Pointer[Int, o, address_space=.generic],):
     impl()
 
 
 def s5_demo[
     o: Origin[mut=True]
-](ptr: Pointer[Int, o, address_space=.GENERIC],):
+](ptr: Pointer[Int, o, address_space=.generic],):
     var immut_ptr = ptr.as_imm()
 
     def imm() {imm immut_ptr}:
@@ -256,11 +257,11 @@ struct Foo[width: Int](Movable where False):
 # COM: The closure parameter's trait instance quotes `self`'s three Builder
 # COM: origin params directly, in order (`origin.mut`, `origin._mlir_origin`,
 # COM: `origin`), so no per-signature trait alias witnesses them.
-# S9-SAME: *"work.T{{[^"]*}}": trait<@"##__mojo_closure__##"
+# S9-SAME: *"work.T{{[^"]*}}": trait<@"##__mojo_closure_mut__##"
 # S9-SAME: #kgen.quote<!lit.ref<!lit.struct<#Builder <:!Bool *"origin.mut`", :origin<{{.*}}> *"origin._mlir_origin`1", :!lit.struct<{{.*}}> origin>>, mut
 # S9: lit.call
-# S9-SAME: #kgen.get_witness<:trait<@"##__mojo_closure__##"
-# S9-SAME: *"work.T{{.*}}", @"##__mojo_closure__##"
+# S9-SAME: #kgen.get_witness<:trait<@"##__mojo_closure_mut__##"
+# S9-SAME: *"work.T{{.*}}", @"##__mojo_closure_mut__##"
 # S9-SAME: "__call__">
 # S9-SAME: (%work, %self,
 
@@ -284,7 +285,7 @@ struct Builder[origin: Origin](Movable):
 # COM: struct as a parameter and flows from there into the closure trait
 # COM: instance the storage conforms to, rather than through a trait alias.
 # S10-DAG: lit.struct.decl @"{{.*}}capture_nested()::outer2::__storage"<["z`"]*"z`": origin<false>
-# S10-DAG: kgen.conformance @"##__mojo_closure__##"{{.*}}:type #kgen.quote<!lit.struct<{{.*}} <:origin<false> *"z`">>>
+# S10-DAG: kgen.conformance @"##__mojo_closure_mut__##"{{.*}}:type #kgen.quote<!lit.struct<{{.*}} <:origin<false> *"z`">>>
 
 
 def capture_nested() -> Int:
@@ -301,9 +302,9 @@ def capture_nested() -> Int:
 
 # COM: A closure may capture both a mutable and an immutable closure over the
 # COM: same variable; its storage initializer only stores the captures, so it
-# COM: is marked as not requiring nested origin exclusivity.
+# COM: does not access nested origins.
 # S11: lit.struct.decl @"{{.*}}capture_aliasing_closures()::outer_alias::__storage"
-# S11: lit.fn @"__init__({{.*}})"no_nested_origin_exclusivity[
+# S11: lit.fn @"__init__({{.*}})"no_nested_origin_access[
 
 
 def capture_aliasing_closures():
@@ -319,3 +320,32 @@ def capture_aliasing_closures():
         store[i](load[i]())
 
     outer_alias[0]()
+
+
+struct CaptureView[origin: MutOrigin](ImplicitlyCopyable):
+    var ptr: Pointer[Int, Self.origin]
+
+    def __init__(out self, *, copy: Self) __accesses(nested_origins=.read_only):
+        self.ptr = copy.ptr
+
+    def __init__(out self, *, deinit move: Self):
+        self.ptr = move.ptr
+        self.ptr[] = 0
+
+
+# S12-LABEL: lit.struct.decl @"{{.*}}::move_view::__storage"
+# S12: lit.fn @"__init__({{.*}})"[{{.*}}%view:
+# S12-LABEL: lit.struct.decl @"{{.*}}::copy_view::__storage"
+# S12: lit.fn @"__init__({{.*}})"no_nested_origin_exclusivity[{{.*}}%extra:
+def capture_transfer_effects[origin: MutOrigin](var view: CaptureView[origin]):
+    var extra = 1
+
+    def copy_view() {var view, var extra} -> Int:
+        return view.ptr[] + extra
+
+    _ = copy_view()
+
+    def move_view() {var view^} -> Int:
+        return view.ptr[]
+
+    _ = move_view()

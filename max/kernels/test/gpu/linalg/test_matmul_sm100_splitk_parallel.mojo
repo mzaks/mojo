@@ -11,8 +11,9 @@
 # limitations under the License.
 # ===----------------------------------------------------------------------=== #
 """SM100 split-K: the parallel reduction (one accumulator row per epilogue
-thread), the tuned (2112, 14336) dispatch, the tuned fp32-output (384, 5120) and
-(512, 5120) dispatches, and the k-group tail of the split ranges."""
+thread), the tuned (2112, 14336) dispatch, the tuned fp32-output (384, 5120),
+(512, 5120) and (1024, 5120) dispatches, and the k-group tail of the split
+ranges."""
 
 from std.random import rand
 from std.sys import size_of
@@ -97,13 +98,13 @@ def _vendor[
 
 def _untracked[
     t: DType
-](buf: DeviceBuffer[t]) -> MutPointer[Scalar[t], MutUntrackedOrigin]:
+](buf: DeviceBuffer[t]) -> MutPointer[Scalar[t], MutUnsafeUntrackedOrigin]:
     # vendor BLAS takes a mutable output tensor; the caller keeps every
     # buffer alive past the call.
     return (
         buf.unsafe_ptr()
         .unsafe_mut_cast[True]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
 
 
@@ -451,7 +452,7 @@ def test_dispatch_f32_out[
 
 
 def _late_fill_kernel(
-    a: MutPointer[Scalar[dtype], MutAnyOrigin],
+    a: MutPointer[Scalar[dtype], MutUnsafeUntrackedOrigin],
     n: Int32,
     spin_ns: Int64,
 ):
@@ -464,12 +465,12 @@ def _late_fill_kernel(
     var tid = Int(block_idx.x * block_dim.x + thread_idx.x)
     var stride = Int(grid_dim.x * block_dim.x)
     for i in range(tid, Int(n), stride):
-        a[i] = Scalar[dtype](Float32((i * 7 + 3) % 5 - 2))
+        a.unsafe_offset(i)[] = Scalar[dtype](Float32((i * 7 + 3) % 5 - 2))
 
 
 def _slow_copy_kernel(
-    src: MutPointer[Scalar[DType.float32], MutAnyOrigin],
-    dst: MutPointer[Scalar[DType.float32], MutAnyOrigin],
+    src: ImmPointer[Scalar[DType.float32], ImmUnsafeUntrackedOrigin],
+    dst: MutPointer[Scalar[DType.float32], MutUnsafeUntrackedOrigin],
     n: Int32,
     spin_ns: Int64,
 ):
@@ -484,7 +485,7 @@ def _slow_copy_kernel(
     var tid = Int(block_idx.x * block_dim.x + thread_idx.x)
     var stride = Int(grid_dim.x * block_dim.x)
     for i in range(tid, Int(n), stride):
-        dst[i] = src[i]
+        dst.unsafe_offset(i)[] = src.unsafe_offset(i)[]
 
 
 def test_pdl_chain[N: Int, K: Int](ctx: DeviceContext, m: Int) raises:
@@ -508,11 +509,6 @@ def test_pdl_chain[N: Int, K: Int](ctx: DeviceContext, m: Int) raises:
     var o = ctx.enqueue_create_buffer[c_type](m * N)
     var r1 = ctx.enqueue_create_buffer[c_type](m * N)
     var r2 = ctx.enqueue_create_buffer[c_type](m * N)
-    var a_ptr = rebind[MutPointer[Scalar[dtype], MutAnyOrigin]](
-        a_buf.unsafe_ptr()
-    )
-    var c_ptr = rebind[MutPointer[Scalar[c_type], MutAnyOrigin]](c.unsafe_ptr())
-    var o_ptr = rebind[MutPointer[Scalar[c_type], MutAnyOrigin]](o.unsafe_ptr())
     var c_tile = TileTensor(c, row_major(m, Idx[N]))
     var b_tile = TileTensor(b, row_major(Idx[N], Idx[K])).as_imm()
     # The chain only tests the split-K kernel if the dispatch picks the row: on
@@ -536,7 +532,7 @@ def test_pdl_chain[N: Int, K: Int](ctx: DeviceContext, m: Int) raises:
         c.enqueue_fill(Scalar[c_type](-7))
         o.enqueue_fill(Scalar[c_type](-9))
         ctx.enqueue_function[_late_fill_kernel](
-            a_ptr,
+            a_buf,
             Int32(m * K),
             Int64(spin_ns),
             grid_dim=32,
@@ -549,8 +545,8 @@ def test_pdl_chain[N: Int, K: Int](ctx: DeviceContext, m: Int) raises:
             ctx,
         )
         ctx.enqueue_function[_slow_copy_kernel](
-            c_ptr,
-            o_ptr,
+            c,
+            o,
             Int32(m * N),
             Int64(spin_ns),
             grid_dim=32,
@@ -737,14 +733,15 @@ def main() raises:
             test_dispatch_f32_out[384, 5120](ctx, m, True)
         test_dispatch_f32_out[384, 5120](ctx, 193, False)
 
-        # The (512, 5120) row covers M 17-128 (up to two 64-wide X tiles, 128
-        # CTAs); M 16 and 129 are the vendor controls. The row is keyed on (N, K)
-        # alone, so test_dispatch_exact covers its bf16-output use too.
-        for m in [17, 33, 64, 65, 100, 127, 128]:
+        # The (512, 5120) rows cover M 17-256 (17-128 and 129-256, 64-wide X
+        # tiles split 8 ways); M 16 and 257 are the vendor controls. The rows are
+        # keyed on (N, K) alone, so test_dispatch_exact covers their bf16-output
+        # use too.
+        for m in [17, 33, 64, 65, 100, 127, 128, 129, 192, 255, 256]:
             test_dispatch_f32_out[512, 5120](ctx, m, True)
-        for m in [16, 129]:
+        for m in [16, 257]:
             test_dispatch_f32_out[512, 5120](ctx, m, False)
-        for m in [17, 64, 128]:
+        for m in [17, 64, 128, 129, 256]:
             # fp32 output: every product is exact, so the error is fp32
             # accumulation over K terms; 1e-4 of the peak is two orders above
             # it. bf16 output adds one rounding, at most 2^-9 of the value.
@@ -752,6 +749,34 @@ def main() raises:
             test_dispatch_out_random[DType.bfloat16, 512, 5120](ctx, m, 4e-3)
             test_dispatch_exact[512, 5120](ctx, m)
             test_pdl_chain[512, 5120](ctx, m)
+
+        # The (1024, 5120) rows cover M 17-192 (64-wide X tiles to M 128, then
+        # 96-wide, split 8 ways); M 16 and 193 are the vendor controls.
+        for m in [17, 64, 128, 129, 160, 192]:
+            test_dispatch_f32_out[1024, 5120](ctx, m, True)
+        for m in [16, 193]:
+            test_dispatch_f32_out[1024, 5120](ctx, m, False)
+        for m in [17, 128, 129, 192]:
+            test_dispatch_out_random[DType.float32, 1024, 5120](ctx, m, 1e-4)
+            test_dispatch_out_random[DType.bfloat16, 1024, 5120](ctx, m, 4e-3)
+            test_dispatch_exact[1024, 5120](ctx, m)
+            test_pdl_chain[1024, 5120](ctx, m)
+
+        # GLM-5.3-Flash's router gate (288, 4096) above the fused router's
+        # 128-row GEMV window: M 129-256 takes up to three 96-wide X tiles
+        # split 8 ways (72 CTAs at most); M 128 and 257 are the vendor
+        # controls.
+        for m in [129, 144, 192, 193, 255, 256]:
+            test_dispatch_f32_out[288, 4096](ctx, m, True)
+        for m in [128, 257]:
+            test_dispatch_f32_out[288, 4096](ctx, m, False)
+        for m in [129, 144, 192, 256]:
+            test_dispatch_out_random[DType.float32, 288, 4096](ctx, m, 1e-4)
+            test_pdl_chain[288, 4096](ctx, m)
+        # The row is keyed on (N, K) alone, so a bf16-output GEMM of this
+        # shape takes it too.
+        for m in [129, 192, 256]:
+            test_dispatch_exact[288, 4096](ctx, m)
 
         # Splits must be whole k-groups of 2: 6 K tiles split 4 + 2 (3 + 3
         # would end mid group); 224 K tiles split 76/76/72 (S=3) and

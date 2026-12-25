@@ -12,7 +12,7 @@
 // CHECK-LABEL: mo.graph @sliceIntoTranspose
 // CHECK:       %{{.*}} = map.iter.elementwise<[32, 3]>
 // CHECK:       index   (%[[IDX:.*]]: !map.index<2>) -> !mo.tensor<[32, 3], f32> {
-// CHECK-NEXT:  %[[TIDX:.*]] = map.index.transpose<{{.*}}> (%[[IDX]], %{{.*}})
+// CHECK-NEXT:  %[[TIDX:.*]] = map.index.transpose<{{.*}}> (%[[IDX]])
 // CHECK-NEXT:  %[[SIDX:.*]] = map.index.slice<{{.*}}> (%[[TIDX]], %{{.*}})
 // CHECK-NEXT:  %[[VAL:.*]] = map.load %{{.*}}[%[[SIDX]]]
 // CHECK-NEXT:  map.store %{{.*}}[%[[IDX]]] = %[[VAL]]
@@ -40,7 +40,7 @@ mo.graph @sliceIntoTranspose(%input: !mo.tensor<[10, 64], f32>) -> !mo.tensor<[3
 // CHECK-NEXT:  %[[SIDX2:.*]] = map.index.slice<{{.*}}> (%[[IDX2]], %{{.*}})
 // CHECK-NEXT:  %[[SV:.*]] = map.load %{{.*}}[%[[SIDX2]]]
 // CHECK-NEXT:  %[[OV:.*]] = map.load %{{.*}}[%[[IDX2]]]
-// CHECK-NEXT:  %[[ADD:.*]] = map.call.elementwise @{{.*}}.Add(%[[IDX2]], %[[SV]], %[[OV]])
+// CHECK-NEXT:  %[[ADD:.*]] = map.call.elementwise @{{.*}}.Add(%[[SV]], %[[OV]])
 // CHECK-NEXT:  map.store
 // CHECK:       fusionInfo = #mogg.fusion<#mogg.fusion_view<[#mogg.fusion_leaf<"mo.slice"{{.*}}, #mogg.fusion_leaf<"mo.add"{{.*}}]>>
 // CHECK-NOT:   map.iter.elementwise
@@ -63,7 +63,7 @@ mo.graph @sliceIntoElementwise(%input: !mo.tensor<[10, 64], f32>, %other: !mo.te
 // CHECK:       %{{.*}} = map.iter.elementwise<[1, 32, 3]>
 // CHECK:       index   (%[[IDX3:.*]]: !map.index<3>) -> !mo.tensor<[1, 32, 3], f32> {
 // CHECK-NEXT:  %[[BIDX:.*]] = map.index.broadcast<{{.*}}> (%[[IDX3]])
-// CHECK-NEXT:  %[[TIDX2:.*]] = map.index.transpose<{{.*}}> (%[[BIDX]], %{{.*}})
+// CHECK-NEXT:  %[[TIDX2:.*]] = map.index.transpose<{{.*}}> (%[[BIDX]])
 // CHECK-NEXT:  %[[SIDX3:.*]] = map.index.slice<{{.*}}> (%[[TIDX2]], %{{.*}})
 // CHECK-NEXT:  %[[VAL3:.*]] = map.load %{{.*}}[%[[SIDX3]]]
 // CHECK-NEXT:  map.store %{{.*}}[%[[IDX3]]] = %[[VAL3]]
@@ -93,7 +93,7 @@ mo.graph @chainedViews(%input: !mo.tensor<[10, 64], f32>) -> !mo.tensor<[1, 32, 
 // CHECK-NEXT:  %[[VAL4A:.*]] = map.load %{{.*}}[%[[SIDX4A]]]
 // CHECK-NEXT:  %[[SIDX4B:.*]] = map.index.slice<{{.*}}> (%[[IDX4]], %{{.*}})
 // CHECK-NEXT:  %[[VAL4B:.*]] = map.load %{{.*}}[%[[SIDX4B]]]
-// CHECK-NEXT:  map.call.elementwise @{{.*}}.Add(%[[IDX4]], %[[VAL4A]], %[[VAL4B]])
+// CHECK-NEXT:  map.call.elementwise @{{.*}}.Add(%[[VAL4A]], %[[VAL4B]])
 // CHECK-NEXT:  map.store
 // CHECK-NOT:   map.iter.elementwise
 mo.graph @sliceUsedTwice(%input: !mo.tensor<[10, 64], f32>) -> !mo.tensor<[3, 32], f32> {
@@ -119,7 +119,7 @@ mo.graph @sliceUsedTwice(%input: !mo.tensor<[10, 64], f32>) -> !mo.tensor<[3, 32
 // CHECK-NEXT:  %[[SIDX6A:.*]] = map.index.slice<{{.*}}> (%[[IDX6]], %{{.*}})
 // CHECK-NEXT:  %[[SV6A:.*]] = map.load %{{.*}}[%[[SIDX6A]]]
 // CHECK-NEXT:  %[[YV:.*]] = map.load %{{.*}}[%[[IDX6]]]
-// CHECK-NEXT:  map.call.elementwise @{{.*}}.Add(%[[IDX6]], %[[SV6A]], %[[YV]])
+// CHECK-NEXT:  map.call.elementwise @{{.*}}.Add(%[[SV6A]], %[[YV]])
 // CHECK-NEXT:  map.store
 // CHECK:       fusionInfo = #mogg.fusion<#mogg.fusion_view<[#mogg.fusion_leaf<"mo.slice"{{.*}}, #mogg.fusion_leaf<"mo.add"{{.*}}]>>
 // CHECK:       %[[R2:.*]] = map.iter.elementwise<[3, 32]>
@@ -127,7 +127,7 @@ mo.graph @sliceUsedTwice(%input: !mo.tensor<[10, 64], f32>) -> !mo.tensor<[3, 32
 // CHECK-NEXT:  %[[SIDX6B:.*]] = map.index.slice<{{.*}}> (%[[IDX7]], %{{.*}})
 // CHECK-NEXT:  %[[SV6B:.*]] = map.load %{{.*}}[%[[SIDX6B]]]
 // CHECK-NEXT:  %[[ZV:.*]] = map.load %{{.*}}[%[[IDX7]]]
-// CHECK-NEXT:  map.call.elementwise @{{.*}}.Mul(%[[IDX7]], %[[SV6B]], %[[ZV]])
+// CHECK-NEXT:  map.call.elementwise @{{.*}}.Mul(%[[SV6B]], %[[ZV]])
 // CHECK-NEXT:  map.store
 // CHECK:       fusionInfo = #mogg.fusion<#mogg.fusion_view<[#mogg.fusion_leaf<"mo.slice"{{.*}}, #mogg.fusion_leaf<"mo.mul"{{.*}}]>>
 // CHECK:       mo.output %[[R1]], %[[R2]]

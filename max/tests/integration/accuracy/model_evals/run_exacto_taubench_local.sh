@@ -86,6 +86,13 @@
 #                       (the harness's) for a third-party simulator; under
 #                       self-simulation, the agent's effort, since one endpoint
 #                       plays both sides. "unset" sends none.
+#   --reasoning-passback on|off
+#                      Send each earlier agent turn's reasoning back as
+#                       reasoning_content (default: on, since the OpenRouter
+#                       harness replays it). Stock tau2 drops it, which
+#                       changes the prompt a reasoning model's chat template
+#                       expects. Recorded in score.json, so compare scores
+#                       only across runs with the same setting.
 #   --num-trials N     Runs per task (default: 4, the published tau2 leaderboard
 #                       convention, giving 200 graded simulations). Do not lower
 #                       this to save time and then read the verdict: reward is
@@ -119,7 +126,15 @@
 #                       score you cannot attribute to a config is not
 #                       evidence.
 #   --out-dir DIR      Results directory (default: /tmp/exacto-taubench-results).
-#   --refresh          Re-clone the harness and rebuild its venv.
+#                       The run writes tau2-results.json here even when it
+#                       fails or is interrupted, so --resume can pick it up.
+#   --resume FILE      Continue the run a tau2-results.json records: skip its
+#                       finished simulations and rerun the rest, including
+#                       those whose requests failed. Pass the same options as
+#                       that run; a changed config or task set is refused.
+#   --refresh          Re-clone the harness and rebuild its venv. The venv
+#                       also rebuilds on its own when tau2_requirements.lock,
+#                       the harness pin or the Python version changes.
 #   -h, --help         Show this help.
 #
 # Smoke run (2 tasks, 1 trial) while iterating:
@@ -138,7 +153,8 @@
 #
 # Env overrides: EXACTO_CACHE, EXACTO_TAU2_PIN, EXACTO_TAU2_PYTHON,
 #               EXACTO_REFERENCE_USER_LLM, EXACTO_API_KEY, EXACTO_USER_API_BASE,
-#               EXACTO_USER_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY.
+#               EXACTO_USER_API_KEY, EXACTO_TAU2_REASONING_PASSBACK,
+#               GEMINI_API_KEY, OPENROUTER_API_KEY.
 
 set -euo pipefail
 
@@ -166,6 +182,7 @@ user_api_base=""
 user_api_key="${EXACTO_USER_API_KEY:-}"
 reasoning_effort="high"
 user_reasoning_effort=""
+reasoning_passback="${EXACTO_TAU2_REASONING_PASSBACK:-on}"
 user_max_tokens=8192
 num_trials=4
 num_tasks=""
@@ -177,9 +194,10 @@ reference_range=""
 reference_source=""
 serve_config=""
 out_dir="/tmp/exacto-taubench-results"
+resume=""
 refresh=0
 
-usage() { sed -n '15,141p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '15,155p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -192,6 +210,7 @@ while [[ $# -gt 0 ]]; do
     --user-max-tokens) user_max_tokens="$2"; shift 2 ;;
     --reasoning-effort) reasoning_effort="$2"; shift 2 ;;
     --user-reasoning-effort) user_reasoning_effort="$2"; shift 2 ;;
+    --reasoning-passback) reasoning_passback="$2"; shift 2 ;;
     --num-trials) num_trials="$2"; shift 2 ;;
     --num-tasks) num_tasks="$2"; shift 2 ;;
     --task-split) task_split="$2"; shift 2 ;;
@@ -202,6 +221,7 @@ while [[ $# -gt 0 ]]; do
     --reference-source) reference_source="$2"; shift 2 ;;
     --serve-config) serve_config="$2"; shift 2 ;;
     --out-dir) out_dir="$2"; shift 2 ;;
+    --resume) resume="$2"; shift 2 ;;
     --refresh) refresh=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "error: unknown option: $1" >&2; echo "try --help" >&2; exit 1 ;;
@@ -209,7 +229,15 @@ while [[ $# -gt 0 ]]; do
 done
 
 url="${url%/}"; url="${url%/v1}"; url="${url%/}"
+if [[ -n "$resume" && ! -f "$resume" ]]; then
+  echo "error: --resume file not found: $resume" >&2
+  exit 1
+fi
 [[ "$user_llm" == "self" ]] && user_llm=""
+if [[ "$reasoning_passback" != on && "$reasoning_passback" != off ]]; then
+  echo "error: --reasoning-passback must be on or off, got '$reasoning_passback'" >&2
+  exit 1
+fi
 # The env default only applies to a simulator that can use it, so a stale
 # export cannot block self-simulation or another provider.
 if [[ -z "$user_api_base" && "$user_llm" == openai/* ]]; then
@@ -232,16 +260,20 @@ find_uv() {
 }
 
 RUNFILES="${RUNFILES_DIR:-${BASH_SOURCE[0]}.runfiles}"
-REPORT=""
-for candidate in \
-  "$RUNFILES/_main/max/tests/integration/accuracy/model_evals/exacto_report.py" \
-  "$SCRIPT_DIR/exacto_report.py"; do
-  if [[ -f "$candidate" ]]; then REPORT="$candidate"; break; fi
-done
-if [[ -z "$REPORT" ]]; then
-  echo "ERROR: exacto_report.py not found in runfiles or next to this script" >&2
+find_data() {
+  local candidate
+  for candidate in \
+    "$RUNFILES/_main/max/tests/integration/accuracy/model_evals/$1" \
+    "$SCRIPT_DIR/$1"; do
+    if [[ -f "$candidate" ]]; then echo "$candidate"; return; fi
+  done
+  echo "ERROR: $1 not found in runfiles or next to this script" >&2
   exit 1
-fi
+}
+REPORT="$(find_data exacto_report.py)"
+TAU2_LOCK="$(find_data tau2_requirements.lock)"
+# shellcheck source-path=SCRIPTDIR source=harness_venv.sh
+source "$(find_data harness_venv.sh)"
 
 # An explicitly requested third-party simulator needs its credential, and
 # failing here beats dying mid-simulation after burning GPU time. Self-
@@ -413,6 +445,144 @@ open(path, "w").write(src.replace(anchor, addition + anchor))
 PYPATCH
 }
 
+# tau2 re-raises any other exception from a simulation, such as an HTTP 400
+# after litellm's retries, and that aborts the whole run with no score. This
+# ends only that simulation, as an agent_error (a user_error when the
+# simulator's request failed), so it scores 0 and counts against the error
+# budget in exacto_report.py. The partial trajectory is kept, and the error
+# text goes in reward_info.info["exacto_request_error"]. A failure outside the
+# conversation loop still saves an agent_error with no messages instead of
+# aborting the run.
+# tau2's resume check pairs the saved and requested tasks with zip, which stops
+# at the shorter list, so a resume with a different --num-tasks passes it and
+# appends simulations the saved task list does not cover.
+patch_resume_task_check() {
+  vpy - "$CHECKOUT/src/tau2/run.py" <<'PYPATCH'
+import sys
+path = sys.argv[1]
+anchor = (
+    "                # Check if the task set has changed\n"
+    "                if not all(\n"
+)
+replacement = (
+    "                # Check if the task set has changed\n"
+    "                if len(simulation_results.tasks) != len(prev_simulation_results.tasks) or not all(\n"
+)
+src = open(path).read()
+if src.count(anchor) != 1:
+    sys.exit(f"ERROR: tau2 changed; cannot patch the resume task check in {path}")
+open(path, "w").write(src.replace(anchor, replacement))
+PYPATCH
+}
+
+patch_task_error() {
+  vpy - "$CHECKOUT/src/tau2/orchestrator/orchestrator.py" \
+    "$CHECKOUT/src/tau2/run.py" <<'PYPATCH'
+import sys
+
+
+def patch(path, anchor, replacement, what):
+    src = open(path).read()
+    if src.count(anchor) != 1:
+        sys.exit(f"ERROR: tau2 changed; cannot patch the {what} in {path}")
+    open(path, "w").write(src.replace(anchor, replacement))
+
+
+orchestrator, run = sys.argv[1], sys.argv[2]
+patch(
+    orchestrator,
+    "        while not self.done:\n"
+    "            self.step()\n",
+    "        while not self.done:\n"
+    "            try:\n"
+    "                self.step()\n"
+    "            except Exception as _e:\n"
+    "                logger.error(f\"request failed in task {self.task.id}: {_e}\")\n"
+    "                self.exacto_request_error = f\"{type(_e).__name__}: {_e}\"[:2000]\n"
+    "                self.done = True\n"
+    "                self.termination_reason = (\n"
+    "                    TerminationReason.USER_ERROR\n"
+    "                    if self.to_role == Role.USER\n"
+    "                    else TerminationReason.AGENT_ERROR\n"
+    "                )\n"
+    "                break\n",
+    "conversation loop",
+)
+patch(
+    run,
+    "    simulation.reward_info = reward_info\n",
+    "    simulation.reward_info = reward_info\n"
+    "    _request_error = getattr(orchestrator, \"exacto_request_error\", None)\n"
+    "    if _request_error:\n"
+    "        reward_info.info = {\n"
+    "            **(reward_info.info or {}),\n"
+    "            \"exacto_request_error\": _request_error,\n"
+    "        }\n",
+    "request-error record",
+)
+patch(
+    run,
+    "            logger.error(f\"Error running task {task.id}, trial {trial}: {e}\")\n"
+    "            raise e\n",
+    "            logger.error(f\"Error running task {task.id}, trial {trial}: {e}\")\n"
+    "            import uuid\n"
+    "            from tau2.data_model.simulation import RewardInfo, SimulationRun, TerminationReason\n"
+    "            _now = get_now()\n"
+    "            simulation = SimulationRun(\n"
+    "                id=str(uuid.uuid4()), task_id=task.id, start_time=_now,\n"
+    "                end_time=_now, duration=0.0,\n"
+    "                termination_reason=TerminationReason.AGENT_ERROR,\n"
+    "                reward_info=RewardInfo(\n"
+    "                    reward=0.0,\n"
+    "                    info={\"exacto_request_error\": f\"{type(e).__name__}: {e}\"[:2000]},\n"
+    "                ),\n"
+    "                messages=[], trial=trial, seed=seed,\n"
+    "            )\n"
+    "            _save(simulation)\n",
+    "per-task error handling",
+)
+PYPATCH
+}
+
+# tau2 rebuilds each earlier agent turn from its content and tool calls only, so
+# a reasoning model sees a history without its own reasoning, which some chat
+# templates render as an empty reasoning block. The OpenRouter harness replays
+# the whole earlier output, reasoning included. tau2 keeps the reasoning in
+# raw_data, which is choices[0] of the response; an engine names the field
+# reasoning_content or reasoning. Only agent requests change: the simulator's
+# view comes from flip_roles, which builds messages without raw_data.
+patch_reasoning_passback() {
+  vpy - "$CHECKOUT/src/tau2/utils/llm_utils.py" <<'PYPATCH'
+import sys
+path = sys.argv[1]
+anchor = (
+    "            litellm_messages.append(\n"
+    "                {\n"
+    "                    \"role\": \"assistant\",\n"
+    "                    \"content\": message.content,\n"
+    "                    \"tool_calls\": tool_calls,\n"
+    "                }\n"
+    "            )\n"
+)
+replacement = '''            _assistant = {
+                "role": "assistant",
+                "content": message.content,
+                "tool_calls": tool_calls,
+            }
+            _choice = message.raw_data if isinstance(message.raw_data, dict) else {}
+            _generated = _choice.get("message") or {}
+            _reasoning = _generated.get("reasoning_content") or _generated.get("reasoning")
+            if _reasoning:
+                _assistant["reasoning_content"] = _reasoning
+            litellm_messages.append(_assistant)
+'''
+src = open(path).read()
+if src.count(anchor) != 1:
+    sys.exit(f"ERROR: tau2 changed; cannot patch reasoning passback in {path}")
+open(path, "w").write(src.replace(anchor, replacement))
+PYPATCH
+}
+
 ensure_checkout() {
   local uv; uv="$(find_uv)"
   if [[ "$refresh" == 1 ]]; then rm -rf "$CHECKOUT"; fi
@@ -425,28 +595,16 @@ ensure_checkout() {
   # -f discards the patch below from a previous run, so it applies to a clean
   # tree even when the pin moves.
   git -C "$CHECKOUT" checkout -q -f "$PIN"
-  if [[ ! -x "$VENV/bin/tau2" ]]; then
-    echo "[exacto] provisioning harness venv in $VENV"
-    # Python 3.12, not the system interpreter: tau2 declares
-    # `litellm>=1.65.0` unbounded, and current litellm imports
-    # `typing.NotRequired`, which does not exist before 3.11 — so a 3.10 venv
-    # dies with `ImportError: cannot import name 'NotRequired'` the moment the
-    # CLI loads. uv fetches the interpreter if the host lacks it.
-    # litellm 1.106 imports `mcp` from completion() but declares it only in
-    # its `mcp` extra, so without the extra every request raises
-    # ModuleNotFoundError.
-    "$uv" venv --python "$HARNESS_PYTHON" "$VENV" >/dev/null
-    (cd "$CHECKOUT" && "$uv" pip install --python "$VENV/bin/python" -q -e . "litellm[mcp]")
-  fi
-  # Recent litellm imports mcp on the plain completion path but declares it
-  # only under its proxy/mcp extras, so a tool-calling agent request dies with
-  # ModuleNotFoundError. Checked on every run because cached venvs predate it.
-  if ! "$VENV/bin/python" -c "import mcp.types" 2>/dev/null; then
-    "$uv" pip install --python "$VENV/bin/python" -q "mcp>=2.2,<3"
-  fi
+  # tau2 declares its dependencies unbounded, so the venv installs exactly
+  # tau2_requirements.lock. Python 3.12, because current litellm needs 3.11+;
+  # uv fetches the interpreter if the host lacks it.
+  ensure_harness_venv "$uv" "$VENV" "$TAU2_LOCK" "$HARNESS_PYTHON" "$PIN" "$CHECKOUT"
   patch_empty_agent_turn
   patch_empty_user_turn
   patch_api_key_env
+  patch_task_error
+  patch_resume_task_check
+  if [[ "$reasoning_passback" == on ]]; then patch_reasoning_passback; fi
 }
 
 detect_model() {
@@ -611,6 +769,72 @@ RUN_NAME="exacto-airline-$$"
 RESULTS_JSON="$CHECKOUT/data/simulations/$RUN_NAME.json"
 rm -f "$RESULTS_JSON"
 
+# tau2 saves each simulation as it finishes, so the file is a checkpoint. The
+# exported copy also records the reasoning passback setting, which tau2's own
+# config check cannot see, so --resume can refuse a mismatch.
+export_results() {
+  vpy - "$RESULTS_JSON" "$out_dir/tau2-results.json" "$reasoning_passback" <<'PYEXPORT'
+import json, sys
+src, dst, passback = sys.argv[1:]
+with open(src) as f:
+    results = json.load(f)
+results["exacto"] = {"reasoning_passback": passback}
+with open(dst, "w") as f:
+    json.dump(results, f, indent=2)
+PYEXPORT
+}
+
+# Keep the checkpoint however the run ends, and say how to continue. A resume
+# that tau2 refused saved nothing new, so it leaves the --resume file as it was.
+RESUME_MARKER="$RESULTS_JSON.resumed"
+rm -f "$RESUME_MARKER"
+keep_partial_results() {
+  local status=$?
+  if [[ -f "$RESUME_MARKER" && ! "$RESULTS_JSON" -nt "$RESUME_MARKER" ]]; then
+    return
+  fi
+  if [[ -f "$RESULTS_JSON" ]]; then
+    export_results || true
+    if (( status != 0 )); then
+      echo "[exacto] to continue this run, rerun with the same options plus --resume $out_dir/tau2-results.json" >&2
+    fi
+  fi
+}
+trap keep_partial_results EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# A failed request is saved as a finished simulation, so drop those first:
+# tau2 then runs them again along with the ones that never ran.
+if [[ -n "$resume" ]]; then
+  vpy - "$resume" "$RESULTS_JSON" "$reasoning_passback" <<'PYRESUME'
+import json, sys
+
+src, dst, passback = sys.argv[1:]
+with open(src) as f:
+    results = json.load(f)
+saved = (results.get("exacto") or {}).get("reasoning_passback")
+if saved != passback:
+    sys.exit(
+        f"ERROR: {src} was run with reasoning passback {saved or 'unrecorded'}, "
+        f"but this run has it {passback}. Resume with the same setting."
+    )
+sims = results.get("simulations") or []
+kept = [
+    s for s in sims
+    if not ((s.get("reward_info") or {}).get("info") or {}).get("exacto_request_error")
+]
+results["simulations"] = kept
+with open(dst, "w") as f:
+    json.dump(results, f, indent=2)
+print(
+    f"[exacto] resuming from {src}: keeping {len(kept)} finished simulations, "
+    f"rerunning {len(sims) - len(kept)} whose requests failed"
+)
+PYRESUME
+  touch "$RESUME_MARKER"
+fi
+
 # litellm reaches our endpoint through the openai provider, which takes the base
 # URL as an api_base kwarg rather than a flag.
 # "unset" leaves reasoning_effort out, so the chat template's default applies.
@@ -679,7 +903,7 @@ elif [[ -n "$user_api_base" ]]; then
 else
   user_desc="$user_llm"
 fi
-echo "[exacto] running tau2 airline: trials=$num_trials tasks=${num_tasks:-50(all)} reasoning_effort=$reasoning_effort user=$user_desc user_reasoning_effort=$user_reasoning_effort"
+echo "[exacto] running tau2 airline: trials=$num_trials tasks=${num_tasks:-50(all)} reasoning_effort=$reasoning_effort reasoning_passback=$reasoning_passback user=$user_desc user_reasoning_effort=$user_reasoning_effort"
 (
   cd "$CHECKOUT"
   # Pin the data directory explicitly. tau2 otherwise derives it from the
@@ -690,20 +914,28 @@ echo "[exacto] running tau2 airline: trials=$num_trials tasks=${num_tasks:-50(al
     TAU2_DATA_DIR="$CHECKOUT/data" \
     OPENAI_API_KEY="${api_key:-dummy}" \
     EXACTO_USER_API_KEY="${user_api_key:-${api_key:-dummy}}" \
-    "$VENV/bin/tau2" "${args[@]}"
+    "$VENV/bin/tau2" "${args[@]}" < <(
+      # tau2 asks before it resumes an existing file and again if the config
+      # changed. Answer yes to the first and no to the second, so a resume
+      # never mixes two configs in one score.
+      if [[ -n "$resume" ]]; then printf 'y\nn\n'; fi
+    )
 )
 
 if [[ ! -f "$RESULTS_JSON" ]]; then
   echo "ERROR: tau2 produced no results at $RESULTS_JSON" >&2
   exit 1
 fi
-cp "$RESULTS_JSON" "$out_dir/tau2-results.json"
+export_results
 echo "[exacto] harness results: $out_dir/tau2-results.json"
 
 ENDPOINT_META="$out_dir/endpoint.json"
 capture_endpoint_meta "$ENDPOINT_META"
 
-REPORT_ARGS=(--reference-user-llm "$reference_user_llm")
+REPORT_ARGS=(
+  --reference-user-llm "$reference_user_llm"
+  --reasoning-passback "$reasoning_passback"
+)
 
 # Count the chosen split from the pinned checkout rather than hardcoding the
 # dataset size anywhere: that is what tells a subset run from a full one.
@@ -729,6 +961,8 @@ vpy "$REPORT" \
   --dataset taubench_airline \
   --out-dir "$out_dir" \
   --endpoint-meta "$ENDPOINT_META" \
+  --harness-lock "$TAU2_LOCK" \
+  --harness-packages litellm,mcp,openai,tau2 \
   "${REPORT_ARGS[@]}" \
   --metric-prefix EXACTO_TAUBENCH
 
@@ -765,6 +999,10 @@ if effort(s.get("agent_llm_args")) != "high":
 if not self_simulated and effort(s.get("user_llm_args")) != "medium":
     print(f"::warning::simulator reasoning_effort is "
           f"{effort(s.get('user_llm_args'))}, not the harness's medium.")
+if s.get("reasoning_passback") is False:
+    print("::warning::earlier agent reasoning was not sent back, unlike the "
+          "OpenRouter harness, so a reasoning model's score is not comparable "
+          "to OpenRouter's or to a run with --reasoning-passback on.")
 if s.get("max_steps") != 200:
     print(f"::warning::max_steps is {s.get('max_steps')}, expected 200.")
 graded = s.get("total") or 0

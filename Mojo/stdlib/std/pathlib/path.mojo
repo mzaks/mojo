@@ -29,13 +29,17 @@ print(p)  # a/b/c.txt
 """
 
 import std.os
+from std.io import IOError
 import std.format._utils as fmt
 from std.os import PathLike, listdir, stat_result
 from std.ffi import c_char, external_call
+from std.io import IOError
+from std.sys import CompilationTarget
+from std.utils._nicheable import _FieldNicheable
 
 from std.reflection import call_location
 
-comptime DIR_SEPARATOR = "/"
+comptime dir_separator = "/"
 """The directory separator character for path operations."""
 
 
@@ -60,7 +64,7 @@ def cwd() raises -> Path:
     comptime MAX_CWD_BUFFER_SIZE = 1024
     var buf = Array[c_char, MAX_CWD_BUFFER_SIZE](uninitialized=True)
 
-    var ptr = buf.unsafe_ptr()
+    var ptr = buf.ptr()
     var res = external_call[
         "getcwd", Optional[Pointer[c_char, origin_of(buf)]]
     ](ptr, Int(MAX_CWD_BUFFER_SIZE))
@@ -84,10 +88,10 @@ def _dir_of_current_file() raises -> Path:
 
 @inline(.never)
 def _dir_of_current_file_impl(file_name: StaticString) raises -> Path:
-    __guard case .Some(i) = file_name.rfind(DIR_SEPARATOR) else:
+    guard case .some(i) = file_name.rfind(dir_separator) else:
         return Path(".")
     if i == 0:
-        return Path(DIR_SEPARATOR)
+        return Path(dir_separator)
     return Path(file_name[byte=0:i])
 
 
@@ -99,11 +103,14 @@ struct Path(
     KeyElement,
     PathLike,
     Writable,
+    _FieldNicheable,
 ):
     """The Path object."""
 
     var path: String
     """The underlying path string representation."""
+
+    comptime _kgen_niched_field_name = "path".value
 
     def __init__(out self) raises:
         """Initializes a path with the current directory.
@@ -170,10 +177,10 @@ struct Path(
         Args:
           suffix: The suffix to append to the path.
         """
-        if self.path.endswith(DIR_SEPARATOR):
+        if self.path.endswith(dir_separator):
             self.path += suffix
         else:
-            self.path += DIR_SEPARATOR
+            self.path += dir_separator
             self.path += suffix
 
     @inline(.always)
@@ -197,7 +204,7 @@ struct Path(
 
     @inline(.never)
     def write_repr_to(self, mut writer: Some[Writer]):
-        """Write the repr of this `Path` to a writer.
+        """Writes the repr of this `Path` to a writer.
 
         Writes the path in the format `Path('...')`.
 
@@ -251,14 +258,14 @@ struct Path(
         """
         return self.path < other.path
 
-    def stat(self) raises -> stat_result:
+    def stat(self) raises IOError -> stat_result:
         """Returns the stat information on the path.
 
         Returns:
           A stat_result object containing information about the path.
 
         Raises:
-            If the operation fails.
+            An `IOError` carrying the OS error code, with the path attached.
 
         Example:
 
@@ -270,7 +277,7 @@ struct Path(
         """
         return std.os.stat(self)
 
-    def lstat(self) raises -> stat_result:
+    def lstat(self) raises IOError -> stat_result:
         """Returns the lstat information on the path. This is similar to stat,
         but if the file is a symlink then it gives you information about the
         symlink rather than the target.
@@ -279,7 +286,7 @@ struct Path(
           A stat_result object containing information about the path.
 
         Raises:
-            If the operation fails.
+            An `IOError` carrying the OS error code, with the path attached.
         """
         return std.os.lstat(self)
 
@@ -347,6 +354,36 @@ struct Path(
         """
         return std.os.path.expanduser("~")
 
+    @staticmethod
+    def devnull() raises IOError -> Path:
+        """Returns the path to the platform's null device.
+
+        Constraints:
+            The target platform must be Linux or macOS.
+
+        Returns:
+            The path to the null device, `/dev/null` on Linux and macOS.
+
+        Raises:
+            Never on Linux or macOS. Other platforms may need to look up the
+            null device at runtime, which can fail.
+
+        Example:
+
+        ```mojo
+        from std.pathlib import Path
+
+        with open(Path.devnull(), "w") as f:
+            f.write("discarded")
+        ```
+        """
+        comptime if CompilationTarget.is_linux() or CompilationTarget.is_macos():
+            return Path("/dev/null")
+        else:
+            CompilationTarget.unsupported_target_error[
+                operation="Path.devnull"
+            ]()
+
     def is_dir(self) -> Bool:
         """Returns True if the path is a directory and False otherwise.
 
@@ -385,14 +422,15 @@ struct Path(
         """
         return std.os.path.isfile(self)
 
-    def read_text(self) raises -> String:
+    def read_text(self) raises IOError -> String:
         """Returns content of the file.
 
         Returns:
           Contents of file as string.
 
         Raises:
-            If the operation fails.
+            `IOError` if the operation fails, or with kind `invalid_data` if
+            the file isn't valid UTF-8.
 
         Example:
 
@@ -407,9 +445,12 @@ struct Path(
         ```
         """
         with open(self, "r") as f:
-            return f.read()
+            try:
+                return f.read()
+            except e:
+                raise e._with_subject(.path(self.path))
 
-    def read_bytes(self) raises -> List[Byte]:
+    def read_bytes(self) raises IOError -> List[Byte]:
         """Returns content of the file as bytes.
 
         Returns:
@@ -432,9 +473,12 @@ struct Path(
         ```
         """
         with open(self, "r") as f:
-            return f.read_bytes()
+            try:
+                return f.read_bytes()
+            except e:
+                raise e._with_subject(.path(self.path))
 
-    def write_text[T: Writable](self, value: T) raises:
+    def write_text[T: Writable](self, value: T) raises IOError:
         """Writes the value to the file as text.
 
         Parameters:
@@ -461,7 +505,7 @@ struct Path(
         with open(self, "w") as f:
             f.write(value)
 
-    def write_bytes(self, bytes: Span[Byte, _]) raises:
+    def write_bytes(self, bytes: Span[Byte, _]) raises IOError:
         """Writes bytes to the file.
 
         Args:
@@ -512,10 +556,10 @@ struct Path(
         # count. For example /a/.foo's suffix is "" but /a/b.foo's suffix is
         # .foo.
         var start = 1
-        if case .Some(last_sep) = self.path.rfind(DIR_SEPARATOR):
-            # +2 to skip both `DIR_SEPARATOR` and the first character.
+        if case .some(last_sep) = self.path.rfind(dir_separator):
+            # +2 to skip both `dir_separator` and the first character.
             start = last_sep + 2
-        if case .Some(i) = self.path.rfind(".", start):
+        if case .some(i) = self.path.rfind(".", start):
             if 0 < i < (self.path.byte_length() - 1):
                 return String(self.path[byte=i:])
 
@@ -564,7 +608,7 @@ struct Path(
 
         return result
 
-    def listdir(self) raises -> List[Path]:
+    def listdir(self) raises IOError -> List[Path]:
         """Gets the list of entries contained in the path provided.
 
         Returns:
@@ -584,7 +628,7 @@ struct Path(
         """
 
         var ls = listdir(self)
-        return List(length=len(ls), fill_with=lambda (i: Int) -> Path: ls[i])
+        return List[Path](length=len(ls), fill_with=lambda i: ls[i])
 
     def name(self) -> String:
         """Returns the name of the path.
@@ -605,10 +649,10 @@ struct Path(
     def parts(
         self,
     ) -> List[StringSpan[String._InteriorOrigin[origin_of(self.path)]]]:
-        """Returns the parts of the path separated by `DIR_SEPARATOR`.
+        """Returns the parts of the path separated by `dir_separator`.
 
         Returns:
-            The parts of the path separated by `DIR_SEPARATOR`.
+            The parts of the path separated by `dir_separator`.
 
         Example:
 
@@ -620,4 +664,4 @@ struct Path(
             assert_true(p == q)
         ```
         """
-        return self.path.split(DIR_SEPARATOR)
+        return self.path.split(dir_separator)

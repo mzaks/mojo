@@ -208,8 +208,10 @@ OptionalParseResult KGEN::parseOptionalSignatureValues(
   // for interfaces.
   auto effectsValue = impl::FnEffects::None;
   StringRef kw;
-  while (succeeded(p.parseOptionalKeyword(
-      &kw, {"throws", "async", "refresult", "register_passable", "cabi"}))) {
+  // Deliberately not parsing "unresolved" effect: those should not be leaked
+  // into IR.
+  while (succeeded(
+      p.parseOptionalKeyword(&kw, {"throws", "async", "refresult", "cabi"}))) {
     effectsValue |= *impl::symbolizeFnEffects(kw);
 
     // No vertical bar? We're done. It's not a parse error, but it does mean we
@@ -443,9 +445,6 @@ void KGENParamPrinter::printStructBody(AsmPrinter &p, StructType type) {
   }
 
   printIsMemoryOnly(p, type.getIsMemoryOnly());
-
-  if (type.getIsParamPack())
-    p << " isParamPack";
 
   if (type.isLayoutDomain() && !printsAsTypes)
     p << " layout";
@@ -713,6 +712,18 @@ ParseResult KGEN::parseTypeParamValues(AsmParser &p,
       [&] { return parseTypeParamValue(p, values.emplace_back()); });
 }
 
+void KGEN::printBoolParamValues(AsmPrinter &p, ArrayRef<TypedAttr> values) {
+  llvm::interleaveComma(values, p,
+                        [&](TypedAttr value) { printParamValue(p, value); });
+}
+
+ParseResult KGEN::parseBoolParamValues(AsmParser &p,
+                                       SmallVector<TypedAttr> &values) {
+  Type boolType = SIMDType::getScalarBoolType(p.getContext());
+  return p.parseCommaSeparatedList(
+      [&] { return parseParamValue(p, values.emplace_back(), boolType); });
+}
+
 void KGEN::printTraitSymbol(AsmPrinter &p, TraitSymbolAttr trait) {
   p.printAttribute(trait.getSymbol());
   printParameterValues(p, trait.getParamValues());
@@ -730,9 +741,8 @@ ParseResult KGEN::parseTraitSymbol(AsmParser &p, TraitSymbolAttr &trait) {
 
 void KGEN::printTraitSymbols(AsmPrinter &p, ArrayRef<TraitSymbolAttr> traits) {
   p << '[';
-  llvm::interleaveComma(traits, p, [&](TraitSymbolAttr trait) {
-    p.printAttribute(trait.getSymbol());
-  });
+  llvm::interleaveComma(
+      traits, p, [&](TraitSymbolAttr trait) { printTraitSymbol(p, trait); });
   p << ']';
 }
 
@@ -837,6 +847,85 @@ void KGEN::printIndexParamValue(AsmPrinter &p, Attribute value) {
 }
 ParseResult KGEN::parseIndexParamValue(AsmParser &p, TypedAttr &value) {
   return parseParamValue(p, value, p.getBuilder().getIndexType());
+}
+
+FailureOr<StructIndexChain> KGEN::walkStructIndices(Type containerType,
+                                                    ArrayRef<Attribute> indices,
+                                                    std::string *reason) {
+  std::string why;
+  llvm::raw_string_ostream os(why);
+  auto fail = [&]() -> FailureOr<StructIndexChain> {
+    if (reason)
+      *reason = std::move(why);
+    return failure();
+  };
+
+  StructIndexChain chain;
+  Type current = containerType;
+  for (Attribute index : indices) {
+    auto structType = dyn_cast<StructType>(current);
+    if (!structType) {
+      os << "'" << current << "' is not a struct type";
+      return fail();
+    }
+    std::optional<SmallVector<Type>> elementTypes =
+        structType.getElementTypes();
+    if (!elementTypes) {
+      os << "'" << structType << "' has unresolved element types";
+      return fail();
+    }
+    auto intAttr = dyn_cast<IntegerAttr>(index);
+    if (!intAttr) {
+      os << "a parametric index resolves only after elaboration";
+      return fail();
+    }
+    int64_t field = intAttr.getInt();
+    if (field < 0 || static_cast<size_t>(field) >= elementTypes->size()) {
+      os << "index " << field << " is out of bounds for struct with "
+         << elementTypes->size() << " elements";
+      return fail();
+    }
+    chain.levels.push_back(structType);
+    chain.indices.push_back(field);
+    current = (*elementTypes)[field];
+  }
+  chain.elementType = current;
+  return chain;
+}
+
+ParseResult KGEN::parseStructIndices(AsmParser &p,
+                                     SmallVectorImpl<Attribute> &indices) {
+  if (p.parseLSquare())
+    return failure();
+  while (true) {
+    TypedAttr index;
+    if (parseIndexParamValue(p, index) || p.parseRSquare())
+      return failure();
+    indices.push_back(index);
+    if (failed(p.parseOptionalLSquare()))
+      return success();
+  }
+}
+
+ParseResult KGEN::parseStructIndices(OpAsmParser &p, ArrayAttr &indices) {
+  SmallVector<Attribute> parsed;
+  if (parseStructIndices(static_cast<AsmParser &>(p), parsed))
+    return failure();
+  indices = p.getBuilder().getArrayAttr(parsed);
+  return success();
+}
+
+void KGEN::printStructIndices(AsmPrinter &p, ArrayRef<Attribute> indices) {
+  for (Attribute index : indices) {
+    p << "[";
+    printIndexParamValue(p, index);
+    p << "]";
+  }
+}
+
+void KGEN::printStructIndices(OpAsmPrinter &p, Operation *op,
+                              ArrayAttr indices) {
+  printStructIndices(static_cast<AsmPrinter &>(p), indices.getValue());
 }
 
 ParseResult KGEN::parseI1Flag(AsmParser &p, TypedAttr &value,
@@ -1099,8 +1188,9 @@ ParseResult KGEN::parseParamName(AsmParser &p, StringAttr &name) {
   return success();
 }
 
-static ParseResult
-parseDischargedBodyConstraints(AsmParser &p, DenseBoolArrayAttr &discharged) {
+ParseResult
+KGEN::parseDischargedBodyConstraints(AsmParser &p,
+                                     DenseBoolArrayAttr &discharged) {
   if (failed(p.parseOptionalVerticalBar()))
     return success();
 
@@ -1122,66 +1212,69 @@ parseDischargedBodyConstraints(AsmParser &p, DenseBoolArrayAttr &discharged) {
   return success();
 }
 
-ParseResult KGEN::parseBindParams(AsmParser &p, TypedAttr &generator,
-                                  SmallVectorImpl<TypedAttr> &paramValues,
-                                  DenseBoolArrayAttr &discharged,
-                                  Type preParsedGeneratorType) {
-  if (!preParsedGeneratorType &&
-      parseColonTypeOrIndex(p, preParsedGeneratorType))
-    return failure();
+void KGEN::printDischargedBodyConstraints(AsmPrinter &p,
+                                          DenseBoolArrayAttr discharged) {
+  if (!discharged || discharged.empty())
+    return;
+  p << " | \"";
+  for (bool value : discharged.asArrayRef())
+    p << (value ? '1' : '0');
+  p << '"';
+}
 
-  if (parseParamValue(p, generator, preParsedGeneratorType))
-    return failure();
-
-  auto genType = sugarCast<GeneratorType>(preParsedGeneratorType);
+ParseResult KGEN::parseParamsBindingArray(AsmParser &p, GeneratorType genType,
+                                          ParamsBindingArrayAttr &params) {
   // Parse each operand, inferring its type from the signature type. Bound
   // parameters are allowed to refine the types of subsequent parameters, so
   // specialize the types as we go.
   ParameterEvaluator evaluator;
   IndexDepthAdjuster plusOneAdjuster(/*adjustDepth=*/1);
   size_t numUnboundParams = 0;
+  SmallVector<TypedAttr> paramValues;
   for (Type inputType : genType.getInputParamTypes()) {
     if (failed(p.parseOptionalComma()))
       break;
     Type remappedDeclType = evaluator.getReboundType(inputType);
-    Type valueType;
-    if (parseColonTypeOrDefault(p, valueType, remappedDeclType) ||
-        parseParamValue(p, paramValues.emplace_back(), valueType))
-      return failure();
-    TypedAttr value = paramValues.back();
-    if (::isa<UnboundAttr>(value)) {
+    // A '?' leaves the input unbound.
+    if (succeeded(p.parseOptionalQuestion())) {
+      paramValues.push_back(TypedAttr());
       auto residual = ParamIndexRefAttr::get(
           /*depth=*/0, numUnboundParams++, remappedDeclType);
       evaluator.appendIndexBinding(residual);
       continue;
     }
+    Type valueType;
+    TypedAttr value;
+    if (parseColonTypeOrDefault(p, valueType, remappedDeclType) ||
+        parseParamValue(p, value, valueType))
+      return failure();
+    paramValues.push_back(value);
     evaluator.appendIndexBinding(plusOneAdjuster.replace(value));
   }
-  return parseDischargedBodyConstraints(p, discharged);
+  // Inputs without a value in the text are unbound.
+  params = ParamsBindingArrayAttr::get(
+      p.getContext(), genType.getInputParamTypes().size(), paramValues);
+  return success();
 }
 
-void KGEN::printBindParams(AsmPrinter &p, TypedAttr generator,
-                           ArrayRef<TypedAttr> paramValues,
-                           DenseBoolArrayAttr discharged) {
-  KGENParamPrinter::createDiagnosticPrinter().printBindParams(
-      p, generator, paramValues, discharged);
+void KGEN::printParamsBindingArray(AsmPrinter &p, GeneratorType genType,
+                                   ParamsBindingArrayAttr params) {
+  KGENParamPrinter::createDiagnosticPrinter().printParamsBindingArray(
+      p, genType, params);
 }
 
-void KGENParamPrinter::printBindParams(AsmPrinter &p, TypedAttr generator,
-                                       ArrayRef<TypedAttr> paramValues,
-                                       DenseBoolArrayAttr discharged) {
-  printColonTypeParamValue(p, generator);
-  auto genType = sugarCast<GeneratorType>(generator.getType());
+void KGENParamPrinter::printParamsBindingArray(AsmPrinter &p,
+                                               GeneratorType genType,
+                                               ParamsBindingArrayAttr params) {
   ParameterEvaluator evaluator;
   IndexDepthAdjuster plusOneAdjuster(/*adjustDepth=*/1);
   size_t numUnboundParams = 0;
   for (auto [inputType, value] :
-       llvm::zip(genType.getInputParamTypes(), paramValues)) {
+       llvm::zip(genType.getInputParamTypes(), params.getDenseBindingArray())) {
     p << ", ";
     Type remappedDeclType = evaluator.getReboundType(inputType);
-    if (::isa<UnboundAttr>(value)) {
-      printColonTypeOrDefault(p, value.getType(), remappedDeclType);
-      printParamValue(p, value);
+    if (!value) {
+      p << '?';
       auto residual = ParamIndexRefAttr::get(
           /*depth=*/0, numUnboundParams++, remappedDeclType);
       evaluator.appendIndexBinding(residual);
@@ -1193,12 +1286,39 @@ void KGENParamPrinter::printBindParams(AsmPrinter &p, TypedAttr generator,
     printColonTypeParamValue(p, value);
     evaluator.appendIndexBinding(plusOneAdjuster.replace(value));
   }
-  if (discharged && !discharged.empty()) {
-    p << " | \"";
-    for (bool value : discharged.asArrayRef())
-      p << (value ? '1' : '0');
-    p << '"';
-  }
+}
+
+ParseResult KGEN::parseBindParams(AsmParser &p, TypedAttr &generator,
+                                  ParamsBindingArrayAttr &params,
+                                  DenseBoolArrayAttr &discharged,
+                                  Type preParsedGeneratorType) {
+  if (!preParsedGeneratorType &&
+      parseColonTypeOrIndex(p, preParsedGeneratorType))
+    return failure();
+
+  if (parseParamValue(p, generator, preParsedGeneratorType))
+    return failure();
+
+  auto genType = sugarCast<GeneratorType>(preParsedGeneratorType);
+  if (parseParamsBindingArray(p, genType, params))
+    return failure();
+  return parseDischargedBodyConstraints(p, discharged);
+}
+
+void KGEN::printBindParams(AsmPrinter &p, TypedAttr generator,
+                           ParamsBindingArrayAttr params,
+                           DenseBoolArrayAttr discharged) {
+  KGENParamPrinter::createDiagnosticPrinter().printBindParams(
+      p, generator, params, discharged);
+}
+
+void KGENParamPrinter::printBindParams(AsmPrinter &p, TypedAttr generator,
+                                       ParamsBindingArrayAttr params,
+                                       DenseBoolArrayAttr discharged) {
+  printColonTypeParamValue(p, generator);
+  printParamsBindingArray(p, sugarCast<GeneratorType>(generator.getType()),
+                          params);
+  printDischargedBodyConstraints(p, discharged);
 }
 
 /// Print a parameter name correctly, using a double quoted syntax if it
@@ -1416,12 +1536,6 @@ ParseResult KGEN::parseParamValue(AsmParser &p, TypedAttr &value, Type type,
     return success();
   }
 
-  // A '?' represents an unknown parameter.
-  if (succeeded(p.parseOptionalQuestion())) {
-    value = UnboundAttr::get(type);
-    return success();
-  }
-
   // Barewords / MLIR keywords are implicitly parameter declaration references
   // or the start of a expression in function form.
   StringRef keyword;
@@ -1508,18 +1622,14 @@ ParseResult KGEN::parseParamValue(AsmParser &p, TypedAttr &value, Type type,
 
       if (keyword == "bind_params" && operandType) {
         TypedAttr generator;
-        SmallVector<TypedAttr> paramValues;
+        ParamsBindingArrayAttr params;
         DenseBoolArrayAttr discharged;
-        if (parseBindParams(p, generator, paramValues, discharged, operandType))
+        if (parseBindParams(p, generator, params, discharged, operandType))
           return failure();
         if (p.parseRParen())
           return failure();
-        value = BindParamsAttr::get(p.getContext(), generator, paramValues,
-                                    discharged);
-        if (!isEqualCanon(value.getType(), type))
-          return p.emitError(loc)
-                 << "bind_params result type mismatch: expected " << type
-                 << " but inferred " << value.getType();
+        value = BindParamsAttr::get(p.getContext(), generator, params,
+                                    discharged, type);
         return success();
       }
 
@@ -1843,14 +1953,9 @@ void KGENParamPrinter::printParamValueImpl(AsmPrinter &p, TypedAttr value,
     return;
   }
 
-  if (isa<UnboundAttr>(value)) {
-    p << '?';
-    return;
-  }
-
   if (auto bindParams = dyn_cast<BindParamsAttr>(value)) {
     p << "bind_params(";
-    printBindParams(p, bindParams.getGenerator(), bindParams.getParamValues(),
+    printBindParams(p, bindParams.getGenerator(), bindParams.getParams(),
                     bindParams.getDischarged());
     p << ')';
     return;

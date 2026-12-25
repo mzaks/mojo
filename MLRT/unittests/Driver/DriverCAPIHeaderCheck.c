@@ -30,6 +30,10 @@
 
 #include "MLRT/Driver/CAPI/DriverCAPI.h"
 
+// C++ sees this enum with a fixed `int` underlying type.
+_Static_assert(sizeof(M_DriverStreamPriority) == sizeof(int),
+               "M_DriverStreamPriority must be int-sized in C as in C++");
+
 int M_DriverCAPIHeaderIsConsumableFromC(void) {
   // Version.
   uint32_t (*capi_version)(void) = M_DriverCApiVersion;
@@ -69,9 +73,6 @@ int M_DriverCAPIHeaderIsConsumableFromC(void) {
       M_DriverDeviceSynchronize;
   M_DriverStatus (*device_memory_info)(const M_DriverDevice *, uint64_t *,
                                        uint64_t *) = M_DriverDeviceMemoryInfo;
-  M_DriverStatus (*device_allocation_range)(const M_DriverDevice *,
-                                            const void *, void **, uint64_t *) =
-      M_DriverDeviceAllocationRange;
   M_DriverStatus (*device_allocator_memory_info)(const M_DriverDevice *,
                                                  uint64_t *, uint64_t *) =
       M_DriverDeviceAllocatorMemoryInfo;
@@ -83,6 +84,9 @@ int M_DriverCAPIHeaderIsConsumableFromC(void) {
       M_DriverDeviceAllocatorRequestSizes;
   M_DriverStatus (*device_reset_allocator_peaks)(const M_DriverDevice *) =
       M_DriverDeviceResetAllocatorPeaks;
+  M_DriverStatus (*device_max_single_allocation_size)(const M_DriverDevice *,
+                                                      uint64_t *) =
+      M_DriverDeviceMaxSingleAllocationSize;
   M_DriverStatus (*device_get_attribute)(const M_DriverDevice *,
                                          M_DriverDeviceAttribute, int64_t *) =
       M_DriverDeviceGetAttribute;
@@ -98,6 +102,9 @@ int M_DriverCAPIHeaderIsConsumableFromC(void) {
   // Streams.
   M_DriverStatus (*stream_create)(const M_DriverDevice *, M_DriverStream **) =
       M_DriverStreamCreate;
+  M_DriverStatus (*stream_create_with_priority)(
+      const M_DriverDevice *, M_DriverStreamPriority, M_DriverStream **) =
+      M_DriverStreamCreateWithPriority;
   M_DriverStatus (*stream_from_context)(void *, M_DriverStream **) =
       M_DriverStreamFromContextHandle;
   M_DriverStatus (*stream_from_native)(const M_DriverDevice *, void *,
@@ -175,11 +182,18 @@ int M_DriverCAPIHeaderIsConsumableFromC(void) {
       M_DriverBufferByteSize;
   M_DriverStatus (*buffer_is_host)(const M_DriverBuffer *, bool *) =
       M_DriverBufferIsHost;
+  M_DriverStatus (*buffer_bytes_to_allocation_end)(const M_DriverBuffer *,
+                                                   uint64_t, uint64_t *) =
+      M_DriverBufferBytesToAllocationEnd;
 
   // Host memory registration.
   M_DriverStatus (*memory_register)(const M_DriverDevice *, void *, uint64_t,
                                     M_DriverMapping **) =
       M_DriverMemoryRegister;
+  M_DriverStatus (*memory_register_with_flags)(
+      const M_DriverDevice *, void *, uint64_t, uint32_t, M_DriverMapping **) =
+      M_DriverMemoryRegisterWithFlags;
+  uint32_t io_memory_flag = M_DRIVER_MEMORY_REGISTER_IO_MEMORY;
   M_DriverStatus (*mapping_destroy)(M_DriverMapping *) = M_DriverMappingDestroy;
   M_DriverStatus (*mapping_destroy_sync)(M_DriverMapping *) =
       M_DriverMappingDestroySync;
@@ -202,28 +216,33 @@ int M_DriverCAPIHeaderIsConsumableFromC(void) {
   M_DriverStatus (*host_region_chunk_bytes)(
       const M_DriverHostRegion *, uint64_t *) = M_DriverHostRegionChunkBytes;
 
-  // Copies.
-  M_DriverStatus (*copy_host_to_device)(const M_DriverStream *, void *,
-                                        const void *, uint64_t) =
-      M_DriverCopyHostToDevice;
-  M_DriverStatus (*copy_device_to_host)(const M_DriverStream *, void *,
-                                        const void *, uint64_t) =
-      M_DriverCopyDeviceToHost;
-  M_DriverStatus (*copy_batch)(const M_DriverStream *, M_DriverCopyDirection,
-                               void *const *, const void *const *,
-                               const uint64_t *, size_t) = M_DriverCopyBatch;
-  M_DriverStatus (*copy_device_to_device)(const M_DriverStream *, void *,
-                                          const void *, uint64_t) =
-      M_DriverCopyDeviceToDevice;
-  M_DriverStatus (*memset_device)(const M_DriverStream *, void *, uint8_t,
-                                  uint64_t) = M_DriverMemset;
-  M_DriverStatus (*copy_peer_to_peer)(
-      const M_DriverStream *, const M_DriverDevice *, void *,
-      const M_DriverDevice *, const void *, uint64_t) = M_DriverCopyPeerToPeer;
-  M_DriverStatus (*copy_peer_to_peer_unordered)(
-      const M_DriverStream *, const M_DriverDevice *, void *,
-      const M_DriverDevice *, const void *, uint64_t) =
-      M_DriverCopyPeerToPeerUnordered;
+  // Copies through buffer views.
+  M_DriverStatus (*copy_host_to_buffer)(const M_DriverStream *,
+                                        M_DriverBufferView, const void *) =
+      M_DriverCopyHostToBuffer;
+  M_DriverStatus (*copy_buffer_to_host)(const M_DriverStream *, void *,
+                                        M_DriverBufferView) =
+      M_DriverCopyBufferToHost;
+  M_DriverStatus (*copy_buffer_to_buffer)(
+      const M_DriverStream *, M_DriverBufferView, M_DriverBufferView) =
+      M_DriverCopyBufferToBuffer;
+  M_DriverStatus (*copy_buffer_peer)(const M_DriverStream *, M_DriverBufferView,
+                                     M_DriverBufferView) =
+      M_DriverCopyBufferPeer;
+  M_DriverStatus (*copy_buffer_peer_unordered)(
+      const M_DriverStream *, M_DriverBufferView, M_DriverBufferView) =
+      M_DriverCopyBufferPeerUnordered;
+  M_DriverStatus (*copy_buffer_batch)(
+      const M_DriverStream *, const M_DriverBufferView *,
+      const M_DriverBufferView *, size_t) = M_DriverCopyBufferBatch;
+  M_DriverStatus (*copy_host_to_buffer_batch)(
+      const M_DriverStream *, const M_DriverBufferView *, const void *const *,
+      size_t) = M_DriverCopyHostToBufferBatch;
+  M_DriverStatus (*copy_buffer_to_host_batch)(
+      const M_DriverStream *, void *const *, const M_DriverBufferView *,
+      size_t) = M_DriverCopyBufferToHostBatch;
+  M_DriverStatus (*fill_buffer)(const M_DriverStream *, M_DriverBufferView,
+                                uint8_t) = M_DriverFillBuffer;
 
   // Every pointer above must have been initialized from the header, so a
   // declaration whose type changed stops compiling here.
@@ -235,37 +254,41 @@ int M_DriverCAPIHeaderIsConsumableFromC(void) {
          device_pci_bus_id != NULL && device_uuid != NULL &&
          device_can_access != NULL && device_enable_peer_access != NULL &&
          device_synchronize != NULL && device_memory_info != NULL &&
-         device_allocation_range != NULL &&
          device_allocator_memory_info != NULL && device_get_attribute != NULL &&
          device_allocator_stats != NULL &&
          device_allocator_request_sizes != NULL &&
-         device_reset_allocator_peaks != NULL && device_stream != NULL &&
-         stream_enqueue_host_function != NULL && memset_device != NULL &&
+         device_reset_allocator_peaks != NULL &&
+         device_max_single_allocation_size != NULL && device_stream != NULL &&
+         stream_enqueue_host_function != NULL &&
          enable_all_peer_access != NULL && all_peer_access_enabled != NULL &&
          device_context_handle != NULL &&
          device_bind_to_current_thread != NULL &&
          unbind_from_current_thread != NULL && stream_create != NULL &&
-         stream_from_context != NULL && stream_from_native != NULL &&
-         stream_destroy != NULL && stream_native_handle != NULL &&
-         stream_context_handle != NULL && stream_device != NULL &&
-         stream_synchronize != NULL && stream_is_capturing != NULL &&
-         stream_wait_for != NULL && stream_wait_for_device != NULL &&
-         stream_wait_for_event != NULL && stream_record_event != NULL &&
-         stream_record_new_event != NULL && event_create != NULL &&
-         event_destroy != NULL && event_synchronize != NULL &&
-         event_is_ready != NULL && event_elapsed_ms != NULL &&
-         completion_flag_create != NULL && completion_flag_destroy != NULL &&
-         completion_flag_signal != NULL && completion_flag_reset != NULL &&
-         stream_wait_flag != NULL && completion_flag_graph_handle != NULL &&
-         buffer_allocate != NULL && buffer_from_pointer != NULL &&
-         buffer_destroy != NULL && buffer_pointer != NULL &&
-         buffer_byte_size != NULL && buffer_is_host != NULL &&
-         memory_register != NULL && mapping_destroy != NULL &&
+         stream_create_with_priority != NULL && stream_from_context != NULL &&
+         stream_from_native != NULL && stream_destroy != NULL &&
+         stream_native_handle != NULL && stream_context_handle != NULL &&
+         stream_device != NULL && stream_synchronize != NULL &&
+         stream_is_capturing != NULL && stream_wait_for != NULL &&
+         stream_wait_for_device != NULL && stream_wait_for_event != NULL &&
+         stream_record_event != NULL && stream_record_new_event != NULL &&
+         event_create != NULL && event_destroy != NULL &&
+         event_synchronize != NULL && event_is_ready != NULL &&
+         event_elapsed_ms != NULL && completion_flag_create != NULL &&
+         completion_flag_destroy != NULL && completion_flag_signal != NULL &&
+         completion_flag_reset != NULL && stream_wait_flag != NULL &&
+         completion_flag_graph_handle != NULL && buffer_allocate != NULL &&
+         buffer_from_pointer != NULL && buffer_destroy != NULL &&
+         buffer_pointer != NULL && buffer_byte_size != NULL &&
+         buffer_is_host != NULL && buffer_bytes_to_allocation_end != NULL &&
+         memory_register != NULL && memory_register_with_flags != NULL &&
+         io_memory_flag != 0 && mapping_destroy != NULL &&
          mapping_destroy_sync != NULL && mapping_pointer != NULL &&
          mapping_byte_size != NULL && host_region_create != NULL &&
          host_region_destroy != NULL && host_region_chunk_count != NULL &&
          host_region_chunk_address != NULL && host_region_chunk_bytes != NULL &&
-         copy_host_to_device != NULL && copy_device_to_host != NULL &&
-         copy_batch != NULL && copy_device_to_device != NULL &&
-         copy_peer_to_peer != NULL && copy_peer_to_peer_unordered != NULL;
+         copy_host_to_buffer != NULL && copy_buffer_to_host != NULL &&
+         copy_buffer_to_buffer != NULL && copy_buffer_peer != NULL &&
+         copy_buffer_peer_unordered != NULL && copy_buffer_batch != NULL &&
+         copy_host_to_buffer_batch != NULL &&
+         copy_buffer_to_host_batch != NULL && fill_buffer != NULL;
 }

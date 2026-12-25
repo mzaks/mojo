@@ -72,17 +72,17 @@ def poison_smem_kernel(sink: MutPointer[Float32, MutAnyOrigin]):
     """Fills this block's whole dynamic SMEM allocation with bf16 NaN."""
     var smem = external_memory[
         Scalar[dtype],
-        address_space=.SHARED,
+        address_space=.shared,
         alignment=16,
         name="poison_smem",
     ]()
     var poison = nan[dtype]()
     for i in range(thread_idx.x, poison_elems, block_dim.x):
-        smem[i] = poison
+        smem.unsafe_offset(i)[] = poison
     # Read one element back so the stores are not optimized away.
     barrier()
     if thread_idx.x == 0:
-        sink[0] = smem[poison_elems - 1].cast[.float32]()
+        sink[] = smem.unsafe_offset(poison_elems - 1)[].cast[.float32]()
 
 
 def main() raises:
@@ -91,8 +91,8 @@ def main() raises:
         kv_params,
         page_size,
         MutAnyOrigin,
-        ImmutAnyOrigin,
-        ImmutAnyOrigin,
+        ImmAnyOrigin,
+        ImmAnyOrigin,
         MutAnyOrigin,
     ]
     comptime qo_size = valid_length * num_q_heads * head_size

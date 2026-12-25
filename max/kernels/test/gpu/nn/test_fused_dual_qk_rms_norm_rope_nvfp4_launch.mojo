@@ -87,7 +87,7 @@ def _fill_kernel(
             v = inf[DType.float32]()
         elif row % 4003 == 4 and i % head_dim == 70:
             v = nan[DType.float32]()
-        buf[i] = v.cast[dtype]()
+        buf.unsafe_offset(i)[] = v.cast[dtype]()
 
 
 def _fill(
@@ -116,7 +116,7 @@ def _differing_bytes[
     var pb = hb.unsafe_ptr().unsafe_bitcast[UInt8]()
     var diffs = 0
     for i in range(n * size_of[dt]()):
-        if pa[i] != pb[i]:
+        if pa.unsafe_offset(i)[] != pb.unsafe_offset(i)[]:
             if diffs < 12:
                 print(
                     "  diff at byte",
@@ -125,9 +125,9 @@ def _differing_bytes[
                     i // 128,
                     i % 128,
                     "row",
-                    pa[i],
+                    pa.unsafe_offset(i)[],
                     "warp",
-                    pb[i],
+                    pb.unsafe_offset(i)[],
                 )
             diffs += 1
     return diffs
@@ -362,12 +362,14 @@ def run_case(
     )
 
     @inline(.always)
+    @__allow_legacy_any_origin_fields
     def q_main_fn[
         width: Int, alignment: Int
     ](token: Int, head: Int, col: Int) {var staging_tt} -> SIMD[dtype, width]:
         return staging_tt.load[width=width]((token, head * head_dim + col))
 
     @inline(.always)
+    @__allow_legacy_any_origin_fields
     def k_main_fn[
         width: Int, alignment: Int
     ](token: Int, head: Int, col: Int) {var staging_tt} -> SIMD[dtype, width]:
@@ -376,6 +378,7 @@ def run_case(
         )
 
     @inline(.always)
+    @__allow_legacy_any_origin_fields
     def v_main_fn[
         width: Int, alignment: Int
     ](token: Int, head: Int, col: Int) {var staging_tt} -> SIMD[dtype, width]:
@@ -384,6 +387,7 @@ def run_case(
         )
 
     @inline(.always)
+    @__allow_legacy_any_origin_fields
     def q_index_fn[
         width: Int, alignment: Int
     ](token: Int, head: Int, col: Int) {var staging_tt} -> SIMD[dtype, width]:
@@ -392,6 +396,7 @@ def run_case(
         )
 
     @inline(.always)
+    @__allow_legacy_any_origin_fields
     def k_index_fn[
         width: Int, alignment: Int
     ](token: Int, head: Int, col: Int) {var staging_tt} -> SIMD[dtype, width]:
@@ -400,6 +405,7 @@ def run_case(
         )
 
     @inline(.always)
+    @__allow_legacy_any_origin_fields
     def launch_row(c: DeviceContext[]) raises {imm}:
         fused_dual_qk_rms_norm_rope_nvfp4_ragged_paged[
             multiply_before_cast=True,
@@ -429,6 +435,7 @@ def run_case(
         )
 
     @inline(.always)
+    @__allow_legacy_any_origin_fields
     def launch_warp(c: DeviceContext[]) raises {imm}:
         fused_dual_qk_rms_norm_rope_nvfp4_ragged_paged[
             multiply_before_cast=True,

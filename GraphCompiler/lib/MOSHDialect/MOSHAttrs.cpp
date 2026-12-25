@@ -22,6 +22,7 @@
 #include "Mojo/KGENDialect/KGENUtils.h"
 #include "Support/AssertStream.h"
 #include "Support/MDialect/ParserUtils.h"
+#include "mlir/IR/AttrTypeSubElements.h"
 #include "mlir/IR/Builders.h"
 #include "llvm/ADT/SmallVectorExtras.h"
 #include "llvm/ADT/TypeSwitch.h"
@@ -100,11 +101,9 @@ static ParseResult parseColonTypeOrDimension(AsmParser &parser, Type &type) {
 
 static ParseResult parseShapeValueElement(AsmParser &p, TypedAttr &value) {
   Type type;
-  if (parseColonTypeOrDimension(p, type) ||
-      KGEN::parseParamValue(p, value, type))
+  if (parseColonTypeOrDimension(p, type))
     return failure();
-
-  return success();
+  return KGEN::parseParamValue(p, value, type);
 }
 
 ParseResult M::MOSH::parseShapeValue(AsmParser &p,
@@ -159,9 +158,6 @@ KGEN::SIMDAttr ShapeAttr::getDim(MLIRContext *ctx, int64_t value) {
 
 /// Is the given type a legal dimension (scalar `si64` SIMD lane)?
 bool ShapeAttr::isDimType(Type type) {
-  if (type == getDimType(type.getContext()))
-    return true;
-
   if (auto simdType = dyn_cast<KGEN::SIMDType>(type))
     return simdType.getResolvedSize() == 1 &&
            simdType.getResolvedDType()
@@ -232,6 +228,16 @@ LogicalResult ShapeAttr::verify(function_ref<InFlightDiagnostic()> emitError,
       return emitError() << "expected all list elements to have "
                             "scalar<integer> type "
                          << value.getType() << " at position " << idx;
+    }
+    if (isa<KGEN::SIMDAttr, KGEN::ParamDeclRefAttr>(value))
+      continue;
+    // Two unknown dimensions compare equal, so a dynamic dimension must be a
+    // named parameter or an expression over them.
+    mlir::AttrTypeWalker walker;
+    walker.addWalk([](KGEN::UnknownAttr) { return WalkResult::interrupt(); });
+    if (walker.walk(value).wasInterrupted()) {
+      return emitError() << "expected a static or named dimension at position "
+                         << idx << ", but got an unknown dimension";
     }
   }
 

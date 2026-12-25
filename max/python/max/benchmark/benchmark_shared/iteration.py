@@ -20,15 +20,14 @@ iteration of its sweep.
 
 from __future__ import annotations
 
-import hashlib
 import logging
 
-import numpy as np
 from max.benchmark.benchmark_shared.config import ServingBenchmarkConfig
 from max.benchmark.benchmark_shared.lora_benchmark_manager import (
     LoRABenchmarkManager,
 )
 from max.benchmark.benchmark_shared.metrics import BenchmarkResult
+from max.benchmark.benchmark_shared.seeds import draw_seed
 from max.benchmark.benchmark_shared.serving_result_output import (
     print_benchmark_summary,
 )
@@ -114,13 +113,6 @@ def resolve_skip_counts(
     return skip_first, skip_last
 
 
-def draw_seed() -> int:
-    """Draws and logs a fresh random seed, as ``resolve_seed`` does for ``None``."""
-    seed = int(np.random.default_rng().integers(0, 10000))
-    logger.info("Drew a fresh random seed=%d", seed)
-    return seed
-
-
 def resolve_seed(args: ServingBenchmarkConfig) -> None:
     """Draws and records a random seed when one was not pinned.
 
@@ -136,26 +128,9 @@ def resolve_seed(args: ServingBenchmarkConfig) -> None:
     """
     if args.seed is None:
         args.seed = draw_seed()
+        logger.info("Drew a fresh random seed=%d", args.seed)
     else:
         logger.info("Using seed=%d", args.seed)
-
-
-def seed_for_concurrency(seed: int, max_concurrency: int | None) -> int:
-    """Derives a per-concurrency-level seed from the base seed.
-
-    Each concurrency level gets its own request sample instead of replaying
-    the same requests as every other level, while staying reproducible from
-    the single base seed.
-
-    Args:
-        seed: The run's base seed.
-        max_concurrency: The concurrency level to seed.
-
-    Returns:
-        The level's seed.
-    """
-    digest = hashlib.sha256(f"{seed}:{max_concurrency}".encode()).digest()
-    return int.from_bytes(digest[:4], "big")
 
 
 def report_and_validate(

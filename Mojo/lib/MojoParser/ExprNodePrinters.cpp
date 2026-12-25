@@ -98,6 +98,8 @@ static StringRef stringifyExprKind(ExprNode::Kind kind) {
     return "GetAddressAsUninitLValue";
   case ExprNode::kGetAddressAsOwned:
     return "GetAddressAsOwned";
+  case ExprNode::kAssumeReferentLifetime:
+    return "AssumeReferentLifetime";
   case ExprNode::kOriginOf:
     return "OriginOf";
   case ExprNode::kTypeOf:
@@ -122,8 +124,6 @@ static StringRef stringifyExprKind(ExprNode::Kind kind) {
     return "Unpack";
   case ExprNode::kBoolNot:
     return "BoolNot";
-  case ExprNode::kAwait:
-    return "Await";
   case ExprNode::kTransfer:
     return "Transfer";
   case ExprNode::kVarPat:
@@ -632,6 +632,8 @@ void FunctionTypeNode::print(raw_indented_ostream &os) const {
   os.unindent() << "]\n";
 
   os << "effects: " << stringifyFnEffects(effects.getImpl()) << "\n";
+  os << "nested origin access: "
+     << stringifyNestedOriginAccess(nestedOriginAccess) << "\n";
   os << "originExpr: ";
   if (originExpr)
     originExpr->print(os);

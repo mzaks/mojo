@@ -242,9 +242,13 @@ def _select_test_kernel[
     OutLT: TensorLayout,
     ScoresEngine: TensorEngine,
     OutEngine: TensorEngine,
+    scores_origin: MutOrigin,
+    out_origin: MutOrigin,
 ](
-    scores: TileTensor[score_type, ScoresLT, MutAnyOrigin, Engine=ScoresEngine],
-    out_idxs: TileTensor[out_idx_type, OutLT, MutAnyOrigin, Engine=OutEngine],
+    scores: TileTensor[
+        score_type, ScoresLT, scores_origin, Engine=ScoresEngine
+    ],
+    out_idxs: TileTensor[out_idx_type, OutLT, out_origin, Engine=OutEngine],
     num_blocks_dev: Int32,
     k_dev: Int32,
 ):
@@ -285,16 +289,18 @@ def _fill_scores(
     if dist == IDX_ALL_DEAD:
         var dead = min_or_neg_inf[score_type]()
         for i in range(n):
-            scores_host[i] = dead
+            scores_host.unsafe_offset(i)[] = dead
         return
     # IDX_BOUNDARY_TIE: all tied at 50, except the first (k-1) blocks set to
     # distinct clear-highs -- top-k must take {0..k-2} plus one tied block.
     for r in range(num_rows):
         var base = r * num_blocks
         for j in range(num_blocks):
-            scores_host[base + j] = Float32(50.0)
+            scores_host.unsafe_offset(base + j)[] = Float32(50.0)
         for j in range(min(k - 1, num_blocks)):
-            scores_host[base + j] = Float32(1000.0) + Float32(k - 1 - j)
+            scores_host.unsafe_offset(base + j)[] = Float32(1000.0) + Float32(
+                k - 1 - j
+            )
 
 
 # ===----------------------------------------------------------------------=== #
@@ -363,6 +369,8 @@ def run_one_case(
         type_of(out_t).LayoutType,
         type_of(scores_t).Engine,
         type_of(out_t).Engine,
+        scores_t.origin,
+        out_t.origin,
     ]
     ctx.enqueue_function[kernel](
         scores_t,
@@ -510,6 +518,8 @@ def run_schedule_case(ctx: DeviceContext, spec: CaseSpec, repeats: Int) raises:
             type_of(out_t).LayoutType,
             type_of(scores_t).Engine,
             type_of(out_t).Engine,
+            scores_t.origin,
+            out_t.origin,
         ]
         ctx.enqueue_function[kernel](
             scores_t,
@@ -557,26 +567,26 @@ def _apply_inject(
     """Corrupt row 0's output to prove an oracle can FAIL (positive control)."""
     if inject == 2:
         # Out-of-range index -> trips the validity contract (even under diff).
-        out_host[0] = Scalar[out_idx_type](num_blocks)
+        out_host[] = Scalar[out_idx_type](num_blocks)
         return
     # inject == 1: a valid-but-wrong selection. Find the lowest-scoring
     # selectable block in row 0 that the kernel did NOT place at position 0, and
     # report it as selected. In-range + distinct (so the validity contract still
     # passes), but it violates the top-k invariant -> only `ref` catches it.
-    var cur0 = Int(out_host[0])
+    var cur0 = Int(out_host[])
     var worst_idx = -1
     var worst_val = Float32(0)
     for j in range(num_blocks):
         if j == cur0:
             continue
-        var v = scores_host[j]
+        var v = scores_host.unsafe_offset(j)[]
         if v != v or v == dead:  # not selectable
             continue
         if worst_idx == -1 or v < worst_val:
             worst_val = v
             worst_idx = j
     if worst_idx >= 0:
-        out_host[0] = Scalar[out_idx_type](worst_idx)
+        out_host[] = Scalar[out_idx_type](worst_idx)
 
 
 def _check_topk_invariant(
@@ -598,7 +608,7 @@ def _check_topk_invariant(
     var sel_min = Float32(0)
     var have_sel = False
     for idx in got:
-        var v = scores_host[base + idx]
+        var v = scores_host.unsafe_offset(base + idx)[]
         if not have_sel or v < sel_min:
             sel_min = v
             have_sel = True
@@ -608,7 +618,7 @@ def _check_topk_invariant(
     for i in range(num_blocks):
         if i in got:
             continue
-        var v = scores_host[base + i]
+        var v = scores_host.unsafe_offset(base + i)[]
         if not _is_selectable(v):
             continue
         if not have_non or v > non_max:

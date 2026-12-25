@@ -13,10 +13,11 @@
 
 from std.random import random_float64, seed
 from std.builtin.device_passable import DevicePassable, DeviceTypeEncoder
+from std.memory import MutOpaquePointer
 
 
 comptime DeviceCOOMatrix = COOMatrix[
-    ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin
+    ImmUnsafeUntrackedOrigin, ImmUnsafeUntrackedOrigin, ImmUnsafeUntrackedOrigin
 ]
 
 
@@ -38,10 +39,6 @@ struct COOMatrix[
     ):
         encoder.encode_fields[Self.device_type](self, target)
 
-    @staticmethod
-    def get_type_name() -> String:
-        return "COOMatrix"
-
     def __init__(
         out self,
         nnz: Int,
@@ -60,7 +57,7 @@ struct COOMatrix[
 
 
 comptime DeviceCSRMatrix = CSRMatrix[
-    ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin
+    ImmUnsafeUntrackedOrigin, ImmUnsafeUntrackedOrigin, ImmUnsafeUntrackedOrigin
 ]
 
 
@@ -82,10 +79,6 @@ struct CSRMatrix[
     ):
         encoder.encode_fields[Self.device_type](self, target)
 
-    @staticmethod
-    def get_type_name() -> String:
-        return "CSRMatrix"
-
     def __init__(
         out self,
         rows: Int,
@@ -103,7 +96,9 @@ struct CSRMatrix[
         self.value = v
 
 
-comptime DeviceELLMatrix = ELLMatrix[ImmUntrackedOrigin, ImmUntrackedOrigin]
+comptime DeviceELLMatrix = ELLMatrix[
+    ImmUnsafeUntrackedOrigin, ImmUnsafeUntrackedOrigin
+]
 
 
 struct ELLMatrix[col_idx_origin: ImmOrigin, value_origin: ImmOrigin](
@@ -121,10 +116,6 @@ struct ELLMatrix[col_idx_origin: ImmOrigin, value_origin: ImmOrigin](
     ):
         encoder.encode_fields[Self.device_type](self, target)
 
-    @staticmethod
-    def get_type_name() -> String:
-        return "ELLMatrix"
-
     def __init__(
         out self,
         rows: Int,
@@ -141,7 +132,7 @@ struct ELLMatrix[col_idx_origin: ImmOrigin, value_origin: ImmOrigin](
 
 
 comptime DeviceCSCMatrix = CSCMatrix[
-    ImmUntrackedOrigin, ImmUntrackedOrigin, ImmUntrackedOrigin
+    ImmUnsafeUntrackedOrigin, ImmUnsafeUntrackedOrigin, ImmUnsafeUntrackedOrigin
 ]
 
 
@@ -162,10 +153,6 @@ struct CSCMatrix[
         self, mut encoder: Some[DeviceTypeEncoder], target: MutOpaquePointer[_]
     ):
         encoder.encode_fields[Self.device_type](self, target)
-
-    @staticmethod
-    def get_type_name() -> String:
-        return "CSCMatrix"
 
     def __init__(
         out self,
@@ -225,7 +212,7 @@ def verify(
 ) -> Bool:
     var correct = True
     for i in range(rows):
-        var val_gpu = d_y[i]
+        var val_gpu = d_y.unsafe_offset(i)[]
         var diff = abs(val_gpu - y_ref[i])
         if diff > 1e-3:
             print("Mismatch at row", i, ": ref", y_ref[i], "!= gpu", val_gpu)

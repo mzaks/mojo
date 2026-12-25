@@ -66,7 +66,7 @@ struct StringLiteral[value: __mlir_type.`!kgen.string`](
     # Factory methods
     # ===-------------------------------------------------------------------===#
 
-    comptime _from[s: StaticString] = StringLiteral[_get_kgen_string[s]()]
+    comptime _From[s: StaticString] = StringLiteral[_get_kgen_string[s]()]
     """Creates a string literal from a static string at compile time."""
 
     # ===-------------------------------------------------------------------===#
@@ -85,7 +85,7 @@ struct StringLiteral[value: __mlir_type.`!kgen.string`](
             `> : !kgen.string`,
         ]
     ]:
-        """Concatenate two string literals.
+        """Concatenates two string literals.
 
         Args:
             rhs: The string to concat.
@@ -108,7 +108,7 @@ struct StringLiteral[value: __mlir_type.`!kgen.string`](
 
     @inline(.nodebug)
     def __eq__(self, rhs: StringSpan) -> Bool:
-        """Compare two string literals for equality.
+        """Compares two string literals for equality.
 
         Args:
             rhs: The string to compare.
@@ -120,7 +120,7 @@ struct StringLiteral[value: __mlir_type.`!kgen.string`](
 
     @inline(.nodebug)
     def __ne__(self, rhs: StringSpan) -> Bool:
-        """Compare two string literals for inequality.
+        """Compares two string literals for inequality.
 
         Args:
             rhs: The string to compare.
@@ -132,7 +132,7 @@ struct StringLiteral[value: __mlir_type.`!kgen.string`](
 
     @inline(.nodebug)
     def __lt__(self, rhs: StringSpan) -> Bool:
-        """Compare this value to the RHS using lesser than (LT) comparison.
+        """Compares this value to the RHS using lesser than (LT) comparison.
 
         Args:
             rhs: The other value to compare against.
@@ -144,7 +144,7 @@ struct StringLiteral[value: __mlir_type.`!kgen.string`](
 
     @inline(.nodebug)
     def __le__(self, rhs: StringSpan) -> Bool:
-        """Compare this value to the RHS using lesser than or equal to (LE) comparison.
+        """Compares this value to the RHS using lesser than or equal to (LE) comparison.
 
         Args:
             rhs: The other value to compare against.
@@ -156,7 +156,7 @@ struct StringLiteral[value: __mlir_type.`!kgen.string`](
 
     @inline(.nodebug)
     def __gt__(self, rhs: StringSpan) -> Bool:
-        """Compare this value to the RHS using greater than (GT) comparison.
+        """Compares this value to the RHS using greater than (GT) comparison.
 
         Args:
             rhs: The other value to compare against.
@@ -168,7 +168,7 @@ struct StringLiteral[value: __mlir_type.`!kgen.string`](
 
     @inline(.nodebug)
     def __ge__(self, rhs: StringSpan) -> Bool:
-        """Compare this value to the RHS using greater than or equal to (GE) comparison.
+        """Compares this value to the RHS using greater than or equal to (GE) comparison.
 
         Args:
             rhs: The other value to compare against.
@@ -184,7 +184,7 @@ struct StringLiteral[value: __mlir_type.`!kgen.string`](
 
     @inline(.nodebug)
     def __bool__(self) -> Bool:
-        """Convert the string to a bool value.
+        """Converts the string to a bool value.
 
         Returns:
             True if the string is not empty.
@@ -216,7 +216,7 @@ struct StringLiteral[value: __mlir_type.`!kgen.string`](
         return Float64(StringSpan(self))
 
     def __fspath__(self) -> String:
-        """Return the file system path representation of the object.
+        """Returns the file system path representation of the object.
 
         Returns:
           The file system path representation as a string.
@@ -224,7 +224,7 @@ struct StringLiteral[value: __mlir_type.`!kgen.string`](
         return String(self)
 
     def __iter__(self) -> GraphemeSliceIter[ImmStaticOrigin]:
-        """Iterate over the grapheme clusters in the string literal.
+        """Iterates over the grapheme clusters in the string literal.
 
         A grapheme cluster is what a user would typically think of as a
         single "character" on screen, such as a base letter together with
@@ -239,7 +239,7 @@ struct StringLiteral[value: __mlir_type.`!kgen.string`](
         return self.graphemes()
 
     def __reversed__(self) -> GraphemeSliceIter[ImmStaticOrigin, False]:
-        """Iterate backwards over the grapheme clusters in the string literal.
+        """Iterates backwards over the grapheme clusters in the string literal.
 
         See `graphemes()` for the definition of a grapheme cluster. Reverse
         iteration is more expensive per element than forward iteration; see
@@ -255,7 +255,7 @@ struct StringLiteral[value: __mlir_type.`!kgen.string`](
     """The error type raised if conversion to a PythonObject fails."""
 
     def to_python_object(var self) raises -> PythonObject:
-        """Initialize the object from a string literal.
+        """Initializes the object from a string literal.
 
         Returns:
             A PythonObject representing the string literal.
@@ -271,7 +271,7 @@ struct StringLiteral[value: __mlir_type.`!kgen.string`](
 
     @always_inline("builtin")
     def byte_length(self) -> Int:
-        """Get the string length in bytes.
+        """Gets the string length in bytes.
 
         Returns:
             The length of this string in bytes.
@@ -279,7 +279,9 @@ struct StringLiteral[value: __mlir_type.`!kgen.string`](
         Notes:
             This does not include the trailing null terminator in the count.
         """
-        return Int(mlir_value=__mlir_op.`pop.string.size`(self.value))
+        return Int(
+            mlir_value=__mlir_attr[`#pop.string_size<`, Self.value, `> : index`]
+        )
 
     @inline(.always)
     def count_codepoints(self) -> Int:
@@ -336,25 +338,26 @@ struct StringLiteral[value: __mlir_type.`!kgen.string`](
     def ptr(
         self,
     ) -> Pointer[Byte, ImmStaticOrigin]:
-        """Get a pointer to the underlying data.
+        """Gets a pointer to the underlying data.
 
         Returns:
             The pointer to the data.
         """
         var ptr = Pointer[_, ImmStaticOrigin](
-            _mlir_value=__mlir_op.`pop.string.address`(self.value)
+            kgen_pointer=__mlir_attr[
+                `#kgen.param.expr<string_address, `,
+                Self.value,
+                `> : !kgen.pointer<scalar<si8>>`,
+            ]
         )
 
-        # TODO(MSTDL-555):
-        #   Remove bitcast after changing pop.string.address
-        #   return type.
         return ptr.unsafe_bitcast[Byte]()
 
     @inline(.always)
     def as_c_string_span(
         self,
     ) -> CStringSpan[ImmStaticOrigin]:
-        """Return a `CStringSpan` to the underlying memory of the string.
+        """Returns a `CStringSpan` to the underlying memory of the string.
 
         Returns:
             The `CStringSpan` of the string.
@@ -405,7 +408,7 @@ struct StringLiteral[value: __mlir_type.`!kgen.string`](
         writer.write(StringSpan(self))
 
     def write_repr_to(self, mut writer: Some[Writer]):
-        """Write the string representation of the string literal.
+        """Writes the string representation of the string literal.
 
         Args:
             writer: The value to write to.
@@ -458,11 +461,11 @@ struct StringLiteral[value: __mlir_type.`!kgen.string`](
         return StringSpan(self).rfind(substr, start=start)
 
     def count(self, substr: StringSpan) -> Int:
-        """Return the number of non-overlapping occurrences of substring
+        """Returns the number of non-overlapping occurrences of substring
         `substr` in the string literal.
 
-        If sub is empty, returns the number of empty strings between characters
-        which is the length of the string plus one.
+        If `substr` is empty, returns the number of empty strings between
+        codepoints, which is the number of codepoints in the string plus one.
 
         Args:
           substr: The substring to count.
@@ -721,7 +724,7 @@ struct StringLiteral[value: __mlir_type.`!kgen.string`](
         return StringSpan(self).lstrip()
 
     def codepoint_slices(self) -> CodepointSliceIter[ImmStaticOrigin]:
-        """Iterate over the string's codepoints as immutable slices.
+        """Iterates over the string's codepoints as immutable slices.
 
         Returns:
             An iterator of codepoint slices.
@@ -743,7 +746,7 @@ struct StringLiteral[value: __mlir_type.`!kgen.string`](
         return CodepointSliceIter[ImmStaticOrigin, False](StringSpan(self))
 
     def codepoints(self) -> CodepointsIter[ImmStaticOrigin]:
-        """Iterate over the `Codepoint`s in this string constant.
+        """Iterates over the `Codepoint`s in this string constant.
 
         Returns:
             An iterator over successive `Codepoint` values.
@@ -751,7 +754,7 @@ struct StringLiteral[value: __mlir_type.`!kgen.string`](
         return StringSpan(self).codepoints()
 
     def graphemes(self) -> GraphemeSliceIter[ImmStaticOrigin]:
-        """Return an iterator over the grapheme clusters in this string.
+        """Returns an iterator over the grapheme clusters in this string.
 
         A grapheme cluster is what a user would typically think of as a
         single "character" on screen.
@@ -764,7 +767,7 @@ struct StringLiteral[value: __mlir_type.`!kgen.string`](
     def graphemes_reversed(
         self,
     ) -> GraphemeSliceIter[ImmStaticOrigin, False]:
-        """Return an iterator over the grapheme clusters in this string,
+        """Returns an iterator over the grapheme clusters in this string,
         yielding them in reverse order.
 
         See `graphemes()` for the definition of a grapheme cluster.
@@ -776,7 +779,7 @@ struct StringLiteral[value: __mlir_type.`!kgen.string`](
         return StringSpan(self).graphemes_reversed()
 
     def format[*Ts: Writable](self, *args: *Ts) -> String:
-        """Produce a formatted string using the current string as a template.
+        """Produces a formatted string using the current string as a template.
 
         The template, or "format string" can contain literal text and/or
         replacement fields delimited with curly braces (`{}`). Returns a copy of
@@ -810,10 +813,6 @@ struct StringLiteral[value: __mlir_type.`!kgen.string`](
 
     def join[T: Copyable & Writable, //](self, elems: Span[T, _]) -> String:
         """Joins string elements using the current string as a delimiter.
-        Defaults to writing to the stack if total bytes of `elems` is less than
-        `buffer_size`, otherwise will allocate once to the heap and write
-        directly into that. The `buffer_size` defaults to 4096 bytes to match
-        the default page size on arm64 and x86-64.
 
         Parameters:
             T: The type of the elements. Must implement the `Copyable`,
@@ -831,7 +830,7 @@ struct StringLiteral[value: __mlir_type.`!kgen.string`](
 
     @inline(.always)
     def split(self, sep: StringSpan) -> List[StaticString]:
-        """Split the string by a separator.
+        """Splits the string by a separator.
 
         Args:
             sep: The string to split on.
@@ -856,7 +855,7 @@ struct StringLiteral[value: __mlir_type.`!kgen.string`](
 
     @inline(.always)
     def split(self, sep: StringSpan, maxsplit: Int) -> List[StaticString]:
-        """Split the string by a separator.
+        """Splits the string by a separator.
 
         Args:
             sep: The string to split on.
@@ -879,7 +878,7 @@ struct StringLiteral[value: __mlir_type.`!kgen.string`](
 
     @inline(.always)
     def split(self, sep: NoneType = None) -> List[StaticString]:
-        """Split the string by every Whitespace separator.
+        """Splits the string by every Whitespace separator.
 
         Args:
             sep: None.
@@ -908,7 +907,7 @@ struct StringLiteral[value: __mlir_type.`!kgen.string`](
     def split(
         self, sep: NoneType = None, *, maxsplit: Int
     ) -> List[StaticString]:
-        """Split the string by every Whitespace separator.
+        """Splits the string by every Whitespace separator.
 
         Args:
             sep: None.

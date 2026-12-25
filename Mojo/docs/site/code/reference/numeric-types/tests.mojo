@@ -13,16 +13,18 @@
 # tests.mojo
 # Tests for numeric-types.mdx code examples.
 #
-# Not tested (no runnable behavior to assert from this file):
-#   - `reflect[type_of(a)].name()` prints (Int naming demos)
-#   - `Float8` arithmetic (requires GPU; covered in the support-matrix
-#     table; CPU execution is unsupported)
-#   - `Float4_e2m1fn` operations (requires NVIDIA Blackwell)
-#   - `BFloat16` arithmetic on Apple Silicon (unsupported per doc)
-#   - `comptime big = 2 ** 200` materialization (IntLiteral arbitrary
-#     precision; no straightforward runtime assertion)
+# Compiler verified: 2026-12-15, Mojo 1.3.0.dev2026121017 (07012fe3)
+# Last updated: 2026-12-15 (DOCS-3192: 1.3 accuracy pass)
+#
+# Not tested:
+#   - Compile errors: Float8 comparisons on CPU, Float8 to integer or Bool,
+#     arithmetic on `Float4_e2m1fn` or `.float8_e3m4`, `.max` and
+#     `max_finite` on `Float8_e8m0fnu`.
+#   - Undefined behavior: out-of-range float-to-int conversion.
+#   - GPU columns of the Float8 support table (no GPU in this suite).
 from std.testing import assert_equal
-from std.sys import bit_width_of
+from std.sys import argv, bit_width_of
+from std.math import isinf
 
 # --- SIMD construction and broadcast multiply ---
 
@@ -121,13 +123,16 @@ def test_scalar_aliases() raises:
     var c: SIMD[.float32, 1] = 3.14
     assert_equal(a, b)
     assert_equal(b, c)
+    # The three spellings name one type.
+    assert_equal(reflect[Float32].name(), reflect[Scalar[.float32]].name())
+    assert_equal(reflect[Float32].name(), reflect[SIMD[.float32, 1]].name())
 
 
 # --- Parameterized numeric function using DType ---
 
 
 def double[T: DType](x: Scalar[T]) -> Scalar[T]:
-    return x * UInt8(2).cast[T]()
+    return x * 2
 
 
 def test_dtype_parameterized() raises:
@@ -141,19 +146,19 @@ def test_dtype_parameterized() raises:
 def test_int_constants() raises:
     # BITWIDTH is platform-dependent; on supported platforms today it's 64.
     assert_equal(bit_width_of[DType.int](), 64)
-    assert_equal(Int.MAX, 9223372036854775807)
-    assert_equal(Int.MIN, -9223372036854775808)
+    assert_equal(Int.max, 9223372036854775807)
+    assert_equal(Int.min, -9223372036854775808)
 
 
 # --- Sized integer bounds ---
 
 
 def test_sized_int_bounds() raises:
-    assert_equal(UInt8.MAX, 255)
-    assert_equal(Int8.MIN, -128)
-    assert_equal(UInt32.MAX, 4294967295)
-    assert_equal(Int32.MIN, -2147483648)
-    assert_equal(SIMD[.int16, 1].MIN, -32768)
+    assert_equal(UInt8.max, 255)
+    assert_equal(Int8.min, -128)
+    assert_equal(UInt32.max, 4294967295)
+    assert_equal(Int32.min, -2147483648)
+    assert_equal(SIMD[.int16, 1].min, -32768)
 
 
 # --- Byte is UInt8 ---
@@ -167,19 +172,24 @@ def test_byte_alias() raises:
     var b: Byte = 65
     var u: UInt8 = 65
     assert_equal(b, u)
+    assert_equal(reflect[Byte].name(), reflect[UInt8].name())
 
 
-# --- Float MAX / MIN / MAX_FINITE / MIN_FINITE ---
+# --- Float max / min / max_finite / min_finite ---
 
 
 def test_float_bounds() raises:
-    # Float32.MAX_FINITE is the largest finite Float32 value
-    var max_f = Float32.MAX_FINITE
-    var min_f = Float32.MIN_FINITE
+    # Float32.max_finite is the largest finite Float32 value
+    var max_f = Float32.max_finite
+    var min_f = Float32.min_finite
     assert_equal(max_f > 0.0, True)
     assert_equal(min_f < 0.0, True)
-    # MIN_FINITE is the most negative finite value, equal to -MAX_FINITE
+    # min_finite is the most negative finite value, equal to -max_finite
     assert_equal(min_f, -max_f)
+    # max and min are infinite for Float32
+    assert_equal(isinf(Float32.max), True)
+    assert_equal(isinf(Float32.min), True)
+    assert_equal(isinf(max_f), False)
 
 
 # --- Floating-point rounding error (comptime vs runtime) ---
@@ -193,6 +203,17 @@ def test_float_rounding() raises:
     assert_equal(exact, 1.0)
     # Runtime arithmetic accumulates rounding error
     assert_equal(exact == finite, False)
+
+
+# --- Literal conversions don't check the range ---
+
+
+def test_literal_out_of_range() raises:
+    # Both compile with no diagnostic, even under -Werror.
+    var wrapped: Int8 = 300  # 300 doesn't fit in Int8, so it wraps
+    assert_equal(wrapped, 44)
+    var rounded: Float32 = 16777217  # 2**24 + 1 has no exact Float32 form
+    assert_equal(rounded, 16777216.0)
 
 
 # --- IntLiteral materialization into different types ---
@@ -310,13 +331,45 @@ def test_float_to_int_truncates() raises:
 
 
 def test_nan_comparisons() raises:
-    var x = Float32.MAX_FINITE * 2.0  # +inf (overflow)
+    var x = Float32.max * 2.0  # inf
     var nan = x - x  # inf - inf = NaN
     # NaN is never equal to itself
     assert_equal(nan == nan, False)
+    # != is the exception
+    assert_equal(nan != nan, True)
     # NaN comparisons of all kinds return False
     assert_equal(nan < 0.0, False)
     assert_equal(nan > 0.0, False)
+
+
+# --- Float8 arithmetic and conversions on CPU ---
+
+
+def test_float8_cpu() raises:
+    # Runtime operands keep the compiler from folding the results.
+    # `len(argv()) > 0` is always true, so `one` is 1 however the suite runs.
+    var one = Int(len(argv()) > 0)
+    var n = Float32(one)
+    var a = (n + 0.5).cast[.float8_e4m3fn]()
+    var b = (n + 1.0).cast[.float8_e5m2]()
+    assert_equal((a + a).cast[.float32](), 3.0)
+    assert_equal((a * a).cast[.float32](), 2.25)
+    assert_equal((b - b).cast[.float32](), 0.0)
+    assert_equal((b / b).cast[.float32](), 1.0)
+    # Integer and Bool values convert to Float8
+    var i = Int32(one * 3)
+    assert_equal(i.cast[.float8_e4m3fn]().cast[.float32](), 3.0)
+    var flag = Scalar[.bool](len(argv()) > 0)
+    assert_equal(flag.cast[.float8_e5m2]().cast[.float32](), 1.0)
+
+
+# --- A Scalar broadcasts implicitly to a same-dtype SIMD ---
+
+
+def test_scalar_broadcast() raises:
+    var s: Float32 = 2.0
+    var v: SIMD[.float32, 4] = s
+    assert_equal(v, SIMD[.float32, 4](2.0, 2.0, 2.0, 2.0))
 
 
 def main() raises:
@@ -335,6 +388,7 @@ def main() raises:
     test_float_bounds()
     test_float_rounding()
     test_int_literal_materialization()
+    test_literal_out_of_range()
     test_float_literal_materialization()
     test_float_literal_specials()
     test_literal_adapts()
@@ -344,3 +398,5 @@ def main() raises:
     test_int_overflow_wraps()
     test_float_to_int_truncates()
     test_nan_comparisons()
+    test_float8_cpu()
+    test_scalar_broadcast()

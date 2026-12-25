@@ -73,10 +73,10 @@ def pingpong_kernel[
     comptime n_bar = 2 * num_stages  # full[0..num_stages) then empty[0..)
 
     var bar = stack_allocation[
-        n_bar, Backend.BarrierStorage, address_space=AddressSpace.SHARED
+        n_bar, Backend.BarrierStorage, address_space=AddressSpace.shared
     ]()
     var data = stack_allocation[
-        num_stages, Int32, address_space=AddressSpace.SHARED
+        num_stages, Int32, address_space=AddressSpace.shared
     ]()
 
     var pipeline = ProducerConsumerPipeline[num_stages, Backend](bar)
@@ -87,7 +87,7 @@ def pingpong_kernel[
     if thread_idx.x == 0:
         pipeline.init_mbars(1, 1)
         for s in range(num_stages):
-            data[s] = Int32(0)
+            data.unsafe_offset(s)[] = Int32(0)
     # A plain block barrier publishes the init writes to the whole block before
     # first use.
     barrier()
@@ -100,9 +100,9 @@ def pingpong_kernel[
             pipeline.wait_consumer()
             var slot = pipeline.producer_stage()
             if is_leader:
-                data[Int(slot)] = _produced_value(i)
+                data.unsafe_offset(Int(slot))[] = _produced_value(i)
             # Publish the slot write before raising `full`.
-            fence[ordering=Ordering.RELEASE, scope=StaticString("")]()
+            fence[ordering=.release, scope=StaticString("")]()
             if is_leader:
                 pipeline.backend.arrive_full(slot)
             pipeline.producer_step()
@@ -110,12 +110,12 @@ def pingpong_kernel[
         for i in range(Int(n_items)):
             pipeline.wait_producer()
             var slot = pipeline.consumer_stage()
-            fence[ordering=Ordering.ACQUIRE, scope=StaticString("")]()
+            fence[ordering=.acquire, scope=StaticString("")]()
             if is_leader:
-                result[i] = data[Int(slot)]
+                result.unsafe_offset(i)[] = data.unsafe_offset(Int(slot))[]
             # Retire the read before freeing the slot for the producer's next
             # lap, so the producer cannot overwrite a slot mid-read.
-            fence[ordering=Ordering.RELEASE, scope=StaticString("")]()
+            fence[ordering=.release, scope=StaticString("")]()
             if is_leader:
                 pipeline.backend.arrive_empty(slot)
             pipeline.consumer_step()

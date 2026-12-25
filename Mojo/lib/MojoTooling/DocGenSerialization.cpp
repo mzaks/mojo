@@ -97,10 +97,16 @@ static std::string extractBaseTypeName(StringRef fullTypeStr) {
 
 static std::string extractModulePathFromDecl(ASTDecl *decl) {
   SmallVector<StringRef> components;
-  for (ASTDecl *current = decl; current; current = current->getParentDecl())
+  for (ASTDecl *current = decl; current; current = current->getParentDecl()) {
     if (isa<FileModuleASTDecl, PackageASTDecl>(current))
       if (auto name = current->getName())
         components.push_back(*name);
+    // A source package bound under a namespace sits at the top level, so its
+    // namespace is not among its parents. A precompiled dependency's is.
+    if (auto *package = dyn_cast<PackageASTDecl>(current))
+      llvm::append_range(components,
+                         llvm::reverse(package->getNamespaceComponents()));
+  }
   std::reverse(components.begin(), components.end());
   return llvm::join(components, ".");
 }
@@ -598,7 +604,12 @@ std::string M::KGEN::LIT::getDeclDeclarationSnippet(ASTDecl &decl) {
   return getDeclarationSnippet(decl);
 }
 
-std::string M::KGEN::LIT::getDeclFullMarkdownString(ASTDecl &decl) {
+/// Render the full markdown for a declaration from its parts: a heading with
+/// its kind and name, its rendered docstring (if any), then its declaration
+/// snippet.
+static std::string renderFullMarkdown(StringRef kindName, StringRef name,
+                                      StringRef docString,
+                                      StringRef declaration) {
   std::string buff;
   llvm::raw_string_ostream os(buff);
 
@@ -619,18 +630,39 @@ std::string M::KGEN::LIT::getDeclFullMarkdownString(ASTDecl &decl) {
 {0}
 ```)";
 
+  os << formatv("### {0} `{1}`\n", kindName, name);
+  if (!docString.empty())
+    os << llvm::formatv(docStringSnippet, docString);
+
+  os << llvm::formatv(declarationSnippet, declaration);
+  return buff;
+}
+
+std::string M::KGEN::LIT::getDeclFullMarkdownString(ASTDecl &decl) {
   StringRef kindName = decl.getToolingKindName();
   if (kindName.empty())
     return {};
   StringRef name = decl.getName().value_or(StringRef());
   if (decl.isUserParameterDecl())
     name = decl.getPogMetadata().getName();
-  os << formatv("### {0} `{1}`\n", kindName, name);
-  if (auto docString = getDeclMarkdownDocString(decl); !docString.empty())
-    os << llvm::formatv(docStringSnippet, docString);
+  return renderFullMarkdown(kindName, name, getDeclMarkdownDocString(decl),
+                            getDeclDeclarationSnippet(decl));
+}
 
-  os << llvm::formatv(declarationSnippet, getDeclDeclarationSnippet(decl));
-  return buff;
+std::string M::KGEN::LIT::getModuleFullMarkdownString(bool isPackage,
+                                                      StringRef name,
+                                                      DocStringAttr docString) {
+  std::string docMarkdown;
+  if (docString) {
+    llvm::raw_string_ostream os(docMarkdown);
+    DocString parsed(docString);
+    dumpMarkdownDocumentationHeader(
+        os, parsed.getSummary(),
+        DocString::formatDescription(parsed.getDescription()));
+  }
+  // Modules and packages have an empty declaration snippet.
+  return renderFullMarkdown(isPackage ? "package" : "module", name, docMarkdown,
+                            /*declaration=*/"");
 }
 
 static llvm::json::Object serializeParameterDecl(ASTDecl &decl,
@@ -1258,6 +1290,7 @@ static llvm::json::Object serializeTraitDecl(TraitASTDecl &decl,
       {"kind", "trait"},
       {"name", decl.getName().value_or(StringRef())},
       {"parentTraits", std::move(parentTraitsWithMetadata)},
+      {"signature", getTraitSignature(decl)},
       {"isStable", stableInfo.isStable},
       {"isStabilityTracked", stableInfo.isStabilityTracked},
       {"sinceVersion", stableInfo.sinceVersion},

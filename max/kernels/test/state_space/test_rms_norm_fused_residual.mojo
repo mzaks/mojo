@@ -37,7 +37,7 @@ def compute_rms_ref[
     """Compute reference RMS value."""
     var sum_of_squares = Float32()
     for i in range(size):
-        var d = data_ptr[i].cast[.float32]()
+        var d = data_ptr.unsafe_offset(i)[].cast[.float32]()
         sum_of_squares += d * d
     return sqrt((sum_of_squares / Float32(size)) + eps)
 
@@ -146,6 +146,7 @@ def _run_rms_norm_fused_residual_cpu_impl[
     )
 
     @inline(.always)
+    @__allow_legacy_any_origin_fields
     def residual_read_fn[
         width: Int
     ](coords: Coord) {residual_output_immut} -> SIMD[dtype, width]:

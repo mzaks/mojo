@@ -118,15 +118,13 @@ struct CoopRow[group_size: Int](TrivialRegisterPassable):
 
     var rank: Int
     var _row: Int
-    var _round: Int
-    var _phase: Int
+    var _round: Int = 0
+    var _phase: Int = 0
 
     @inline(.always)
     def __init__(out self, row: Int, rank: Int):
         self.rank = rank
         self._row = row
-        self._round = 0
-        self._phase = 0
 
     @inline(.always)
     def _counter(
@@ -160,16 +158,13 @@ struct CoopRow[group_size: Int](TrivialRegisterPassable):
         var counter = self._counter(workspace)
         barrier()
         if thread_idx.x == 0:
-            fence[ordering=Ordering.RELEASE, scope=_DEVICE_SCOPE]()
+            fence[ordering=.release, scope=_DEVICE_SCOPE]()
             var seen = (
-                _coop_atomic.fetch_add[ordering=Ordering.RELAXED](
-                    counter, Int32(1)
-                )
-                + 1
+                _coop_atomic.fetch_add[ordering=.relaxed](counter, Int32(1)) + 1
             )
             var spins = 0
             while seen < target and spins < _COOP_SPIN_LIMIT:
-                seen = _coop_atomic.load[ordering=Ordering.RELAXED](counter)
+                seen = _coop_atomic.load[ordering=.relaxed](counter)
                 spins += 1
             if seen < target:
                 debug_assert(
@@ -177,7 +172,7 @@ struct CoopRow[group_size: Int](TrivialRegisterPassable):
                     "coop_row barrier timed out; blocks may not be co-resident",
                 )
                 abort()
-            fence[ordering=Ordering.ACQUIRE, scope=_DEVICE_SCOPE]()
+            fence[ordering=.acquire, scope=_DEVICE_SCOPE]()
         barrier()
 
     @inline(.always)
@@ -191,7 +186,7 @@ struct CoopRow[group_size: Int](TrivialRegisterPassable):
     ](
         mut self,
         workspace: MutPointer[Int32, MutAnyOrigin],
-        table: MutPointer[Float32, _, address_space=.SHARED],
+        table: MutPointer[Float32, _, address_space=.shared],
         vals: SIMD[.float32, width],
     ):
         """Publishes `vals` and copies each rank's slot into shared memory.
@@ -228,7 +223,7 @@ struct CoopRow[group_size: Int](TrivialRegisterPassable):
     ](
         mut self,
         workspace: MutPointer[Int32, MutAnyOrigin],
-        table: MutPointer[Float32, _, address_space=.SHARED],
+        table: MutPointer[Float32, _, address_space=.shared],
         vals: SIMD[.float32, width],
     ) -> SIMD[.float32, width]:
         """Combines block-reduced vectors in rank order.

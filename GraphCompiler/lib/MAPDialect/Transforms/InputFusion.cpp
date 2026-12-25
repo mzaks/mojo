@@ -12,6 +12,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "GraphCompiler/MAPDialect/Support/InputFusion.h"
+#include "Support/AssertStream.h"
 
 #include "GraphCompiler/MAPDialect/Dialect/MAPOps.h"
 #include "GraphCompiler/MAPDialect/Transforms/MAPTransforms.h"
@@ -34,16 +35,44 @@ namespace M::MAP {
 #define GEN_PASS_DEF_FUSEINPUT
 #include "GraphCompiler/MAPDialect/Transforms/MAPTransforms.h.inc"
 
+// A concat select changes the index space between its inputs and its result
+// the way an index transform does, so a kernel holding one is a view too.
+static bool isViewIndexOp(Operation *op) {
+  return isa<IndexTransformOpInterface, ConcatSelectOp>(op);
+}
+
 bool isViewForeach(IterElementwiseOp op) {
   return op.getBody()
-      .walk([&](IndexTransformOpInterface) { return WalkResult::interrupt(); })
+      .walk([&](Operation *o) {
+        return isViewIndexOp(o) ? WalkResult::interrupt()
+                                : WalkResult::advance();
+      })
       .wasInterrupted();
 }
 
 bool producesThroughView(StoreOp store) {
   return dataflowGraphContains<WalkDirection::Producers>(
-      store.getValue().getDefiningOp(),
-      [](Operation *o) { return isa<IndexTransformOpInterface>(o); });
+      store.getValue().getDefiningOp(), isViewIndexOp);
+}
+
+bool producesThroughConcatSelect(StoreOp store) {
+  return dataflowGraphContains<WalkDirection::Producers>(
+      store.getValue().getDefiningOp(), llvm::IsaPred<ConcatSelectOp>);
+}
+
+bool readsAtIndexArgsOnly(LoadOp load) {
+  auto foreach = load->getParentOfType<IterElementwiseOp>();
+  auto arg = dyn_cast<BlockArgument>(load.getTensor());
+  if (!foreach || !arg || arg.getOwner() != &foreach.getBody().front() ||
+      arg.getArgNumber() >= foreach.getInputs().size())
+    return false;
+  // A tensor passed twice is two block arguments: check the loads of each.
+  Value tensor = foreach.getInputs()[arg.getArgNumber()];
+  for (auto [operand, slot] :
+       llvm::zip(foreach.getInputs(), foreach.getBody().getArguments()))
+    if (operand == tensor && !loadsOnlyAt(slot, llvm::IsaPred<BlockArgument>))
+      return false;
+  return true;
 }
 
 bool isPureViewForeach(IterElementwiseOp op) {
@@ -74,29 +103,39 @@ bool isCheapToDuplicate(IterElementwiseOp op) {
   return true;
 }
 
-static bool callsIndexReader(IterElementwiseOp op) {
-  return op.getBody()
-      .walk([](CallElementwiseOp call) {
-        return call.readsIndex() ? WalkResult::interrupt()
-                                 : WalkResult::advance();
-      })
-      .wasInterrupted();
+// Whether every load in `op` is at its own loop index or reads a one-element
+// tensor, so fusing `op` through a reshape stacks no view that depends on the
+// index on top of it.
+static bool loadsOnlyAtLoopIndexOrOneElement(IterElementwiseOp op) {
+  Value index = op.getIndexArg();
+  return !op.getBody()
+              .walk([&](LoadOp load) {
+                auto type =
+                    dyn_cast<MO::TensorType>(load.getTensor().getType());
+                bool oneElement = type && type.getNumElements() == 1;
+                return load.getIndex() == index || oneElement
+                           ? WalkResult::advance()
+                           : WalkResult::interrupt();
+              })
+              .wasInterrupted();
 }
 
 bool crossesFusionBarrier(IterElementwiseOp src, Value tensor) {
-  bool loadsThroughView = false;
+  bool unitDimReshapesFuse = loadsOnlyAtLoopIndexOrOneElement(src);
   for (Operation *user : tensor.getUsers()) {
     auto load = dyn_cast<LoadOp>(user);
     if (!load)
       continue;
     Operation *index = load.getIndex().getDefiningOp();
     if (dataflowGraphContains<WalkDirection::Producers>(
-            index, [](Operation *o) { return isa<ReshapeIndexOp>(o); }))
+            index, [&](Operation *o) {
+              auto reshape = dyn_cast<ReshapeIndexOp>(o);
+              return reshape && !(unitDimReshapesFuse &&
+                                  reshape.onlyAddsOrDropsUnitDims());
+            }))
       return true;
-    loadsThroughView |= isa_and_present<IndexTransformOpInterface>(index);
   }
-  // `callsIndexReader` looks up each callee, so it runs last.
-  return loadsThroughView && callsIndexReader(src);
+  return false;
 }
 
 namespace {
@@ -221,13 +260,14 @@ void spliceIntoClosure(IterOpaqueOp dst, IterElementwiseOp src,
   for (auto [i, input] : llvm::enumerate(dst.getInputs()))
     if (input == src.getResult(0))
       fusionIndices.push_back(i);
-  assert(!fusionIndices.empty() && "src must be a current input of dst");
+  ASSERT_STREAM(!fusionIndices.empty(), "src must be a current input of dst");
 
   unsigned numSrcInputs = src.getInputs().size();
 
   for (unsigned argIdx : llvm::reverse(fusionIndices)) {
     ClosureCapture capture = findExistingPrologueCapture(dst, argIdx);
-    assert(capture.closure && "findEligibleProducer should have verified this");
+    ASSERT_STREAM(capture.closure,
+                  "findEligibleProducer should have verified this");
     CapturingFusionClosure closure = capture.closure;
     // Captured before cloning inserts a second block ahead of it.
     Block &closureBody = closure.getBody().front();
@@ -376,8 +416,9 @@ IterElementwiseOp findEligibleProducer(Operation *dstOp,
 
 void spliceProducer(IterOpInterface dst, IterElementwiseOp src,
                     mlir::RewriterBase &rewriter) {
-  assert(isa<StructuredIterOpInterface>(dst.getOperation()) &&
-         "an opaque kernel reads its inputs through closures, not loads");
+  ASSERT_STREAM(isa<StructuredIterOpInterface>(dst.getOperation()),
+                "an opaque kernel reads its inputs through closures, not "
+                "loads");
   Region &dstRegion = dst->getRegion(0);
   Block &dstBody = dstRegion.front();
   unsigned numSrcInputs = src.getInputs().size();
@@ -386,7 +427,7 @@ void spliceProducer(IterOpInterface dst, IterElementwiseOp src,
   for (auto [i, input] : llvm::enumerate(dst.getInputs()))
     if (input == src.getResult(0))
       fusionIndices.push_back(i);
-  assert(!fusionIndices.empty() && "src must be a current input of dst");
+  ASSERT_STREAM(!fusionIndices.empty(), "src must be a current input of dst");
 
   for (unsigned argIdx : llvm::reverse(fusionIndices)) {
     dst.insertInputsAt(argIdx, src.getInputs());

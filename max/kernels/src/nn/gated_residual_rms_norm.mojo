@@ -28,18 +28,17 @@ and the weights in registers for the whole launch. Rows are summed in the
 order of `rms_norm`'s rowwise block tier, so the outputs match the unfused
 ops bit for bit at any row count. The schedule and the
 arithmetic are the Moka component's
-(`Kernels/test/gpu/Moka/kernels/norm/gated_residual_norm_plan.mojo`), whose
+(`Kernels/moka/kernels/moka_norm/gated_residual_norm_plan.mojo`), whose
 ops call the helpers below.
 
 Under SM-count rows `gated_residual_rms_norm_split` spreads each row over a
 cluster of `SPLIT` CTAs instead, a thread per 16-byte piece; it is the port
-of `Kernels/test/gpu/Moka/kernels/norm/gated_split_plan.mojo`.
+of `Kernels/moka/kernels/moka_norm/gated_split_plan.mojo`.
 """
 
 from std.builtin.device_passable import DevicePassable, DeviceTypeEncoder
-from std.collections.optional import OptionalReg
 from std.math import ceildiv, fma, max, rsqrt, sqrt
-from std.memory import bitcast, unsafe_stack_allocation
+from std.memory import MutOpaquePointer, bitcast
 from std.sys import inlined_assembly
 from std.utils import StaticTuple
 
@@ -103,8 +102,8 @@ comptime POISONS = 5
 1 swaps alpha and beta, 2 skips the branch scale, 3 drops the norm weight's
 offset, 4 normalizes the stream by the branch's sum, 5 skips the last row."""
 
-comptime In[T: DType] = Pointer[Scalar[T], ImmUntrackedOrigin]
-comptime Out[T: DType] = Pointer[Scalar[T], MutUntrackedOrigin]
+comptime In[T: DType] = Pointer[Scalar[T], ImmUnsafeUntrackedOrigin]
+comptime Out[T: DType] = Pointer[Scalar[T], MutUnsafeUntrackedOrigin]
 comptime Piece = SIMD[DType.bfloat16, VEC]
 comptime Wide = SIMD[DType.float32, VEC]
 
@@ -250,10 +249,6 @@ struct GatedResidualArgs(DevicePassable, ImplicitlyCopyable):
     ):
         encoder.encode_fields[Self](self, target)
 
-    @staticmethod
-    def get_type_name() -> String:
-        return "GatedResidualArgs"
-
 
 @__llvm_metadata(
     MAX_THREADS_PER_BLOCK_METADATA=StaticTuple[Int32, 1](
@@ -264,12 +259,12 @@ struct GatedResidualArgs(DevicePassable, ImplicitlyCopyable):
 def _gated_residual_ring[
     scale: Bool, poison: Int
 ](a: GatedResidualArgs, wide_tier: Int32):
-    var smem = external_memory[UInt8, address_space=.SHARED, alignment=128]()
+    var smem = external_memory[UInt8, address_space=.shared, alignment=128]()
     var bars = smem.unsafe_offset(_BARS).unsafe_bitcast[SharedMemBarrier]()
     if thread_idx.x == 0:
         comptime for s in range(SLOTS):
-            bars[unsafe_offset=s].init(1)
-            bars[unsafe_offset=SLOTS + s].init(Int32(WORKERS))
+            bars.unsafe_offset(s)[].init(1)
+            bars.unsafe_offset(SLOTS + s)[].init(Int32(WORKERS))
         fence_mbarrier_init()
     barrier()
     var wide = wide_tier != 0
@@ -284,7 +279,9 @@ def _gated_residual_ring[
         for i in range(trips):
             var slot = i % SLOTS
             var full = bars.unsafe_offset(slot)
-            bars[unsafe_offset=SLOTS + slot].wait(UInt32((i // SLOTS) & 1) ^ 1)
+            bars.unsafe_offset(SLOTS + slot)[].wait(
+                UInt32((i // SLOTS) & 1) ^ 1
+            )
             # the work warps read the slot through the generic proxy, and
             # the copies write it through the async one
             fence_async_view_proxy()
@@ -325,7 +322,7 @@ def _gated_residual_ring[
     var red = smem.unsafe_offset(_RED).unsafe_bitcast[Float32]()
     for i in range(trips):
         var slot = i % SLOTS
-        bars[unsafe_offset=slot].wait(UInt32((i // SLOTS) & 1))
+        bars.unsafe_offset(slot)[].wait(UInt32((i // SLOTS) & 1))
         var t = cta + i * grid
         var bs = smem.unsafe_offset(slot * 2 * ROW_BYTES).unsafe_bitcast[
             BFloat16
@@ -347,14 +344,14 @@ def _gated_residual_ring[
         if lane == 0:
             comptime for p in range(PIECES):
                 if p == 0 or wide:
-                    sums[unsafe_offset=red_index(p, wid, wide)] = s1[p]
+                    sums.unsafe_offset(red_index(p, wid, wide))[] = s1[p]
         # each reader releases its own reads: an arrive for the whole warp
         # does not order the other lanes' reads before the async refill
-        _ = bars[unsafe_offset=SLOTS + slot].arrive()
+        _ = bars.unsafe_offset(SLOTS + slot)[].arrive()
         named_barrier[Int32(WORKERS)](1)
 
         var inv1 = inv_rms(
-            block_sum(sums[unsafe_offset=lane] if lane < n else 0), a.post_eps
+            block_sum(sums.unsafe_offset(lane)[] if lane < n else 0), a.post_eps
         )
         var h = Array[Piece, PIECES](fill=Piece(0))
         var sp = a.stream.unsafe_offset(t * HIDDEN)
@@ -371,14 +368,14 @@ def _gated_residual_ring[
         if lane == 0:
             comptime for p in range(PIECES):
                 if p == 0 or wide:
-                    sums[
-                        unsafe_offset=WIDE_WARPS + red_index(p, wid, wide)
-                    ] = s2[p]
+                    sums.unsafe_offset(
+                        WIDE_WARPS + red_index(p, wid, wide)
+                    )[] = s2[p]
         named_barrier[Int32(WORKERS)](2)
 
         var at = (0 if poison == 4 else WIDE_WARPS) + lane
         var inv2 = inv_rms(
-            block_sum(sums[unsafe_offset=at] if lane < n else 0), a.norm_eps
+            block_sum(sums.unsafe_offset(at)[] if lane < n else 0), a.norm_eps
         )
         var np = a.normed.unsafe_offset(t * HIDDEN)
         comptime for p in range(PIECES):
@@ -429,11 +426,11 @@ the 1024-thread block tier's warp `c * 4 + w`."""
 
 @always_inline
 def _st_async(
-    buf: Pointer[mut=True, Float32, _, address_space=.SHARED],
+    buf: Pointer[mut=True, Float32, _, address_space=.shared],
     i: Int,
     peer: Int,
     v: Float32,
-    bar: Pointer[mut=True, SharedMemBarrier, _, address_space=.SHARED],
+    bar: Pointer[mut=True, SharedMemBarrier, _, address_space=.shared],
 ):
     """Stores `v` at `buf[i]` in cluster CTA `peer`, completing 4 bytes on
     that CTA's copy of `bar`."""
@@ -460,10 +457,10 @@ def _cluster_total(
     s: Float32,
     at: Int,
     rank: Int,
-    mail: Pointer[mut=True, Float32, _, address_space=.SHARED],
-    tot: Pointer[mut=True, Float32, _, address_space=.SHARED],
-    gather: Pointer[mut=True, SharedMemBarrier, _, address_space=.SHARED],
-    bcast: Pointer[mut=True, SharedMemBarrier, _, address_space=.SHARED],
+    mail: Pointer[mut=True, Float32, _, address_space=.shared],
+    tot: Pointer[mut=True, Float32, _, address_space=.shared],
+    gather: Pointer[mut=True, SharedMemBarrier, _, address_space=.shared],
+    bcast: Pointer[mut=True, SharedMemBarrier, _, address_space=.shared],
 ) -> Float32:
     """The row's sum from each warp's `s`: every CTA's warp sums into rank
     0's mailbox, rank 0 sums them in the block tier's order and sends the
@@ -478,14 +475,14 @@ def _cluster_total(
     # the component's rank-0 reduce warp
     if rank == 0 and warp_id() == 0:
         gather[].wait_acquire[Scope.CLUSTER](0)
-        var total = block_sum(mail[unsafe_offset=lane])
+        var total = block_sum(mail.unsafe_offset(lane)[])
         if lane < SPLIT:
             bcast[].arrive_and_expect_bytes(4, UInt32(lane), UInt32(1))
         if lane == 0:
             comptime for peer in range(SPLIT):
                 _st_async(tot, 0, peer, total, bcast)
     bcast[].wait_acquire[Scope.CLUSTER](0)
-    return tot[unsafe_offset=0]
+    return tot.unsafe_offset(0)[]
 
 
 @__name(t"gated_residual_split_{scale}")
@@ -497,22 +494,28 @@ def _gated_residual_split[scale: Bool](a: GatedResidualArgs):
     var t = block_idx.x // SPLIT
     var c = (rank * SPLIT_THREADS + thread_idx.x) * VEC
     var at = rank * (WIDE_WARPS // SPLIT) + warp_id()
-    var bars = unsafe_stack_allocation[
-        4, SharedMemBarrier, address_space=.SHARED
+    @__address_space(.shared)
+    var bars_storage = Array[SharedMemBarrier, 4](uninitialized=True)
+    var bars = bars_storage.unsafe_ptr().unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
     ]()
-    var mail1 = unsafe_stack_allocation[
-        WIDE_WARPS, Float32, address_space=.SHARED
-    ]()
-    var mail2 = unsafe_stack_allocation[
-        WIDE_WARPS, Float32, address_space=.SHARED
-    ]()
-    var tot1 = unsafe_stack_allocation[1, Float32, address_space=.SHARED]()
-    var tot2 = unsafe_stack_allocation[1, Float32, address_space=.SHARED]()
+    @__address_space(.shared)
+    var mail1_storage = Array[Float32, WIDE_WARPS](uninitialized=True)
+    var mail1 = mail1_storage.unsafe_ptr()
+    @__address_space(.shared)
+    var mail2_storage = Array[Float32, WIDE_WARPS](uninitialized=True)
+    var mail2 = mail2_storage.unsafe_ptr()
+    @__address_space(.shared)
+    var tot1_storage = Array[Float32, 1](uninitialized=True)
+    var tot1 = tot1_storage.unsafe_ptr()
+    @__address_space(.shared)
+    var tot2_storage = Array[Float32, 1](uninitialized=True)
+    var tot2 = tot2_storage.unsafe_ptr()
     if thread_idx.x == 0:
-        bars[unsafe_offset=0].init(SPLIT)
-        bars[unsafe_offset=1].init(1)
-        bars[unsafe_offset=2].init(SPLIT)
-        bars[unsafe_offset=3].init(1)
+        bars.unsafe_offset(0)[].init(SPLIT)
+        bars.unsafe_offset(1)[].init(1)
+        bars.unsafe_offset(2)[].init(SPLIT)
+        bars.unsafe_offset(3)[].init(1)
         fence_mbarrier_init()
     var scale_w = Piece(1)
     comptime if scale:
@@ -581,6 +584,6 @@ def gated_residual_rms_norm_split[
         a,
         grid_dim=rows * SPLIT,
         block_dim=SPLIT_THREADS,
-        cluster_dim=OptionalReg(Dim(SPLIT, 1, 1)),
+        cluster_dim=Optional(Dim(SPLIT, 1, 1)),
         attributes=pdl_launch_attributes(PDLLevel.ON),
     )

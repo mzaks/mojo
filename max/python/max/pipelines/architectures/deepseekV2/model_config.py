@@ -32,7 +32,7 @@ from max.pipelines.modeling.config_enums import (
     SupportedEncoding,
     supported_encoding_dtype,
 )
-from transformers import AutoConfig
+from transformers import PreTrainedConfig
 from typing_extensions import Self, override
 
 
@@ -106,7 +106,7 @@ class DeepseekV2Config(ArchConfigWithKVCache):
     @classmethod
     def calculate_max_seq_len(
         cls,
-        huggingface_config: AutoConfig,
+        huggingface_config: PreTrainedConfig,
         model_config: MAXModelConfig,
     ) -> int:
         """The longest sequence the KV cache can hold."""
@@ -143,7 +143,7 @@ class DeepseekV2Config(ArchConfigWithKVCache):
 
     @staticmethod
     def construct_kv_params(
-        huggingface_config: AutoConfig,
+        huggingface_config: PreTrainedConfig,
         pipeline_config: PipelineConfig,
         devices: list[DeviceRef],
         kv_cache_config: KVCacheConfig,
@@ -165,7 +165,7 @@ class DeepseekV2Config(ArchConfigWithKVCache):
         )
 
     @staticmethod
-    def get_num_layers(huggingface_config: AutoConfig) -> int:
+    def get_num_layers(huggingface_config: PreTrainedConfig) -> int:
         """The number of hidden layers in the checkpoint."""
         return huggingface_config.num_hidden_layers
 
@@ -204,13 +204,6 @@ class DeepseekV2Config(ArchConfigWithKVCache):
             kv_cache_config=kv_cache_config,
             cache_dtype=cache_dtype,
         )
-
-        if pipeline_config.runtime.pipeline_role == "prefill_only":
-            graph_mode = "prefill"
-        elif pipeline_config.runtime.pipeline_role == "decode_only":
-            graph_mode = "decode"
-        else:
-            graph_mode = "auto"
 
         return cls(
             attention_bias=huggingface_config.attention_bias,
@@ -254,6 +247,6 @@ class DeepseekV2Config(ArchConfigWithKVCache):
             dtype=supported_encoding_dtype(quantization_encoding),
             kv_params=kv_params,
             devices=devices,
-            graph_mode=graph_mode,
+            graph_mode="auto",
             quantization_encoding=quantization_encoding,
         )

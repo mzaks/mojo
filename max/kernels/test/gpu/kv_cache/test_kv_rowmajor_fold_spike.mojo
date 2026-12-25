@@ -186,7 +186,7 @@ def _rowmajor_fold_spike_kernel[
     # (matching the per-atom swizzle tile). The tiny barrier stays static.
     var smem_base = external_memory[
         Scalar[dtype],
-        address_space=.SHARED,
+        address_space=.shared,
         alignment=1024,
         name="rowmajor_fold_spike_smem",
     ]()
@@ -197,7 +197,7 @@ def _rowmajor_fold_spike_kernel[
         1,
         SharedMemBarrier,
         alignment=8,
-        address_space=.SHARED,
+        address_space=.shared,
     ]()
 
     # All lanes compute the elect predicate; `tma_copy_k` (issue-site path)
@@ -289,12 +289,12 @@ def _rowmajor_fold_spike_kernel[
         var mismatches: UInt32 = 0
         var first: UInt32 = 0xFFFFFFFF
         for i in range(smem_elems):
-            if smem_ref[i] != smem_test[i]:
+            if smem_ref.unsafe_offset(i)[] != smem_test.unsafe_offset(i)[]:
                 mismatches += 1
                 if first == 0xFFFFFFFF:
                     first = UInt32(i)
-        mismatch_count[0] = mismatches
-        first_mismatch[0] = first
+        mismatch_count[] = mismatches
+        first_mismatch[] = first
 
 
 def run_spike[

@@ -43,7 +43,7 @@ comptime _NUM_ELEMENTS = _ROWS * _COLS
 def reverse_through_shared_kernel[
     output_origin: MutOrigin
 ](output: MutPointer[Float32, output_origin]):
-    var owned = OwnedGPUTensor[.float32, .SHARED](row_major[_ROWS, _COLS]())
+    var owned = OwnedGPUTensor[.float32, .shared](row_major[_ROWS, _COLS]())
     var flat = TileTensor(owned).reshape(row_major[_NUM_ELEMENTS]())
 
     var tid = Int(thread_idx.x)
@@ -59,8 +59,8 @@ def two_tensors_kernel[
 ](output: MutPointer[Float32, output_origin]):
     # Same type and layout, so both `stack_allocation` calls instantiate
     # identically; each must still get its own shared buffer.
-    var first = OwnedGPUTensor[.float32, .SHARED](row_major[_ROWS, _COLS]())
-    var second = OwnedGPUTensor[.float32, .SHARED](row_major[_ROWS, _COLS]())
+    var first = OwnedGPUTensor[.float32, .shared](row_major[_ROWS, _COLS]())
+    var second = OwnedGPUTensor[.float32, .shared](row_major[_ROWS, _COLS]())
     var first_flat = TileTensor(first).reshape(row_major[_NUM_ELEMENTS]())
     var second_flat = TileTensor(second).reshape(row_major[_NUM_ELEMENTS]())
 
@@ -75,10 +75,29 @@ def two_tensors_kernel[
     )
 
 
+def default_constructed_kernel[
+    output_origin: MutOrigin
+](output: MutPointer[Float32, output_origin]):
+    # The layout comes from the type, not from a constructor argument.
+    var owned = OwnedGPUTensor[
+        .float32, .shared, type_of(row_major[_ROWS, _COLS]())
+    ]()
+    var tile = TileTensor(owned)
+    var flat = tile.reshape(row_major[_NUM_ELEMENTS]())
+
+    var tid = Int(thread_idx.x)
+    flat[tid] = Float32(tid)
+    barrier()
+    output.unsafe_store(tid, flat[_NUM_ELEMENTS - 1 - tid][0])
+    if tid == 0:
+        output.unsafe_store(_NUM_ELEMENTS, Float32(Int(tile.dim[0]())))
+        output.unsafe_store(_NUM_ELEMENTS + 1, Float32(Int(tile.dim[1]())))
+
+
 def storage_view_kernel[
     output_origin: MutOrigin
 ](output: MutPointer[Float32, output_origin]):
-    var owned = OwnedGPUTensor[.float32, .SHARED](row_major[_ROWS, _COLS]())
+    var owned = OwnedGPUTensor[.float32, .shared](row_major[_ROWS, _COLS]())
     var view = OwnedGPUEngine.get_storage_view[result_origin=origin_of(owned)](
         owned._storage
     )
@@ -99,7 +118,7 @@ def storage_view_kernel[
 def tile_type_and_layout_kernel[
     output_origin: MutOrigin
 ](output: MutPointer[Float32, output_origin]):
-    var owned = OwnedGPUTensor[.float32, .SHARED](col_major[_ROWS, _COLS]())
+    var owned = OwnedGPUTensor[.float32, .shared](col_major[_ROWS, _COLS]())
     var tile = TileTensor(owned)
     comptime assert (
         type_of(tile)
@@ -107,7 +126,7 @@ def tile_type_and_layout_kernel[
             .float32,
             type_of(owned).LayoutType,
             origin_of(owned),
-            address_space=.SHARED,
+            address_space=.shared,
         ]
     )
 
@@ -120,7 +139,7 @@ def tile_type_and_layout_kernel[
 def col_major_indexing_kernel[
     output_origin: MutOrigin
 ](output: MutPointer[Float32, output_origin]):
-    var owned = OwnedGPUTensor[.float32, .SHARED](col_major[_ROWS, _COLS]())
+    var owned = OwnedGPUTensor[.float32, .shared](col_major[_ROWS, _COLS]())
     var tile = TileTensor(owned)
 
     var tid = Int(thread_idx.x)
@@ -134,12 +153,12 @@ def col_major_indexing_kernel[
 def implicit_conversion_kernel[
     output_origin: MutOrigin
 ](output: MutPointer[Float32, output_origin]):
-    var owned = OwnedGPUTensor[.float32, .SHARED](row_major[_ROWS, _COLS]())
+    var owned = OwnedGPUTensor[.float32, .shared](row_major[_ROWS, _COLS]())
     var implicit_tile: TileTensor[
         .float32,
         type_of(owned).LayoutType,
         origin_of(owned),
-        address_space=.SHARED,
+        address_space=.shared,
     ] = owned
     implicit_tile[1, 2] = Float32(7)
     output.unsafe_store(0, TileTensor(owned)[1, 2][0])
@@ -148,7 +167,7 @@ def implicit_conversion_kernel[
 def subscript_kernel[
     output_origin: MutOrigin
 ](output: MutPointer[Float32, output_origin]):
-    var owned = OwnedGPUTensor[.float32, .SHARED](row_major[_ROWS, _COLS]())
+    var owned = OwnedGPUTensor[.float32, .shared](row_major[_ROWS, _COLS]())
     var tid = Int(thread_idx.x)
     TileTensor(owned)[tid // _COLS, tid % _COLS] = Float32(tid)
     barrier()
@@ -218,7 +237,7 @@ def view_engine_kernel[
         Coord(Idx[_COLS * _WIDTH], Idx[_WIDTH]),
     )
     var owned = OwnedTensor[
-        .float32, .SHARED, type_of(layout), Engine=_PairedGPUEngine
+        .float32, .shared, type_of(layout), Engine=_PairedGPUEngine
     ](layout)
     var tile = TileTensor(owned)
     comptime assert type_of(tile).Engine == DefaultEngine[element_width=_WIDTH]
@@ -269,6 +288,28 @@ def test_two_tensors_get_distinct_storage(ctx: DeviceContext) raises:
         assert_equal(
             host[_NUM_ELEMENTS + i], Float32(2 * _NUM_ELEMENTS - 1 - i)
         )
+
+
+def test_default_constructor_takes_layout_from_type(
+    ctx: DeviceContext,
+) raises:
+    print("== test_default_constructor_takes_layout_from_type")
+    comptime count = _NUM_ELEMENTS + 2
+    var buf = ctx.enqueue_create_buffer[.float32](count)
+    buf.enqueue_fill(Float32(-1))
+
+    ctx.enqueue_function[
+        default_constructed_kernel[output_origin=origin_of(buf)]
+    ](buf.unsafe_ptr(), grid_dim=1, block_dim=_NUM_ELEMENTS)
+
+    var host = ctx.enqueue_create_host_buffer[.float32](count)
+    ctx.enqueue_copy(host, buf)
+    ctx.synchronize()
+
+    for i in range(_NUM_ELEMENTS):
+        assert_equal(host[i], Float32(_NUM_ELEMENTS - 1 - i))
+    assert_equal(host[_NUM_ELEMENTS], Float32(_ROWS))
+    assert_equal(host[_NUM_ELEMENTS + 1], Float32(_COLS))
 
 
 def test_storage_view_aliases_tile_tensor(ctx: DeviceContext) raises:
@@ -389,6 +430,7 @@ def main() raises:
     with DeviceContext() as ctx:
         test_shared_storage_is_visible_across_threads(ctx)
         test_two_tensors_get_distinct_storage(ctx)
+        test_default_constructor_takes_layout_from_type(ctx)
         test_storage_view_aliases_tile_tensor(ctx)
         test_tile_keeps_owner_type_and_layout(ctx)
         test_tile_indexes_through_owner_layout(ctx)

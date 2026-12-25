@@ -14,7 +14,7 @@
 // VERIFY-DAG: Kernel function can have at most one variadic input tensors
 // VERIFY-DAG: Only the borrowed argument (read) convention is supported for trait-bound tensor arguments
 
-// RUN: mo-opt %s --mogg-import-packages="mojo-pkg-paths=%tensor_arg_trait_pkg mojo-pkg-paths=%kernel_api_test_pkg" --mo-to-map --map-fuse-kernels --map-allocate-accumulating-buffers --map-to-mogg --mogg-pipeline --mogg-to-mgp 2>&1 | FileCheck %s
+// RUN: mo-opt %s --mogg-import-packages="mojo-pkg-paths=%tensor_arg_trait_pkg mojo-pkg-paths=%kernel_api_test_pkg" --mo-to-map --map-fuse-kernels --map-to-mogg --mogg-pipeline --mogg-to-mgp 2>&1 | FileCheck %s
 
 // === Baked tensor-arg contracts (distill matrix) ========================== //
 //
@@ -22,7 +22,7 @@
 // per-argument `{role, fused, access, capabilities}` contract baked onto each
 // kernel decl's `execute` KernelFunctionAttr as the trailing
 // `tensor_arg_contracts` array. `access`/`capabilities` are integer bitmasks
-// of access forms (load = 1, store = 2, transform = 4; the empty set is 0).
+// of access forms (load = 1, store = 2, legacy_compute = 4; the empty set is 0).
 // This is the import-time half of the trait-lane
 // distill matrix; it folds in (and replaces) the former
 // import-tensor-arg-traits.mlir, and together with the rejection cases in
@@ -30,7 +30,7 @@
 // `TestTensorArgContract.cpp`. Non-trait args (the DeviceContext and the
 // implicit error/result refs) render as trailing `unit`.
 //
-// The fused-store / fused-transform / mutable-input-fused kernels distill
+// The fused-store / fused legacy compute / mutable-input-fused kernels distill
 // cleanly at import even though dense-only lowering does not yet handle them,
 // so they are asserted here (on the import run line) and intentionally do NOT
 // appear as `mo.graph` lowering cases below.
@@ -92,12 +92,12 @@
 // Output + Fused + Storable (CAPABILITY leaf) -> output/store/fused, cap=store.
 // IMPORT-DAG: registration = "trait_fused_store_capability"{{.*}}[{access = 2 : i32, capabilities = 2 : i32, fused = true, role = "output"}, unit, unit, unit]
 
-// --- Fused transform (compute-output slot) --- //
+// --- Fused legacy compute (compute-output slot) --- //
 
-// Output + Fused + _LegacyComputeOutput -> output/transform/fused, cap=0.
+// Output + Fused + _LegacyComputeOutput -> output/legacy_compute/fused, cap=0.
 // `_LegacyComputable` on a signature is rejected (see
 // infra-import-tensor-arg-traits-invalid.mlir).
-// IMPORT-DAG: registration = "trait_fused_transform_marker"{{.*}}[{access = 4 : i32, capabilities = 0 : i32, fused = true, role = "output"}, unit, unit, unit]
+// IMPORT-DAG: registration = "trait_fused_legacy_compute_marker"{{.*}}[{access = 4 : i32, capabilities = 0 : i32, fused = true, role = "output"}, unit, unit, unit]
 
 // --- MutableInput can both load and store (one access form at a time) --- //
 
@@ -120,6 +120,11 @@
 // caught here. Emitting the dense element-access conformances is a later slice.
 // IMPORT-DAG: registration = "trait_nonfused_load_store_capability"{{.*}}[{access = 3 : i32, capabilities = 3 : i32, fused = false, role = "mutable_input"}, unit, unit, unit]
 
+// MutableInput + Tensor + Loadable + Storable -> the same contract. `Tensor`
+// and both capabilities refine the private parent `_Typed`, which contributes
+// nothing to the contract.
+// IMPORT-DAG: registration = "trait_tensor_load_store"{{.*}}[{access = 3 : i32, capabilities = 3 : i32, fused = false, role = "mutable_input"}, unit, unit, unit]
+
 // --- Shape-function no-role flavor --- //
 
 // `Some[Tensor]` (`trait_tensor_shape_fn`) -> bound = "tensor".
@@ -133,7 +138,7 @@
 // Dense CPU emit: the stub takes raw pointer args and reconstructs each tensor
 // via `mogg_tensor_init`, then assembles `_MoggDenseTensorArg` before
 // forwarding to `execute`.
-// RUN: mo-opt %s --mogg-import-packages="mojo-pkg-paths=%tensor_arg_trait_pkg mojo-pkg-paths=%kernel_api_test_pkg" --mo-to-map --map-fuse-kernels --map-allocate-accumulating-buffers --map-to-mogg --mogg-pipeline --mogg-to-mgp --mogg-outline-async-routines --mogg-add-try-except-blocks --mogg-emit-mojo --mogg-dump-mojo -o /dev/null 2>&1 | FileCheck %s --check-prefix=EMIT
+// RUN: mo-opt %s --mogg-import-packages="mojo-pkg-paths=%tensor_arg_trait_pkg mojo-pkg-paths=%kernel_api_test_pkg" --mo-to-map --map-fuse-kernels --map-to-mogg --mogg-pipeline --mogg-to-mgp --mogg-outline-async-routines --mogg-add-try-except-blocks --mogg-emit-mojo --mogg-dump-mojo -o /dev/null 2>&1 | FileCheck %s --check-prefix=EMIT
 //
 // Dense assembly types available inside the stub.
 // EMIT-DAG: struct _MoggTensorIO
@@ -147,7 +152,7 @@
 //
 // The stub receives raw pointers and reconstructs each float32 tensor from
 // them (replacing the former region-boundary buffer-capture structs).
-// EMIT-DAG: arg__{{[0-9]+}}: OpaquePointer[MutAnyOrigin]
+// EMIT-DAG: arg__{{[0-9]+}}: builtin_primitives.primitives.MutByteBuffer
 // EMIT-DAG: mogg_tensor_init[DType.float32
 //
 // EMIT-DAG: layout.Coord(layout.Idx[2], Scalar[DType.int](

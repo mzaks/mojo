@@ -22,7 +22,8 @@ from std.memory import stack_allocation
 from std.memory.alloc import Layout, alloc, dealloc, unsafe_alloc
 
 
-def fill(p: Pointer[Int, MutUntrackedOrigin], n: Int) requires p._extent() >= n:
+def fill(p: Pointer[Int, MutUnsafeUntrackedOrigin], n: Int)
+    requires p._extent() >= n:
     for i in range(n):
         p[unsafe_offset=i] = i
 
@@ -77,7 +78,7 @@ def ok_destroyed_in_loop(n: Int) requires 0 <= n < 1000:
     p.unsafe_free()
 
 
-def destroy_all(p: Pointer[List[Int], MutUntrackedOrigin], n: Int):
+def destroy_all(p: Pointer[List[Int], MutUnsafeUntrackedOrigin], n: Int):
     for i in range(n):
         p.unsafe_offset(i).unsafe_deinit_pointee()
 

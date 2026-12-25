@@ -53,7 +53,7 @@ one key in the last row's selection and must change the output.
 
 What the test cannot see:
 
-* With the default `SparseRowLayout` the per-row slot limit is `Int.MAX`, so
+* With the default `SparseRowLayout` the per-row slot limit is `Int.max`, so
   the row-length bound the k-pool layouts rely on is not exercised; those
   layouts are out of scope.
 * Both arms run the same kernels, so a bug that moves a verify row and its
@@ -80,7 +80,6 @@ from nn.attention.gpu.nvidia.sm100.mla_decode_dispatch import (
     compute_mla_dispatch_key_runtime,
     sparse_decode_partitions_for_rows,
 )
-from std.utils import IndexList
 from std.utils.numerics import isnan
 
 comptime LATENT = 512
@@ -268,7 +267,7 @@ def _launch[
     q_len: Int,
     tokens: List[Int],
     indices: HostBuffer[DType.int32],
-    out_host: HostBuffer[DType.bfloat16],
+    mut out_host: HostBuffer[DType.bfloat16],
     num_partitions: Optional[Int],
     row_invariant_verify: Bool,
 ) raises:
@@ -361,8 +360,8 @@ def _launch[
         kv_params,
         PAGE_SIZE,
         MutAnyOrigin,
-        ImmutAnyOrigin,
-        ImmutAnyOrigin,
+        ImmAnyOrigin,
+        ImmAnyOrigin,
         MutAnyOrigin,
     ]
     var kv_collection = Collection(
@@ -417,9 +416,9 @@ def _launch[
     @inline(.always)
     def kv_input_fn[
         width: Int
-    ](coords: IndexList[2]) {var kv_in_tt} -> SIMD[DType.bfloat16, width]:
+    ](coords: Coord[Int, Int]) {var kv_in_tt} -> SIMD[DType.bfloat16, width]:
         comptime assert type_of(kv_in_tt).flat_rank == 2
-        return kv_in_tt.load[width=width](Coord(coords))
+        return kv_in_tt.load[width=width](coords)
 
     mla_prefill_decode_graph_bf16[
         mask_str="causal",

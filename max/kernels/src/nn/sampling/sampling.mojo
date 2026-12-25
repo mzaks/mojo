@@ -16,17 +16,13 @@ from std.math import ceildiv, iota
 from std.sys.info import simd_width_of
 
 from std.math import isfinite
-from std.utils.numerics import neg_inf
+from std.utils.numerics import get_accum_type, neg_inf
 import max.gpu.primitives.block as block
 from max.algorithm.functional import elementwise
 from max.gpu import block_idx, thread_idx
 from max.gpu.host import DeviceContext
 from max.gpu.host.info import is_gpu
-from max.gpu.primitives.grid_controls import (
-    PDL,
-    PDLLevel,
-    pdl_launch_attributes,
-)
+from max.gpu.primitives.grid_controls import PDL, PDLLevel, pdl_launch_config
 from layout import TensorEngine, TensorLayout, TileTensor
 from nn._ragged_utils import get_batch_from_row_offsets
 
@@ -118,11 +114,13 @@ def apply_penalties_to_logits[
         var token = Int(compressed_frequency_data[idx[0], 0])
         # skip padding tokens
         if token >= 0:
+            # Penalize at float32 or wider, so a narrow logit is rounded once.
+            comptime accum_type = get_accum_type[logit_type]()
             var count = compressed_frequency_data[idx[0], 1][0].cast[
-                logit_type
+                accum_type
             ]()
 
-            var logit = logits[batch_id, token][0]
+            var logit = logits[batch_id, token][0].cast[accum_type]()
 
             if logit > 0:
                 debug_assert(
@@ -131,16 +129,16 @@ def apply_penalties_to_logits[
                     "repetition_penalty must be finite and > 0, was ",
                     repetition_penalty_val[0],
                 )
-                logit = logit / repetition_penalty_val.cast[logit_type]()
+                logit = logit / repetition_penalty_val.cast[accum_type]()
             else:
-                logit = logit * repetition_penalty_val.cast[logit_type]()
+                logit = logit * repetition_penalty_val.cast[accum_type]()
 
             logit -= (
-                frequency_penalty_val[0].cast[logit_type]() * count
-                + presence_penalty_val[0].cast[logit_type]()
+                frequency_penalty_val[0].cast[accum_type]() * count
+                + presence_penalty_val[0].cast[accum_type]()
             )
 
-            logits[batch_id, token] = logit
+            logits[batch_id, token] = logit.cast[logit_type]()
 
     var dispatch_shape = Coord(Int(compressed_frequency_data.dim[0]()))
     elementwise[
@@ -218,12 +216,16 @@ def apply_masked_penalties_to_logits[
         var logit = logits[row, token][0]
         if logit == neg_inf[logit_type]():
             return
-        var count = compressed_frequency_data[idx[0], 1][0].cast[logit_type]()
-        logit -= (
-            frequency_penalty_val.cast[logit_type]() * count
-            + presence_penalty_val.cast[logit_type]()
-        )
-        logits[row, token] = logit
+        # Penalize at float32 or wider, so a narrow logit is rounded once.
+        comptime accum_type = get_accum_type[logit_type]()
+        var count = compressed_frequency_data[idx[0], 1][0].cast[accum_type]()
+        logits[row, token] = (
+            logit.cast[accum_type]()
+            - (
+                frequency_penalty_val.cast[accum_type]() * count
+                + presence_penalty_val.cast[accum_type]()
+            )
+        ).cast[logit_type]()
 
     var dispatch_shape = Coord(Int(compressed_frequency_data.dim[0]()))
     elementwise[
@@ -319,8 +321,8 @@ def update_frequency_data_kernel[
         # Search for the new token in the frequency data. Accumulate match and
         # padding candidates over the whole row, then reduce once, so a wide row
         # pays for two block collectives total instead of two per chunk.
-        var target_token_idx = Int32.MIN_FINITE
-        var padding_token_idx = Int32.MAX_FINITE
+        var target_token_idx = Int32.min_finite
+        var padding_token_idx = Int32.max_finite
         for scan_idx in range(num_scans):
             var tok_idx = tok_start + (
                 (tid + scan_idx * block_size) * simd_width
@@ -332,15 +334,15 @@ def update_frequency_data_kernel[
                 if tok_idx + i < tok_end:
                     val[i] = compressed_frequency_data[tok_idx + i, 0][0]
                 else:
-                    val[i] = Int32.MAX_FINITE
+                    val[i] = Int32.max_finite
 
             var if_found = val.eq(new_token).select(
                 iota[.int32, simd_width](Int32(tok_idx)),
-                SIMD[.int32, simd_width](Int32.MIN_FINITE),
+                SIMD[.int32, simd_width](Int32.min_finite),
             )
             var first_padding_idx = val.eq(PADDING_TOKEN).select(
                 iota[.int32, simd_width](Int32(tok_idx)),
-                SIMD[.int32, simd_width](Int32.MAX_FINITE),
+                SIMD[.int32, simd_width](Int32.max_finite),
             )
 
             target_token_idx = max(target_token_idx, if_found.reduce_max())
@@ -355,12 +357,12 @@ def update_frequency_data_kernel[
             padding_token_idx
         )
 
-        if target_token_idx != Int32.MIN_FINITE:
+        if target_token_idx != Int32.min_finite:
             # we found the target token, update the frequency data
             if tid == 0:
                 compressed_frequency_data[Int(target_token_idx), 1] += 1
             return
-        elif padding_token_idx != Int32.MAX_FINITE:
+        elif padding_token_idx != Int32.max_finite:
             # we don't find the target token, but we found a padding token
             if tid == 0:
                 var tidx = Int(padding_token_idx)
@@ -376,12 +378,12 @@ def update_frequency_data[
     //,
 ](
     compressed_frequency_data: TileTensor[
-        mut=True, .int32, address_space=.GENERIC, ...
+        mut=True, .int32, address_space=.generic, ...
     ],
     frequency_offsets: TileTensor[
-        mut=False, .uint32, address_space=.GENERIC, ...
+        mut=False, .uint32, address_space=.generic, ...
     ],
-    new_tokens: TileTensor[mut=False, token_type, address_space=.GENERIC, ...],
+    new_tokens: TileTensor[mut=False, token_type, address_space=.generic, ...],
     ctx: DeviceContext,
 ) raises:
     """
@@ -429,9 +431,11 @@ def update_frequency_data[
             compressed_frequency_data,
             frequency_offsets.as_imm(),
             new_tokens.as_imm(),
-            grid_dim=new_tokens.dim[0](),
-            block_dim=block_size,
-            attributes=pdl_launch_attributes(PDLLevel.ON),
+            execution_config=pdl_launch_config(
+                grid_dim=new_tokens.dim[0](),
+                block_dim=block_size,
+                pdl_level=PDLLevel.ON,
+            ),
         )
 
     else:

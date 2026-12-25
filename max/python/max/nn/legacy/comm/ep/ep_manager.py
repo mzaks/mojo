@@ -67,17 +67,18 @@ from max.nn._graph_ops.ep import (
     call_ep_init,
 )
 from max.nn.activation import GatedActivation
+from max.nn.ep_backend import backend_for
 from max.nn.ep_config import (
     _EP_LOCAL_SYNC_RESERVED_WORDS,
     _EP_P2P_SMALL_WORDS,
     NUM_GROUPS,
+    NVSHMEM_EP_BACKEND,
     EPConfig,
     _ep_fused_moe_requested,
 )
 from max.support.human_readable_formatter import to_human_readable_bytes
 from max.support.math import ceildiv
 from max.tensor import Tensor
-from numpy.typing import NDArray
 
 from ...graph_groups import EPPayload
 from ...layer import Module
@@ -157,6 +158,16 @@ def get_ep_local_sync_counters_size(n_experts: int) -> int:
     dispatch_wait_size = 8 * n_experts + 8
     combine_wait_size = MAX_SMS_PER_DEVICE
     return dispatch_async_size + dispatch_wait_size + combine_wait_size
+
+
+def _refuse_alternate_backend(config: EPConfig) -> None:
+    # This exchange calls the NVSHMEM kernels directly. An alternate backend
+    # sets up its own buffers, which those kernels cannot read.
+    if config.backend != NVSHMEM_EP_BACKEND:
+        raise ValueError(
+            "the legacy EP exchange runs on NVSHMEM only, so EP backend"
+            f" {config.backend!r} needs a ModuleV3 model"
+        )
 
 
 def _ep_counter_words(
@@ -356,10 +367,6 @@ class EPBatchManager:
     n_local_experts]. Populated by fetch_buffers when
     config.eplb_count_expert_load is True."""
 
-    _eplb_phy2log: NDArray[np.int64] | None
-    """Per-layer logical->physical map from EPLB. Shape [num_layers, num_phy].
-    Set once at startup before MoE.shard()."""
-
     _dispatch_dim: dict[int, Dim | None]
     """Dictionary of device ID to dimension for the dispatch input tensor.
     Used to determine the shape of the combined output tensor.
@@ -377,15 +384,11 @@ class EPBatchManager:
         self._eplb_log2phy_per_device = {}
         self._eplb_logcnt_per_device = {}
         self._eplb_expert_load_per_device = {}
-        self._eplb_phy2log = None
         self._dispatch_dim = {}
         self._send_buf_ptrs = None
         self._recv_buf_ptrs = None
         self._recv_count_ptrs = None
         self._atomic_counters = None
-
-        if getattr(config, "eplb_phy2log_plan", None) is not None:
-            self._eplb_phy2log = config.eplb_phy2log_plan
 
     def _common_grouped_matmul_metadata(self) -> TensorValue:
         """Common grouped matmul metadata for all devices.
@@ -523,6 +526,7 @@ class EPBatchManager:
         Args:
             input_vals: List of input values containing all buffer references.
         """
+        _refuse_alternate_backend(self.config)
         input_vals = list(_input_vals)
         start_idx = 0
         # First NUM_GROUPS * self.config.n_gpus_per_node elements are atomic counters
@@ -638,6 +642,7 @@ class EPBatchManager:
         which read ``self._send_buf_ptrs`` and so on, see the (subgraph-rebound)
         buffer values passed in as a forward argument.
         """
+        _refuse_alternate_backend(self.config)
         self._atomic_counters = [
             [BufferValue(t) for t in group] for group in comm.atomic_counters
         ]
@@ -1375,6 +1380,17 @@ class EPInit(Module):
     def __call__(self, *atomic_counters: Value[Any]) -> list[TensorValue]:
         """Initializes the EP communication buffers and returns them."""
         n_gpus = self.config.n_gpus_per_node
+        backend = backend_for(self.config)
+        if backend is not None:
+            if self.fused_moe:
+                raise ValueError(
+                    "the alternate EP backend does not support fused MoE"
+                )
+            return backend.init(
+                self.config,
+                [atomic_counters[i].buffer[0:1] for i in range(n_gpus)],
+            )
+
         dev_ptrs_list: list[TensorValue] = []
         my_rank_list: list[TensorValue] = []
         fused_list: list[TensorValue] = []
@@ -1457,8 +1473,6 @@ class EPCommInitializer:
             config: EP configuration.
         """
         self.config = config
-        self._eplb_log2phy: list[Buffer] = []
-        self._eplb_logcnt: list[Buffer] = []
         # Allocated based on the EPLocalSyncCounters struct in ep_comm.mojo
         self.atomic_counter_size = _ep_counter_words(
             config.n_experts,
@@ -1661,32 +1675,6 @@ class EPCommInitializer:
             f" {token_block}"
         )
 
-    def set_eplb_placement(
-        self, log2phy: Sequence[Buffer], logcnt: Sequence[Buffer]
-    ) -> None:
-        """Supplies the per-device EPLB tables :meth:`model_inputs` returns.
-
-        Args:
-            log2phy: One ``[num_moe_layers, num_logical, max_replicas]``
-                buffer per local GPU.
-            logcnt: One ``[num_moe_layers, num_logical]`` buffer per local
-                GPU.
-
-        Raises:
-            ValueError: If EPLB is disabled in the config or a list does not
-                have one buffer per local GPU.
-        """
-        if not self.config.eplb_enabled:
-            raise ValueError("EPLB placement given but eplb_enabled is False")
-        n_gpus = self.config.n_gpus_per_node
-        if len(log2phy) != n_gpus or len(logcnt) != n_gpus:
-            raise ValueError(
-                f"EPLB placement needs {n_gpus} buffers per table, got "
-                f"{len(log2phy)} log2phy and {len(logcnt)} logcnt"
-            )
-        self._eplb_log2phy = list(log2phy)
-        self._eplb_logcnt = list(logcnt)
-
     def model_inputs(self) -> list[Buffer]:
         """Get the model inputs for the MoE model.
 
@@ -1695,18 +1683,15 @@ class EPCommInitializer:
             order of :meth:`EPBatchManager.input_types`.
 
         Raises:
-            ValueError: If EPLB is enabled but no placement was supplied.
+            ValueError: If EPLB is enabled; only an engine that owns the
+                placement tables can feed that graph.
         """
-        inputs = (
+        if self.config.eplb_enabled:
+            raise ValueError("eplb_enabled needs the engine to feed log2phy")
+        return (
             self.atomic_counters
             + self.send_buf_ptrs
             + self.recv_buf_ptrs
             + self.recv_count_ptrs
+            + self.expert_load
         )
-        if self.config.eplb_enabled:
-            if not self._eplb_log2phy:
-                raise ValueError(
-                    "eplb_enabled is True but set_eplb_placement was not called"
-                )
-            inputs += self._eplb_log2phy + self._eplb_logcnt
-        return inputs + self.expert_load

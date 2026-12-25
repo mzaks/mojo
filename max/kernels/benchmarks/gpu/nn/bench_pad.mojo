@@ -33,11 +33,8 @@ def bench_pad_gpu[
 ](ctx: DeviceContext[], mut b: Bench) raises:
     comptime rank = shape.rank
     # Create paddings with uniform pre/post padding on all dimensions.
-    var paddings_stack = Array[Int, 2 * rank](uninitialized=True)
+    var paddings_stack = Array[Int, 2 * rank](fill=Int(pad_size))
     var paddings = TileTensor(paddings_stack, row_major[2 * rank]())
-    for i in range(rank):
-        paddings[2 * i] = Int(pad_size)
-        paddings[2 * i + 1] = Int(pad_size)
 
     var output_shape = get_padding_output_shape(shape, paddings)
     var input_size = shape.product()
@@ -56,7 +53,7 @@ def bench_pad_gpu[
                 output_shape,
                 in_device.unsafe_ptr(),
                 shape,
-                paddings.ptr,
+                paddings.unsafe_ptr(),
                 constant,
                 ctx,
             )
@@ -83,11 +80,9 @@ def bench_pad_gpu[
 
 def main() raises:
     comptime dtype = get_defined_dtype["dtype", .float32]()
-    # `int_list_to_tuple` still hands back an `IndexList`; the pad entry
-    # points take the shape as a `Coord`.
-    comptime shape = Coord(
-        int_list_to_tuple[get_defined_shape["shape", "256x256"]()]()
-    )
+    comptime shape = int_list_to_tuple[
+        get_defined_shape["shape", "256x256"]()
+    ]()
     comptime pad_size = get_defined_int["pad_size", 3]()
 
     var m = Bench(BenchConfig(num_repetitions=1))

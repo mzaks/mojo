@@ -75,5 +75,7 @@ Functions
    :toctree: generated
    :template: autosummary/function.rst
 
-   gather_variable_rows
+   replica_size
+   slice_requests
    tensor_compat_verify
+   verify_width_scalar_of

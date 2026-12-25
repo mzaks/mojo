@@ -40,6 +40,14 @@ class ExecutionSession;
 } // namespace orc
 } // namespace llvm
 
+namespace mlir::LLVM {
+class GlobalOp;
+} // namespace mlir::LLVM
+
+namespace M {
+class SharedFunctionOwners;
+} // namespace M
+
 namespace M::KGEN {
 struct SymbolAndMCInfo;
 class TargetBackend;
@@ -130,16 +138,30 @@ private:
                                             mlir::TimingScope &timing);
 
   /// Lower the given LLVM module to an object file (parLLC = false) or
-  /// multiple object files per function (parLLC = true).
+  /// multiple object files per function (parLLC = true). With `owners`, slice
+  /// `moduleIdx` code-generates only the shared functions that `owners`
+  /// assigns to it.
   AsyncRT::AsyncValueRef<SymbolAndMCInfo> lowerLLVMModuleToObjects(
       llvm::unique_function<LLVMModuleAndContext()> produceModule, Location loc,
       llvm::TargetMachine &targetMachine, bool parLLC,
-      std::optional<size_t> moduleIdx, unsigned numFunctionsBase);
+      std::optional<size_t> moduleIdx, unsigned numFunctionsBase,
+      std::shared_ptr<SharedFunctionOwners> owners = nullptr);
 
   /// Split llvm module and compile them in parallel towards the end of codegen
   /// but stop before AsmPrint. Return the MC compilation results.
   SmallVector<AsyncRT::AnyAsyncValueRef> emitArchiveParallelCompilation(
       LLVMModuleAndContext llvmModule, Location opLoc,
+      llvm::TargetMachine &targetMachine,
+      llvm::StringMap<llvm::GlobalValue::LinkageTypes> &symbolLinkageTypes);
+
+  /// Whether `emitArchive` splits `module` per exported function in the LLVM
+  /// dialect and translates each slice to LLVM IR in its own task. Otherwise
+  /// it translates the whole module and splits the LLVM IR.
+  bool splitsInLLVMDialect(ModuleOp module);
+
+  /// Like `emitArchiveParallelCompilation`, for a module in the LLVM dialect.
+  ErrorOr<SmallVector<AsyncRT::AnyAsyncValueRef>> emitArchiveSlices(
+      OwningOpRef<ModuleOp> module, Location opLoc,
       llvm::TargetMachine &targetMachine,
       llvm::StringMap<llvm::GlobalValue::LinkageTypes> &symbolLinkageTypes);
 
@@ -179,13 +201,6 @@ private:
   /// The AsyncRT cpuDevice.
   AsyncRT::CPUDevice &cpuDevice;
 
-  /// Mutex to protect deduplicating shared
-  /// data structure among parallel splits.
-  std::mutex dedupMutex;
-
-  /// StringSet to deduplicate functions among parallel splits.
-  llvm::StringSet<> seenCodeGenFns;
-
   /// Mutex to protect deduplicating TargetMachine to save peak memory
   /// footprint.
   std::mutex tmMutex;
@@ -201,6 +216,13 @@ private:
 /// Setup the machine properties from the provided target.
 ErrorOr<std::unique_ptr<llvm::TargetMachine>>
 createTargetMachine(const CompilationOptions &options, bool isJIT);
+
+/// Answers `TargetBackend::isSharedMemoryGlobal` for a global that is still in
+/// the LLVM dialect. The backend takes an LLVM IR global and reads its name,
+/// address space and linkage, which a probe in `probeCtx` carries.
+bool isSharedMemoryGlobal(const TargetBackend &backend,
+                          mlir::LLVM::GlobalOp global,
+                          llvm::LLVMContext &probeCtx);
 
 namespace LLVM {
 /// Write the specified module to the specified raw output stream using

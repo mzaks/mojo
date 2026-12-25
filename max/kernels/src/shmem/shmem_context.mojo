@@ -36,7 +36,7 @@ from max.gpu.host import (
     LaunchAttribute,
     default_accelerator,
 )
-from max.gpu.host import _DumpPath
+from max.gpu.host import GridBlockLaunchConfig
 from max.gpu.host import (
     LaunchAttributeID,
     LaunchAttributeValue,
@@ -70,7 +70,11 @@ def shmem_launch[func: def(ctx: SHMEMContext) thin raises]() raises:
         var destination = ctx.enqueue_create_buffer[.int32](1)
 
         ctx.enqueue_function[simple_shift_kernel](
-            destination, grid_dim=1, block_dim=1
+            destination,
+            execution_config=GridBlockLaunchConfig(
+                grid_dim=1,
+                block_dim=1,
+            ),
         )
 
         ctx.barrier_all()
@@ -176,13 +180,18 @@ struct SHMEMContext[tcp: Bool = False](ImplicitlyCopyable):
     from shmem import SHMEMContext
 
     with SHMEMContext() as ctx:
-        ctx.enqueue_function[kernel](grid_dim=1, block_dim=1)
+        ctx.enqueue_function[kernel](
+            execution_config=GridBlockLaunchConfig(
+                grid_dim=1,
+                block_dim=1,
+            ),
+        )
     ```
     """
 
     var _ctx: DeviceContext[]
-    var _main_stream: DeviceStream
-    var _priority_stream: DeviceStream
+    var _main_stream: DeviceStream[]
+    var _priority_stream: DeviceStream[]
     var _begin_event: DeviceEvent
     var _end_event: DeviceEvent
     var _multiprocessor_count: Int
@@ -369,16 +378,12 @@ struct SHMEMContext[tcp: Bool = False](ImplicitlyCopyable):
         //,
         func: def(*args: *declared_arg_types) thin -> None,
         *actual_arg_types: DevicePassable,
-        dump_asm: _DumpPath = False,
-        dump_llvm: _DumpPath = False,
-        _dump_sass: _DumpPath = False,
-        _ptxas_info_verbose: Bool = False,
     ](
         self,
         *args: *actual_arg_types,
         grid_dim: Dim,
         block_dim: Dim,
-        cluster_dim: OptionalReg[Dim] = None,
+        cluster_dim: Optional[Dim] = None,
         shared_mem_bytes: OptionalReg[Int] = None,
         var attributes: List[LaunchAttribute] = [],
         var constant_memory: List[ConstantMemoryMapping] = [],
@@ -391,16 +396,6 @@ struct SHMEMContext[tcp: Bool = False](ImplicitlyCopyable):
                 signature (usually inferred).
             func: The function to launch.
             actual_arg_types: The types of the arguments being passed (usually inferred).
-            dump_asm: To dump the compiled assembly, pass `True`, or a file
-                path to dump to, or a function returning a file path.
-            dump_llvm: To dump the generated LLVM code, pass `True`, or a file
-                path to dump to, or a function returning a file path.
-            _dump_sass: Only runs on NVIDIA targets, and requires CUDA Toolkit
-                to be installed. Pass `True`, or a file path to dump to, or a
-                function returning a file path.
-            _ptxas_info_verbose: Only runs on NVIDIA targets, and requires CUDA
-                Toolkit to be installed. Changes `dump_asm` to output verbose
-                PTX assembly (default `False`).
 
         Args:
             args: Variadic arguments which are passed to the `func`.
@@ -422,17 +417,18 @@ struct SHMEMContext[tcp: Bool = False](ImplicitlyCopyable):
             print("hello from the GPU")
 
         with SHMEMContext() as ctx:
-            ctx.enqueue_function[kernel](grid_dim=1, block_dim=1)
+            ctx.enqueue_function[kernel](
+                execution_config=GridBlockLaunchConfig(
+                    grid_dim=1,
+                    block_dim=1,
+                ),
+            )
             ctx.synchronize()
         ```
         """
-        var gpu_kernel = self._ctx.compile_function[
-            func,
-            dump_asm=dump_asm,
-            dump_llvm=dump_llvm,
-            _dump_sass=_dump_sass,
-            _ptxas_info_verbose=_ptxas_info_verbose,
-        ](func_attribute=func_attribute)
+        var gpu_kernel = self._ctx.compile_function[func](
+            func_attribute=func_attribute
+        )
 
         shmem_module_init(gpu_kernel)
 
@@ -455,16 +451,12 @@ struct SHMEMContext[tcp: Bool = False](ImplicitlyCopyable):
         //,
         func: def(*args: *declared_arg_types) thin -> None,
         *actual_arg_types: DevicePassable,
-        dump_asm: _DumpPath = False,
-        dump_llvm: _DumpPath = False,
-        _dump_sass: _DumpPath = False,
-        _ptxas_info_verbose: Bool = False,
     ](
         self,
         *args: *actual_arg_types,
         grid_dim: Dim,
         block_dim: Dim,
-        cluster_dim: OptionalReg[Dim] = None,
+        cluster_dim: Optional[Dim] = None,
         shared_mem_bytes: OptionalReg[Int] = None,
         var attributes: List[LaunchAttribute] = [],
         var constant_memory: List[ConstantMemoryMapping] = [],
@@ -477,16 +469,6 @@ struct SHMEMContext[tcp: Bool = False](ImplicitlyCopyable):
                 signature (usually inferred).
             func: The function to launch.
             actual_arg_types: The types of the arguments being passed (usually inferred).
-            dump_asm: To dump the compiled assembly, pass `True`, or a file
-                path to dump to, or a function returning a file path.
-            dump_llvm: To dump the generated LLVM code, pass `True`, or a file
-                path to dump to, or a function returning a file path.
-            _dump_sass: Only runs on NVIDIA targets, and requires CUDA Toolkit
-                to be installed. Pass `True`, or a file path to dump to, or a
-                function returning a file path.
-            _ptxas_info_verbose: Only runs on NVIDIA targets, and requires CUDA
-                Toolkit to be installed. Changes `dump_asm` to output verbose
-                PTX assembly (default `False`).
 
         Args:
             args: Variadic arguments which are passed to the `func`.
@@ -508,7 +490,12 @@ struct SHMEMContext[tcp: Bool = False](ImplicitlyCopyable):
             print("hello from the GPU")
 
         with DeviceContext() as ctx:
-            ctx.enqueue_function[kernel](grid_dim=1, block_dim=1)
+            ctx.enqueue_function[kernel](
+                execution_config=GridBlockLaunchConfig(
+                    grid_dim=1,
+                    block_dim=1,
+                ),
+            )
             ctx.synchronize()
         ```
 
@@ -518,21 +505,27 @@ struct SHMEMContext[tcp: Bool = False](ImplicitlyCopyable):
 
         ```mojo
         with DeviceContext() as ctx:
-            ctx.enqueue_function[kernel](grid_dim=1, block_dim=1)
-            ctx.enqueue_function[kernel](grid_dim=1, block_dim=1)
+            ctx.enqueue_function[kernel](
+                execution_config=GridBlockLaunchConfig(
+                    grid_dim=1,
+                    block_dim=1,
+                ),
+            )
+            ctx.enqueue_function[kernel](
+                execution_config=GridBlockLaunchConfig(
+                    grid_dim=1,
+                    block_dim=1,
+                ),
+            )
             ctx.synchronize()
         ```
         """
         comptime assert type_of(
             self._ctx
         ).target.is_nvidia_gpu(), "only available on NVIDIA GPUs"
-        var gpu_kernel = self._ctx.compile_function[
-            func,
-            dump_asm=dump_asm,
-            dump_llvm=dump_llvm,
-            _dump_sass=_dump_sass,
-            _ptxas_info_verbose=_ptxas_info_verbose,
-        ](func_attribute=func_attribute)
+        var gpu_kernel = self._ctx.compile_function[func](
+            func_attribute=func_attribute
+        )
         shmem_module_init(gpu_kernel)
 
         var block_size = block_dim[0] * block_dim[1] * block_dim[2]
@@ -587,7 +580,7 @@ struct SHMEMContext[tcp: Bool = False](ImplicitlyCopyable):
                 "Warning: cooperative launch not supported on at least one PE;"
                 " GPU-side synchronization may cause hang"
             )
-        gpu_kernel._call_with_pack_checked(
+        gpu_kernel._call_with_pack_checked_stream(
             self._priority_stream,
             *args,
             grid_dim=Dim(grid_x, grid_y, grid_z),

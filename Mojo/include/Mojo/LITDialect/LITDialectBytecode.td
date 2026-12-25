@@ -129,11 +129,17 @@ def SymbolAttr : DialectAttribute<(attr
   let cBuilder = "get<$_resultType>(context, $_args)";
 }
 
-def FnMetaOriginDataAttr : DialectAttribute<(attr
+def OriginAccessSetAttr : DialectAttribute<(attr
+  TypedAttr:$root,
+  TypedAttrArray:$accesses
+)>;
+
+def FnOriginMetadataAttr : DialectAttribute<(attr
   VarInt:$numImplicitOriginDecls,
   TypedAttr:$captureOrigins,
-  Bool:$isNestedOriginsReadOnly,
-  Bool:$definesInteriorOrigins
+  Bool:$definesInteriorOrigins,
+  OptionalAttribute<"TypedAttr">:$nestedOriginAccessExpr,
+  ConcreteAttrArray<"OriginAccessSetAttr">:$accessSets
 )> {
   let cBuilder = "get<$_resultType>(context, $_args)";
 }
@@ -228,6 +234,12 @@ def WrappedOriginFieldAttr : DialectAttribute<(attr
   ConcreteType<"OriginType">:$type
 )>;
 
+def WrappedOriginElementAttr : DialectAttribute<(attr
+  TypedAttr:$base,
+  TypedAttr:$index,
+  ConcreteType<"OriginType">:$type
+)>;
+
 def WrappedInteriorOriginAttr : DialectAttribute<(attr
   TypedAttr:$base,
   TypedAttr:$userName,
@@ -293,12 +305,24 @@ def RefPackAttr : DialectAttribute<(attr
   let cBuilder = "get<$_resultType>(context, $_args)";
 }
 
+def BindDeviceFnFromHostTypesAttr : DialectAttribute<(attr
+  TypedAttr:$func,
+  TypedAttr:$hostArgTypes,
+  ConcreteType<"KGEN::AnyFnPtrType">:$type
+)>;
+
+def FnArgTypesAttr : DialectAttribute<(attr
+  TypedAttr:$func,
+  ConcreteType<"KGEN::ParamListType">:$type
+)>;
+
 def LITDialectAttributes : DialectAttributes<"lit"> {
   let elems = [
     DenseResourceElementsArrayAttr,
     SymbolAttr,
+    OriginAccessSetAttr,
     EllipsisAttr,
-    FnMetaOriginDataAttr,
+    FnOriginMetadataAttr,
     DocStringAttr,
     UnboundMLIROperationAttr,
     UnpackedAttr,
@@ -325,6 +349,9 @@ def LITDialectAttributes : DialectAttributes<"lit"> {
     WrappedOriginSubtreeAttr,
     ImplicitConversionKindAttr,
     ImportPathAttr,
+    WrappedOriginElementAttr,
+    BindDeviceFnFromHostTypesAttr,
+    FnArgTypesAttr,
   ];
 }
 

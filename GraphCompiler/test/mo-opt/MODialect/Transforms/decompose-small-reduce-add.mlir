@@ -6,6 +6,10 @@
 // the decompose is speculative (slices + adds with nothing to fuse into), so
 // the reduce.add is left as a dedicated kernel.
 
+// The residual-add fusion after the decompose needs a kernel for its composite.
+#kf = #mogg.kernel_function<!lit.generator<() -> i1>, [], [], []>
+mogg.kernel.decl @rms_norm_residual_add registration = "mo.composite.rms_norm_residual_add" execute = #kf struct_params = [] is_user_defined = false
+
 // -----------------------------------------------------------------------------
 // Positive cases: result feeds rms_norm -> decompose.
 // -----------------------------------------------------------------------------
@@ -15,8 +19,8 @@
 // (mo.composite.rms_norm_residual_add), so no separate mo.add survives.
 // CHECK-LABEL: mo.graph @decompose_reduce_add_into_rms_norm
 // CHECK-NOT: mo.reduce.add
-// CHECK: mo.slice
-// CHECK: mo.slice
+// CHECK: mo.static.slice
+// CHECK: mo.static.slice
 // CHECK: mo.composite.rms_norm_residual_add
 mo.graph @decompose_reduce_add_into_rms_norm(
     %arg0: !mo.tensor<[2, 2, 3], f32>,
@@ -30,7 +34,7 @@ mo.graph @decompose_reduce_add_into_rms_norm(
 // gate looks through the round-trip casts, so this still decomposes.
 // CHECK-LABEL: mo.graph @decompose_reduce_add_roundtrip_rms_norm
 // CHECK-NOT: mo.reduce.add
-// CHECK: mo.slice
+// CHECK: mo.static.slice
 // CHECK: mo.add
 // CHECK: mo.composite.reduce.rms_norm
 mo.graph @decompose_reduce_add_roundtrip_rms_norm(
@@ -47,7 +51,7 @@ mo.graph @decompose_reduce_add_roundtrip_rms_norm(
 // add in the slice/add tree feeds rms_norm, so it fuses into the composite.
 // CHECK-LABEL: mo.graph @decompose_reduce_add_extent8_boundary
 // CHECK-NOT: mo.reduce.add
-// CHECK: mo.slice
+// CHECK: mo.static.slice
 // CHECK: mo.composite.rms_norm_residual_add
 mo.graph @decompose_reduce_add_extent8_boundary(
     %arg0: !mo.tensor<[2, 8, 3], f32>,
@@ -57,12 +61,12 @@ mo.graph @decompose_reduce_add_extent8_boundary(
   mo.output %n : !mo.tensor<[2, 1, 3], f32>
 }
 
-// Reducing axis 0 (an outer axis) into rms_norm still decomposes; the slice
-// bounds track whichever axis is reduced. The final add fuses into the
-// composite the same way as the extent-8 boundary case above.
+// Reducing axis 0 (an outer axis) into rms_norm still decomposes. The two
+// host slices of axis 0 merge into one split, which becomes a mogg.split. The
+// final add fuses into the composite as in the extent-8 boundary case above.
 // CHECK-LABEL: mo.graph @decompose_reduce_add_axis0
 // CHECK-NOT: mo.reduce.add
-// CHECK: mo.slice
+// CHECK: mogg.split(%arg0)
 // CHECK: mo.composite.rms_norm_residual_add
 mo.graph @decompose_reduce_add_axis0(
     %arg0: !mo.tensor<[2, 4, 3], f32>,
@@ -77,8 +81,8 @@ mo.graph @decompose_reduce_add_axis0(
 // reduce verifier accepts axis in [-rank, rank-1], so it is expressible in IR).
 // CHECK-LABEL: mo.graph @decompose_reduce_add_negative_axis
 // CHECK-NOT: mo.reduce.add
-// CHECK: mo.slice
-// CHECK: mo.slice
+// CHECK: mo.static.slice
+// CHECK: mo.static.slice
 // CHECK: mo.composite.rms_norm_residual_add
 mo.graph @decompose_reduce_add_negative_axis(
     %arg0: !mo.tensor<[2, 3, 2], f32>,
@@ -93,7 +97,7 @@ mo.graph @decompose_reduce_add_negative_axis(
 // (clamped) extent. This is the common dynamic-batch production shape.
 // CHECK-LABEL: mo.graph @decompose_dynamic_outer_static_axis
 // CHECK-NOT: mo.reduce.add
-// CHECK: mo.slice
+// CHECK: mo.static.slice
 // CHECK: mo.composite.rms_norm_residual_add
 mo.graph @decompose_dynamic_outer_static_axis(
     %arg0: !mo.tensor<[batch, 2, 3], f32>,
@@ -111,7 +115,7 @@ mo.graph @decompose_dynamic_outer_static_axis(
 // gate declines, even though the extent is small and static.
 // CHECK-LABEL: mo.graph @no_decompose_no_rms_norm_consumer
 // CHECK: mo.reduce.add
-// CHECK-NOT: mo.slice
+// CHECK-NOT: mo.static.slice
 mo.graph @no_decompose_no_rms_norm_consumer(%arg0: !mo.tensor<[2, 2, 3], f32>) -> !mo.tensor<[2, 1, 3], f32> {
   %r = mo.reduce.add(%arg0) : (!mo.tensor<[2, 2, 3], f32>) -> !mo.tensor<[2, 1, 3], f32>
   mo.output %r : !mo.tensor<[2, 1, 3], f32>
@@ -121,7 +125,7 @@ mo.graph @no_decompose_no_rms_norm_consumer(%arg0: !mo.tensor<[2, 2, 3], f32>) -
 // transparent in the walk, but `mo.add` is a real consumer that is not rms_norm.
 // CHECK-LABEL: mo.graph @no_decompose_non_rms_norm_consumer
 // CHECK: mo.reduce.add
-// CHECK-NOT: mo.slice
+// CHECK-NOT: mo.static.slice
 mo.graph @no_decompose_non_rms_norm_consumer(%arg0: !mo.tensor<[2, 2, 3], f32>) -> !mo.tensor<[2, 1, 3], f32> {
   %r = mo.reduce.add(%arg0) : (!mo.tensor<[2, 2, 3], f32>) -> !mo.tensor<[2, 1, 3], f32>
   %s = mo.add(%r, %r) : !mo.tensor<[2, 1, 3], f32>
@@ -132,7 +136,7 @@ mo.graph @no_decompose_non_rms_norm_consumer(%arg0: !mo.tensor<[2, 2, 3], f32>) 
 // declines rather than duplicate the slice/add work for the non-rms_norm use.
 // CHECK-LABEL: mo.graph @no_decompose_multi_use
 // CHECK: mo.reduce.add
-// CHECK-NOT: mo.slice
+// CHECK-NOT: mo.static.slice
 mo.graph @no_decompose_multi_use(
     %arg0: !mo.tensor<[2, 2, 3], f32>,
     %gamma: !mo.tensor<[3], f32>) -> (!mo.tensor<[2, 1, 3], f32>, !mo.tensor<[2, 1, 3], f32>) {
@@ -145,7 +149,7 @@ mo.graph @no_decompose_multi_use(
 // feeds rms_norm; it would bloat the IR / overflow the fusion set.
 // CHECK-LABEL: mo.graph @no_decompose_large_extent
 // CHECK: mo.reduce.add
-// CHECK-NOT: mo.slice
+// CHECK-NOT: mo.static.slice
 mo.graph @no_decompose_large_extent(
     %arg0: !mo.tensor<[2, 64, 3], f32>,
     %gamma: !mo.tensor<[3], f32>) -> !mo.tensor<[2, 1, 3], f32> {
@@ -159,7 +163,7 @@ mo.graph @no_decompose_large_extent(
 // reduced axis still decompose; see @decompose_dynamic_outer_static_axis.)
 // CHECK-LABEL: mo.graph @no_decompose_dynamic_reduced_axis
 // CHECK: mo.reduce.add
-// CHECK-NOT: mo.slice
+// CHECK-NOT: mo.static.slice
 mo.graph @no_decompose_dynamic_reduced_axis(
     %arg0: !mo.tensor<[4, kb, 3], f32>,
     %gamma: !mo.tensor<[3], f32>) -> !mo.tensor<[4, 1, 3], f32> {
@@ -173,7 +177,7 @@ mo.graph @no_decompose_dynamic_reduced_axis(
 // from the extent-8 positive case, isolating the upper gate.
 // CHECK-LABEL: mo.graph @no_decompose_extent9_boundary
 // CHECK: mo.reduce.add
-// CHECK-NOT: mo.slice
+// CHECK-NOT: mo.static.slice
 mo.graph @no_decompose_extent9_boundary(
     %arg0: !mo.tensor<[2, 9, 3], f32>,
     %gamma: !mo.tensor<[3], f32>) -> !mo.tensor<[2, 1, 3], f32> {
@@ -188,7 +192,7 @@ mo.graph @no_decompose_extent9_boundary(
 // CHECK-LABEL: mo.graph @no_decompose_gather_input
 // CHECK: %[[GS:.*]] = "mo.gather_sum"
 // CHECK: %[[N:.*]] = mo.composite.reduce.rms_norm(%[[GS]]
-// CHECK-NOT: mo.slice
+// CHECK-NOT: mo.static.slice
 mo.graph @no_decompose_gather_input(
     %table: !mo.tensor<[5, 3], f32>,
     %indices: !mo.tensor<[2, 4], si32>,
@@ -206,7 +210,7 @@ mo.graph @no_decompose_gather_input(
 // CHECK-LABEL: mo.graph @no_decompose_gather_input_i64_indices
 // CHECK: mo.gather
 // CHECK: mo.reduce.add
-// CHECK-NOT: mo.slice
+// CHECK-NOT: mo.static.slice
 // CHECK-NOT: mo.gather_sum
 mo.graph @no_decompose_gather_input_i64_indices(
     %table: !mo.tensor<[5, 3], f32>,

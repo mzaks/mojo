@@ -14,28 +14,19 @@
 
 The wrappers cover the types with methods, and the handle types and helpers
 that both backends share live in `max.gpu.host._driver_handles`,
-`_vendor_handles` and `_driver_common`. What is left are the two names that each
-backend defines for itself. Each name here is the linked backend's, so code that
-imports it from `max.gpu.host` never names a backend.
+`_vendor_handles` and `_driver_common`. What is left is the one name that each
+backend defines for itself. It is the linked backend's, so code that imports it
+from `max.gpu.host` never names a backend.
 """
 
 from max.gpu.host._vendor_handles import CUcontext
 
-from max._driver.max_license.device_context_hal.device_context_hal import (
-    DefaultDeviceTypeEncoder as _HALDefaultDeviceTypeEncoder,
-)
 from max.gpu.host._legacy._nvidia_cuda import (
     CUDA_get_current_context as _legacy_CUDA_get_current_context,
 )
-from max.gpu.host._legacy.device_context import (
-    DefaultDeviceTypeEncoder as _LegacyDefaultDeviceTypeEncoder,
+from max._driver.max_license.device_context_dispatch.backend_selection import (
+    HAL_DEVICE_CONTEXT,
 )
-from max.gpu.host._overlay import HAL_DEVICE_CONTEXT
-
-comptime DefaultDeviceTypeEncoder = (
-    _LegacyDefaultDeviceTypeEncoder if not HAL_DEVICE_CONTEXT else _HALDefaultDeviceTypeEncoder
-)
-"""The encoder kernels use for device arguments."""
 
 
 def CUDA_get_current_context() raises -> CUcontext:

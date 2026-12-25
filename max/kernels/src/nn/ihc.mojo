@@ -137,7 +137,7 @@ def ihc_mix_gemv_block[
         w_lo[c] = (w - w_hi[c].cast[.float32]()).cast[.bfloat16]()
 
     # Every warp's sums for every tile, reduced across warps once at the end.
-    var sums = tt_stack_allocation[dtype=.float32, address_space=.SHARED](
+    var sums = tt_stack_allocation[dtype=.float32, address_space=.shared](
         row_major[_GEMV_TILES, num_warps, 16, num_out]()
     )
     var row_base = row_block * _GEMV_TILES * 16
@@ -231,10 +231,10 @@ def ihc_mix_gemv_kernel[
     poison: Int,
 ](
     partials: TileTensor[
-        mut=True, .float32, PartialsLayoutType, MutUntrackedOrigin
+        mut=True, .float32, PartialsLayoutType, MutUnsafeUntrackedOrigin
     ],
-    streams: TileTensor[dtype, StreamsLayoutType, ImmUntrackedOrigin],
-    weight: TileTensor[.float32, WeightLayoutType, ImmUntrackedOrigin],
+    streams: TileTensor[dtype, StreamsLayoutType, ImmUnsafeUntrackedOrigin],
+    weight: TileTensor[.float32, WeightLayoutType, ImmUnsafeUntrackedOrigin],
     num_rows: Int32,
 ):
     """Runs `ihc_mix_gemv_block` for block `(row_block, split)`.
@@ -309,7 +309,8 @@ def ihc_collapse_rms_norm_block[
 
     Args:
         output: `rms_norm(sum_j pre_j * streams[:, j])`, the collapse rounded
-            to `dtype` first. Shape: `[num_rows, hidden]`.
+            to `dtype` first, the norm and `gamma` applied in float32 and
+            rounded once. Shape: `[num_rows, hidden]`.
         gates: `pre`, then `post` when `num_mix == 2 * hc_mult`. Shape:
             `[num_rows, num_mix]`.
         streams: Shape: `[num_rows, hc_mult, hidden]`.
@@ -332,7 +333,7 @@ def ihc_collapse_rms_norm_block[
     comptime assert num_mix + 1 <= block_size
     comptime pre_band = 1 if poison == 3 and num_mix > hc_mult else 0
 
-    var sums = tt_stack_allocation[dtype=.float32, address_space=.SHARED](
+    var sums = tt_stack_allocation[dtype=.float32, address_space=.shared](
         row_major[num_mix + 1]()
     )
     if tid <= num_mix:
@@ -381,11 +382,14 @@ def ihc_collapse_rms_norm_block[
     comptime for i in range(vecs):
         var d = (tid + i * block_size) * width
         if d < hidden:
-            # Llama-style, as `mo.reduce.rms_norm`: round, then scale by gamma.
+            # Round once after gamma, as vLLM's `rms_norm` kernel does.
             output.store(
                 (row, d),
-                (collapsed[i].cast[.float32]() * factor).cast[dtype]()
-                * gamma.load[width=width]((d,)),
+                (
+                    collapsed[i].cast[.float32]()
+                    * factor
+                    * gamma.load[width=width]((d,)).cast[.float32]()
+                ).cast[dtype](),
             )
 
 
@@ -410,13 +414,19 @@ def ihc_collapse_rms_norm_kernel[
     block_size: Int,
     poison: Int,
 ](
-    output: TileTensor[mut=True, dtype, OutputLayoutType, MutUntrackedOrigin],
-    gates: TileTensor[mut=True, .float32, GatesLayoutType, MutUntrackedOrigin],
-    streams: TileTensor[dtype, StreamsLayoutType, ImmUntrackedOrigin],
-    partials: TileTensor[.float32, PartialsLayoutType, ImmUntrackedOrigin],
-    base: TileTensor[.float32, BaseLayoutType, ImmUntrackedOrigin],
-    scale: TileTensor[.float32, ScaleLayoutType, ImmUntrackedOrigin],
-    gamma: TileTensor[dtype, GammaLayoutType, ImmUntrackedOrigin],
+    output: TileTensor[
+        mut=True, dtype, OutputLayoutType, MutUnsafeUntrackedOrigin
+    ],
+    gates: TileTensor[
+        mut=True, .float32, GatesLayoutType, MutUnsafeUntrackedOrigin
+    ],
+    streams: TileTensor[dtype, StreamsLayoutType, ImmUnsafeUntrackedOrigin],
+    partials: TileTensor[
+        .float32, PartialsLayoutType, ImmUnsafeUntrackedOrigin
+    ],
+    base: TileTensor[.float32, BaseLayoutType, ImmUnsafeUntrackedOrigin],
+    scale: TileTensor[.float32, ScaleLayoutType, ImmUnsafeUntrackedOrigin],
+    gamma: TileTensor[dtype, GammaLayoutType, ImmUnsafeUntrackedOrigin],
     hc_magnitude: Float32,
     hc_eps: Float32,
     streams_eps: Float32,

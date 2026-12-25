@@ -11,27 +11,21 @@
 # limitations under the License.
 # ===----------------------------------------------------------------------=== #
 """Small helpers that the legacy and the HAL `DeviceContext` share: the C error
-check, launch-dimension validation, the stream priority range and the type of a
-dump path.
+check, launch-dimension validation and the stream priority range.
 """
 
 from max.gpu.host._driver_handles import _CString
 from max.gpu.host._legacy.dim import Dim
 from std.ffi import external_call
-from std.pathlib import Path
 from std.reflection import (
     SourceLocation,
     call_location,
 )
-from std.utils import Variant
-
-
-comptime _DumpPath = Variant[Bool, Path, StaticString, def() thin -> Path]
 
 
 def _string_from_owned_charptr(c_str: _CString) -> String:
     var result = String()
-    if case .Some(c_str) = c_str:
+    if case .some(c_str) = c_str:
         result = String(unsafe_from_utf8_ptr=c_str.ptr())
     # void AsyncRT_DeviceContext_strfree(const char* ptr)
     external_call["AsyncRT_DeviceContext_strfree", NoneType](c_str)
@@ -57,37 +51,51 @@ def _checked(
         _raise_checked_impl(err, msg, location.or_else(call_location()))
 
 
-# Raises unless every component of `dim` is in `[1, Int32.MAX]`: drivers take
+# Raises unless every component of `dim` is in `[1, Int32.max]`: drivers take
 # launch dims as 32-bit values, so a larger one would be truncated. Callers skip
 # it when the plugin's launcher takes over grid/block launches, since that
 # launcher reads the dims its own way (eg, 0 for every core).
 def _check_dim_in_range[
     func_name_for_msg: StringLiteral, dim_name_for_msg: StringLiteral
 ](dim: Dim, *, location: SourceLocation) raises:
-    if dim.x() <= 0 or dim.x() > Int(Int32.MAX):
+    if dim.x() <= 0 or dim.x() > Int(Int32.max):
         comptime msg = String(
             func_name_for_msg,
             ": Dim value ",
             dim_name_for_msg,
-            ".x must be in [1, Int32.MAX].",
+            ".x must be in [1, Int32.max].",
         )
         raise Error(location.prefix(msg))
-    if dim.y() <= 0 or dim.y() > Int(Int32.MAX):
+    if dim.y() <= 0 or dim.y() > Int(Int32.max):
         comptime msg = String(
             func_name_for_msg,
             ": Dim value ",
             dim_name_for_msg,
-            ".y must be in [1, Int32.MAX].",
+            ".y must be in [1, Int32.max].",
         )
         raise Error(location.prefix(msg))
-    if dim.z() <= 0 or dim.z() > Int(Int32.MAX):
+    if dim.z() <= 0 or dim.z() > Int(Int32.max):
         comptime msg = String(
             func_name_for_msg,
             ": Dim value ",
             dim_name_for_msg,
-            ".z must be in [1, Int32.MAX].",
+            ".z must be in [1, Int32.max].",
         )
         raise Error(location.prefix(msg))
+
+
+@fieldwise_init
+struct HostRegisterFlags(TrivialRegisterPassable):
+    """Properties of the memory passed to `DeviceContext.wrap_host_memory`."""
+
+    # Keep these bits in sync with HostRegisterFlags in the driver.
+    var _value: UInt32
+
+    comptime NONE = Self(0)
+    """Registers ordinary host memory."""
+
+    comptime IO_MEMORY = Self(1 << 0)
+    """Registers a peer device's PCIe BAR for kernel loads and stores."""
 
 
 @fieldwise_init

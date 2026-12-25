@@ -29,11 +29,10 @@ import numpy as np
 import pytest
 from _paged_cache_test_utils import build_paged_cache
 from max import tree
-from max.driver import CPU, Accelerator
+from max.driver import Accelerator
 from max.dtype import DType
 from max.graph import DeviceRef
 from max.nn.kv_cache import MHAKVCacheParams
-from max.nn.outputs import ReturnLogits
 from max.pipelines.architectures.kimi_k3_modulev3.layers.mla_attention import (
     KimiK3MLAAttention,
 )
@@ -43,9 +42,6 @@ from max.pipelines.architectures.kimi_k3_modulev3.layers.mlp import (
 from max.pipelines.architectures.kimi_k3_modulev3.model import (
     KimiK3Model,
     KimiK3ModelConfig,
-)
-from max.pipelines.architectures.kimi_k3_modulev3.weight_adapters import (
-    fuse_qkv_a_g_for_tp,
 )
 from max.pipelines.lib.interfaces.batch_processor import (
     modulev3_ragged_kv_symbolic_inputs,
@@ -137,16 +133,15 @@ def _assign_weights(model: KimiK3Model, rng: np.random.Generator) -> None:
         attn.kv_b_proj.weight = bf16(
             _NUM_HEADS * (_QK_NOPE_HEAD_DIM + _V_HEAD_DIM), _KV_LORA_RANK
         )
-        attn.qkv_a_g_proj.weight = as_bf16(
-            fuse_qkv_a_g_for_tp(
-                q_a, kv_a, draw(_NUM_HEADS * _V_HEAD_DIM, _HIDDEN), 1
-            )
-        )
+        attn.q_a_proj.weight = as_bf16(q_a)
+        attn.kv_a_proj_with_mqa.weight = as_bf16(kv_a)
+        attn.g_proj.weight = bf16(_NUM_HEADS * _V_HEAD_DIM, _HIDDEN)
         attn.o_proj.weight = bf16(_HIDDEN, _NUM_HEADS * _V_HEAD_DIM)
 
         ffn = layer.ffn
         assert isinstance(ffn, KimiK3DenseMLP)
-        ffn.gate_up_proj.weight = bf16(2 * 48, _HIDDEN)
+        ffn.gate_proj.weight = bf16(48, _HIDDEN)
+        ffn.up_proj.weight = bf16(48, _HIDDEN)
         ffn.down_proj.weight = bf16(_HIDDEN, 48)
 
 
@@ -157,7 +152,8 @@ def _run_padded_and_ragged(
     decompressed cache, with identical weights, and returns both logits."""
     input_ids_np = np.arange(_SEQ_LEN, dtype=np.int64) % _VOCAB
     input_row_offsets_np = np.array([0, _SEQ_LEN], dtype=np.uint32)
-    return_n_logits_np = np.array([1], dtype=np.int64)
+    # The host's last-row indices: one per request, in request order.
+    logit_rows_np = (input_row_offsets_np[1:] - 1).astype(np.int32)
 
     device = Accelerator()
     with default_device(device):
@@ -170,18 +166,14 @@ def _run_padded_and_ragged(
             page_size=_PAGE_SIZE,
         )
 
-        padded_model = KimiK3Model(
-            config, return_logits=ReturnLogits.LAST_TOKEN
-        )
+        padded_model = KimiK3Model(config)
         _assign_weights(padded_model, np.random.default_rng(seed))
         padded_outputs = padded_model(
             Tensor(input_ids_np, dtype=DType.int64),
-            Tensor(return_n_logits_np, dtype=DType.int64),
+            Tensor(logit_rows_np, dtype=DType.int32),
             Tensor(input_row_offsets_np, dtype=DType.uint32),
         )
-        out_padded = padded_outputs.next_token_logits.cast(
-            DType.float32
-        ).to_numpy()
+        out_padded = padded_outputs.logits.cast(DType.float32).to_numpy()
 
         ragged_model = KimiK3Model(config, kv_params=kv_params)
         _assign_weights(ragged_model, np.random.default_rng(seed))
@@ -190,17 +182,16 @@ def _run_padded_and_ragged(
             *modulev3_ragged_kv_symbolic_inputs(
                 kv_params=kv_params,
                 device_refs=[DeviceRef.from_device(device)],
+                logit_rows=True,
             )
         )
         ragged_outputs = run(
             Tensor(input_ids_np, dtype=DType.int64),
-            Tensor(return_n_logits_np, dtype=DType.int64, device=CPU()),
+            Tensor(logit_rows_np, dtype=DType.int32),
             Tensor(input_row_offsets_np, dtype=DType.uint32),
             *tree.leaves(kv_collection),
         )
-        out_ragged = ragged_outputs.next_token_logits.cast(
-            DType.float32
-        ).to_numpy()
+        out_ragged = ragged_outputs.logits.cast(DType.float32).to_numpy()
     return out_padded, out_ragged
 
 

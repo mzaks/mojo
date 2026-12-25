@@ -34,7 +34,7 @@ through a single body: MMA shape and BK select on dtype.
 """
 
 from std.bit import log2_floor
-from std.math import ceildiv
+from std.math import align_up, ceildiv
 from std.sys import align_of, size_of, llvm_intrinsic
 from std.utils import StaticTuple
 from std.collections import Array
@@ -47,7 +47,7 @@ from max.gpu import (
     lane_id,
     warp_id,
 )
-from max.gpu.host import DeviceContext
+from max.gpu.host import DeviceContext, GridBlockLaunchConfig
 from max.gpu.host.info import MI355X
 from max.gpu.intrinsics import AMDBufferResource, readfirstlane
 from max.gpu.sync import schedule_barrier, s_waitcnt
@@ -63,11 +63,15 @@ from pipeline.pipeline_dsl import ScheduleEntry
 from pipeline.program_builder import derive_safe_max_globals
 
 from structured_kernels.amd_tile_io import RegTileEpilogue, TileLoaderLDS
-from structured_kernels.amd_tile_io_conv import TileLoaderLDSIm2col
+from structured_kernels.amd_tile_io_conv import (
+    TileLoaderLDSIm2col,
+    TileLoaderLDSRscf,
+)
 
 from ....utils import (
     ElementwiseComputeFn,
     ElementwiseEpilogueFn,
+    ElementwiseOutputEpilogueFn,
     no_compute_fn,
     no_epilogue_fn,
 )
@@ -219,12 +223,6 @@ struct MatmulKernelConfig(ImplicitlyCopyable, Movable, Writable):
             writer: Sink for the rendered config tag.
         """
         self.write_to(writer)
-
-
-# Back-compat alias for older sources/tests that imported the legacy
-# name (e.g. `test_amd_matmul_asm.mojo`). New code should prefer
-# `MatmulKernelConfig`.
-comptime KernelConfig = MatmulKernelConfig
 
 
 struct Conv2DKernelConfig(ImplicitlyCopyable, Movable, Writable):
@@ -684,7 +682,7 @@ struct AMD4WaveMatmul[
     # register allocation. Static `stack_allocation` works up to the
     # full 160 KB on CDNA4 — `amd_ping_pong_matmul` already runs at
     # 128 KB without `MAX_DYNAMIC_SHARED_SIZE_BYTES`.
-    comptime _SMEM_LIMIT_BYTES = MI355X.shared_memory_per_multiprocessor
+    comptime _SMEM_LIMIT_BYTES = MI355X.gpu_info().shared_memory_per_multiprocessor
 
     @staticmethod
     def is_valid_config() -> Bool:
@@ -785,8 +783,8 @@ struct AMD4WaveMatmul[
         *,
         num_splits: Int = 1,
     ](
-        a: TileTensor[Self.a_type, a_layout, ImmutAnyOrigin, Engine=a_engine],
-        b: TileTensor[Self.b_type, b_layout, ImmutAnyOrigin, Engine=b_engine],
+        a: TileTensor[Self.a_type, a_layout, ImmAnyOrigin, Engine=a_engine],
+        b: TileTensor[Self.b_type, b_layout, ImmAnyOrigin, Engine=b_engine],
         c: TileTensor[Self.c_type, c_layout, MutAnyOrigin, Engine=c_engine],
     ):
         """Runs the 4-wave GEMM kernel for one workgroup tile.
@@ -834,8 +832,8 @@ struct AMD4WaveMatmul[
         c_engine: TensorEngine,
         EpilogueFnType: ElementwiseEpilogueFn,
     ](
-        a: TileTensor[Self.a_type, a_layout, ImmutAnyOrigin, Engine=a_engine],
-        b: TileTensor[Self.b_type, b_layout, ImmutAnyOrigin, Engine=b_engine],
+        a: TileTensor[Self.a_type, a_layout, ImmAnyOrigin, Engine=a_engine],
+        b: TileTensor[Self.b_type, b_layout, ImmAnyOrigin, Engine=b_engine],
         c: TileTensor[Self.c_type, c_layout, MutAnyOrigin, Engine=c_engine],
         epilogue_fn: EpilogueFnType,
     ):
@@ -882,8 +880,8 @@ struct AMD4WaveMatmul[
         c_engine: TensorEngine,
         ComputeFnType: ElementwiseComputeFn,
     ](
-        a: TileTensor[Self.a_type, a_layout, ImmutAnyOrigin, Engine=a_engine],
-        b: TileTensor[Self.b_type, b_layout, ImmutAnyOrigin, Engine=b_engine],
+        a: TileTensor[Self.a_type, a_layout, ImmAnyOrigin, Engine=a_engine],
+        b: TileTensor[Self.b_type, b_layout, ImmAnyOrigin, Engine=b_engine],
         c: TileTensor[Self.c_type, c_layout, MutAnyOrigin, Engine=c_engine],
         compute_fn: ComputeFnType,
     ):
@@ -929,8 +927,8 @@ struct AMD4WaveMatmul[
         has_epilogue_fn: Bool,
         has_compute_fn: Bool,
     ](
-        a: TileTensor[Self.a_type, a_layout, ImmutAnyOrigin, Engine=a_engine],
-        b: TileTensor[Self.b_type, b_layout, ImmutAnyOrigin, Engine=b_engine],
+        a: TileTensor[Self.a_type, a_layout, ImmAnyOrigin, Engine=a_engine],
+        b: TileTensor[Self.b_type, b_layout, ImmAnyOrigin, Engine=b_engine],
         c: TileTensor[Self.c_type, c_layout, MutAnyOrigin, Engine=c_engine],
         epilogue_fn: EpilogueFnType,
         compute_fn: ComputeFnType,
@@ -996,30 +994,30 @@ struct AMD4WaveMatmul[
 
         # === SMEM: 2 stages x 2 M-subtiles for A, 2 stages x 2 N-subtiles for B
         comptime a_half_layout = row_major[half_BM, BK]()
-        var a_s0_g0 = stack_allocation[Self.in_type, address_space=.SHARED](
+        var a_s0_g0 = stack_allocation[Self.in_type, address_space=.shared](
             a_half_layout
         )
-        var a_s0_g1 = stack_allocation[Self.in_type, address_space=.SHARED](
+        var a_s0_g1 = stack_allocation[Self.in_type, address_space=.shared](
             a_half_layout
         )
-        var a_s1_g0 = stack_allocation[Self.in_type, address_space=.SHARED](
+        var a_s1_g0 = stack_allocation[Self.in_type, address_space=.shared](
             a_half_layout
         )
-        var a_s1_g1 = stack_allocation[Self.in_type, address_space=.SHARED](
+        var a_s1_g1 = stack_allocation[Self.in_type, address_space=.shared](
             a_half_layout
         )
 
         comptime b_half_layout = row_major[half_BN, BK]()
-        var b_s0_h0 = stack_allocation[Self.in_type, address_space=.SHARED](
+        var b_s0_h0 = stack_allocation[Self.in_type, address_space=.shared](
             b_half_layout
         )
-        var b_s0_h1 = stack_allocation[Self.in_type, address_space=.SHARED](
+        var b_s0_h1 = stack_allocation[Self.in_type, address_space=.shared](
             b_half_layout
         )
-        var b_s1_h0 = stack_allocation[Self.in_type, address_space=.SHARED](
+        var b_s1_h0 = stack_allocation[Self.in_type, address_space=.shared](
             b_half_layout
         )
-        var b_s1_h1 = stack_allocation[Self.in_type, address_space=.SHARED](
+        var b_s1_h1 = stack_allocation[Self.in_type, address_space=.shared](
             b_half_layout
         )
 
@@ -1362,16 +1360,17 @@ struct AMD4WaveMatmul[
         a_engine: TensorEngine,
         b_engine: TensorEngine,
         c_engine: TensorEngine,
-        EpilogueFnType: ElementwiseEpilogueFn,
+        EpilogueFnType: ElementwiseOutputEpilogueFn,
         ComputeFnType: ElementwiseComputeFn,
         has_residual: Bool = False,
         has_epilogue_fn: Bool = False,
         has_compute_fn: Bool = False,
+        b_rscf: Bool = False,
     ](
-        a: TileTensor[Self.a_type, a_layout, ImmutAnyOrigin, Engine=a_engine],
-        b: TileTensor[Self.b_type, b_layout, ImmutAnyOrigin, Engine=b_engine],
+        a: TileTensor[Self.a_type, a_layout, ImmAnyOrigin, Engine=a_engine],
+        b: TileTensor[Self.b_type, b_layout, ImmAnyOrigin, Engine=b_engine],
         c: TileTensor[Self.c_type, c_layout, MutAnyOrigin, Engine=c_engine],
-        source_ptr: ImmPointer[Scalar[Self.c_type], ImmutAnyOrigin],
+        source_ptr: ImmPointer[Scalar[Self.c_type], ImmAnyOrigin],
         source_row_stride: Int32,
         beta: Float32,
         epilogue_fn: EpilogueFnType,
@@ -1417,10 +1416,15 @@ struct AMD4WaveMatmul[
                 chunk instead of the kernel.
             has_compute_fn: Whether `compute_fn` transforms each output
                 chunk before the residual add.
+            b_rscf: When True, `b` is the filter as stored in RSCF, a
+                row-major `[K_real, N]` matrix, and its sub-tiles are DMA'd
+                K-major and gathered with transposing LDS reads, so no
+                FRSC repack launch is needed. 16-bit inputs only.
 
         Args:
             a: Input tile-tensor for A (NHWC activations).
-            b: Input tile-tensor for B (filter, RSCF / FCRS shape).
+            b: Input tile-tensor for B: the FRSC filter `[N, K_padded]`, or
+                the RSCF filter `[K_real, N]` when `b_rscf` is set.
             c: Output tile-tensor for C (flattened M x C_out view).
             source_ptr: Pointer to the residual buffer (2D
                 `[M, C_out]`-aliased view of NHWC). Unused when
@@ -1430,8 +1434,9 @@ struct AMD4WaveMatmul[
                 dimension. Unused when `has_residual=False`.
             beta: Residual scale. Unused when `has_residual=False`.
             epilogue_fn: Post-residual epilogue that stores each output
-                chunk, matching the SM100 `D = lambda(Conv(A,B)) + beta * C`
-                ordering. Used when `has_epilogue_fn` is set.
+                chunk into `c`, matching the SM100
+                `D = lambda(Conv(A,B)) + beta * C` ordering. Used when
+                `has_epilogue_fn` is set.
             compute_fn: Pre-residual compute epilogue (bias / ReLU / SiLU
                 / GELU) applied to the post-cast `c_type` MMA output.
                 Used when `has_compute_fn` is set.
@@ -1468,8 +1473,12 @@ struct AMD4WaveMatmul[
         # M (GEMM) = N*H*W; read from C's row count. N (GEMM) = Cout (B rows).
         # K (GEMM) = K_filter (possibly K-padded; real K is R*S*C_in_used).
         var M = Int(c.dim[0]())
-        comptime N = type_of(b).static_shape[0]
-        comptime K = type_of(b).static_shape[1]
+        comptime N = type_of(b).static_shape[1 if b_rscf else 0]
+        comptime K = (
+            align_up(type_of(b).static_shape[0], 2 * Self.BK) if b_rscf else (
+                type_of(b).static_shape[1]
+            )
+        )
         # K-padding support: when conv_config.C_in > 0, the caller has zero-padded
         # the filter's trailing K to bring K_filter up to a multiple of
         # 2*BK. The "real" C_in is conv_config.C_in; the kernel uses it to set
@@ -1527,30 +1536,30 @@ struct AMD4WaveMatmul[
 
         # === SMEM: 2 stages x 2 M-subtiles for A, 2 stages x 2 N-subtiles for B
         comptime a_half_layout = row_major[half_BM, BK]()
-        var a_s0_g0 = stack_allocation[Self.in_type, address_space=.SHARED](
+        var a_s0_g0 = stack_allocation[Self.in_type, address_space=.shared](
             a_half_layout
         )
-        var a_s0_g1 = stack_allocation[Self.in_type, address_space=.SHARED](
+        var a_s0_g1 = stack_allocation[Self.in_type, address_space=.shared](
             a_half_layout
         )
-        var a_s1_g0 = stack_allocation[Self.in_type, address_space=.SHARED](
+        var a_s1_g0 = stack_allocation[Self.in_type, address_space=.shared](
             a_half_layout
         )
-        var a_s1_g1 = stack_allocation[Self.in_type, address_space=.SHARED](
+        var a_s1_g1 = stack_allocation[Self.in_type, address_space=.shared](
             a_half_layout
         )
 
         comptime b_half_layout = row_major[half_BN, BK]()
-        var b_s0_h0 = stack_allocation[Self.in_type, address_space=.SHARED](
+        var b_s0_h0 = stack_allocation[Self.in_type, address_space=.shared](
             b_half_layout
         )
-        var b_s0_h1 = stack_allocation[Self.in_type, address_space=.SHARED](
+        var b_s0_h1 = stack_allocation[Self.in_type, address_space=.shared](
             b_half_layout
         )
-        var b_s1_h0 = stack_allocation[Self.in_type, address_space=.SHARED](
+        var b_s1_h0 = stack_allocation[Self.in_type, address_space=.shared](
             b_half_layout
         )
-        var b_s1_h1 = stack_allocation[Self.in_type, address_space=.SHARED](
+        var b_s1_h1 = stack_allocation[Self.in_type, address_space=.shared](
             b_half_layout
         )
 
@@ -1692,6 +1701,28 @@ struct AMD4WaveMatmul[
             k_anchor=split_id * K_per_split,
         )
 
+        # RSCF-direct B loader. Built in both modes so `load_b` can pick at
+        # comptime without unifying two loader types; the one that is not
+        # used is dead code. In FRSC mode its extents are the (unused) FRSC
+        # ones.
+        comptime _rscf_ok = b_rscf and not _is_fp8
+        comptime _rscf_F = N if b_rscf else 8
+        comptime if b_rscf:
+            comptime assert (
+                _rscf_ok and Self.MMA_N == 16 and Self.MMA_K == 32
+            ), "RSCF-direct B needs a 16-bit 16x16x32 MFMA"
+            comptime assert (
+                Self.BK == 64
+            ), "RSCF-direct B schedules 8 LDS reads per fragment load at BK=64"
+        var b_loader_rscf = TileLoaderLDSRscf[
+            Self.in_type,
+            Self.BK,
+            half_BN,
+            _rscf_F,
+            num_loading_warps=4,
+            active=_rscf_ok,
+        ](b_gmem, _warp_id, _lane_id, n_anchor=pid_n * BN)
+
         # === MMA operator (full warp tile, quadrant access via methods) ===
         var mma_op = QuadrantMmaOp[
             out_type=Self.accum_dtype,
@@ -1735,11 +1766,18 @@ struct AMD4WaveMatmul[
 
         @inline(.always)
         def load_b[stage: Int, which: Int](k: Int) {imm}:
-            b_loader.load_tile(
-                b_load_tiles[stage][which],
-                m_offset=which * half_BN,
-                k_offset=k,
-            )
+            comptime if b_rscf:
+                b_loader_rscf.load_tile(
+                    b_load_tiles[stage][which].unsafe_ptr(),
+                    n_offset=which * half_BN,
+                    k_offset=k,
+                )
+            else:
+                b_loader.load_tile(
+                    b_load_tiles[stage][which],
+                    m_offset=which * half_BN,
+                    k_offset=k,
+                )
 
         # === MMA tile lookup: [stage][subtile] -> SMEM tile ===
         var a_mma_tiles = (
@@ -1794,7 +1832,26 @@ struct AMD4WaveMatmul[
             # `KernelGeometry` bundles `is_fp8` + `lgkm_per_load_*` into
             # one comptime arg so they don't have to be threaded as
             # individual template params.
-            comptime schedule = build_schedule[geometry=Self._geometry](
+            # The transposing B read is two `ds_read_b64` per fragment where
+            # the FRSC path issues one `ds_read_b128`.
+            comptime base_geometry = Self._geometry
+            comptime geometry = KernelGeometry(
+                BM=base_geometry.BM,
+                BN=base_geometry.BN,
+                BK=base_geometry.BK,
+                MMA_M=base_geometry.MMA_M,
+                MMA_N=base_geometry.MMA_N,
+                MMA_K=base_geometry.MMA_K,
+                elem_bytes=base_geometry.elem_bytes,
+                simd_width=base_geometry.simd_width,
+                is_fp8=base_geometry.is_fp8,
+                vm_per_load_a=base_geometry.vm_per_load_a,
+                vm_per_load_b=base_geometry.vm_per_load_b,
+                lgkm_per_load_a=base_geometry.lgkm_per_load_a,
+                lgkm_per_load_b=base_geometry.lgkm_per_load_b
+                * (2 if b_rscf else 1),
+            )
+            comptime schedule = build_schedule[geometry=geometry](
                 sched_config, target
             )
 
@@ -1830,9 +1887,19 @@ struct AMD4WaveMatmul[
                             a_mma_tiles[entry.op.stage][entry.op.subtile]
                         )
                     case .MMA_LOAD_B:
-                        mma_op.load_b_quadrant[entry.op.subtile](
-                            b_mma_tiles[entry.op.stage][entry.op.subtile]
-                        )
+                        comptime if b_rscf:
+                            mma_op.load_b_quadrant_rscf[
+                                entry.op.subtile, half_BN
+                            ](
+                                b_load_tiles[entry.op.stage][
+                                    entry.op.subtile
+                                ].unsafe_ptr(),
+                                warp_id_n * (mma_tile_n // 16),
+                            )
+                        else:
+                            mma_op.load_b_quadrant[entry.op.subtile](
+                                b_mma_tiles[entry.op.stage][entry.op.subtile]
+                            )
                     case .MMA:
                         mma_op.mma_quadrant[entry.op.stage, entry.op.subtile]()
                     case _:
@@ -2010,8 +2077,8 @@ struct AMD4WaveMatmul[
                             var fused_f32 = v.cast[.float32]() + beta * skip
                             v = fused_f32.cast[Self.c_type]()
                         comptime if has_epilogue_fn:
-                            c_writer.store_with_epilogue_fn(
-                                epilogue_fn, v, m=m_dram, n=n_global
+                            c_writer.store_with_output_epilogue_fn(
+                                epilogue_fn, c, v, m=m_dram, n=n_global
                             )
                         else:
                             c_writer.store(v, m=m_dram, n=n_global)
@@ -2027,7 +2094,6 @@ def structured_4wave_matmul[
     block_m_override: Int = 0,
     block_n_override: Int = 0,
     block_k_override: Int = 0,
-    dump_asm_path: StaticString = "",
 ](
     a: TileTensor[mut=False, a_type, ...],
     b: TileTensor[mut=False, b_type, ...],
@@ -2085,9 +2151,6 @@ def structured_4wave_matmul[
             multiple of MMA_K (32 for bf16/fp16, 128 for FP8) and must
             satisfy K % (2*BK) == 0. Valid: 32, 64, 128 for bf16/fp16;
             128 for FP8.
-        dump_asm_path: If non-empty, dumps the compiled GCN assembly
-            to the given file path. Only used for ASM-level
-            diff-debugging.
 
     Args:
         a: Input tile-tensor for A.
@@ -2103,7 +2166,6 @@ def structured_4wave_matmul[
         block_m_override=block_m_override,
         block_n_override=block_n_override,
         block_k_override=block_k_override,
-        dump_asm_path=dump_asm_path,
         has_epilogue_fn=False,
         has_compute_fn=False,
     ](a, b, c, no_epilogue_fn, no_compute_fn, ctx)
@@ -2155,7 +2217,6 @@ def structured_4wave_matmul[
         block_m_override=block_m_override,
         block_n_override=block_n_override,
         block_k_override=block_k_override,
-        dump_asm_path="",
         has_epilogue_fn=True,
         has_compute_fn=False,
     ](a, b, c, epilogue_fn, no_compute_fn, ctx)
@@ -2207,7 +2268,6 @@ def structured_4wave_matmul[
         block_m_override=block_m_override,
         block_n_override=block_n_override,
         block_k_override=block_k_override,
-        dump_asm_path="",
         has_epilogue_fn=False,
         has_compute_fn=True,
     ](a, b, c, no_epilogue_fn, compute_fn, ctx)
@@ -2226,7 +2286,6 @@ def _structured_4wave_matmul_impl[
     block_m_override: Int,
     block_n_override: Int,
     block_k_override: Int,
-    dump_asm_path: StaticString,
     has_epilogue_fn: Bool,
     has_compute_fn: Bool,
 ](
@@ -2302,9 +2361,11 @@ def _structured_4wave_matmul_impl[
                 a,
                 b,
                 c,
+                execution_config=GridBlockLaunchConfig(
+                    grid_dim=(num_blocks_n * num_blocks_m,),
+                    block_dim=config.num_threads(),
+                ),
                 host_args=(epilogue_fn,),
-                grid_dim=(num_blocks_n * num_blocks_m,),
-                block_dim=config.num_threads(),
             )
         elif has_compute_fn:
             comptime value_kernel = kernel_type.run_with_compute_fn[
@@ -2320,25 +2381,21 @@ def _structured_4wave_matmul_impl[
                 a,
                 b,
                 c,
+                execution_config=GridBlockLaunchConfig(
+                    grid_dim=(num_blocks_n * num_blocks_m,),
+                    block_dim=config.num_threads(),
+                ),
                 host_args=(compute_fn,),
-                grid_dim=(num_blocks_n * num_blocks_m,),
-                block_dim=config.num_threads(),
-            )
-        elif dump_asm_path != "":
-            ctx.enqueue_function[kernel, dump_asm=dump_asm_path](
-                a,
-                b,
-                c,
-                grid_dim=(num_blocks_n * num_blocks_m,),
-                block_dim=config.num_threads(),
             )
         else:
             ctx.enqueue_function[kernel](
                 a,
                 b,
                 c,
-                grid_dim=(num_blocks_n * num_blocks_m,),
-                block_dim=config.num_threads(),
+                execution_config=GridBlockLaunchConfig(
+                    grid_dim=(num_blocks_n * num_blocks_m,),
+                    block_dim=config.num_threads(),
+                ),
             )
 
     comptime if block_m_override > 0 and block_n_override > 0:

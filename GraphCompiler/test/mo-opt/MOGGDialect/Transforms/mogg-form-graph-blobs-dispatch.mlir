@@ -1,12 +1,17 @@
-// RUN: mo-opt %s --mogg-import-packages="mojo-pkg-paths=%kernel_api_test_lib" \
-// RUN:   --mogg-form-graph-blobs | FileCheck %s
+// RUN: mo-opt %s --mlir-very-unsafe-disable-verifier-on-parsing \
+// RUN:   --mogg-import-packages="mojo-pkg-paths=%kernel_api_test_lib" \
+// RUN:   --mogg-form-graph-blobs="max-calls=100" | FileCheck %s
+//
+// The `mogg.call.opaque` names a kernel declaration that only exists once
+// `--mogg-import-packages` has run, so parse-time verification is disabled;
+// every pass still verifies its output.
 
-// A fused routine is deferred if any member is.
+// A fused routine is deferred if any routine it fuses is.
 // CHECK-LABEL: mo.graph @one_deferred
 // CHECK:       mogg.routine (
 // CHECK:         mogg.graph_blob {
-// CHECK:           mogg.call.execute_device @{{.*}}MapLowerDeclarative
-// CHECK:           mogg.call.execute_device @{{.*}}MapLowerDeclarative
+// CHECK:           mogg.call.opaque @{{.*}}MapLowerDeclarative
+// CHECK:           mogg.call.opaque @{{.*}}MapLowerDeclarative
 // CHECK-NEXT:    }
 // CHECK-NOT:   mogg.routine
 // CHECK:       mo.output
@@ -34,12 +39,12 @@ mo.graph @one_deferred(%arg0: !mo.tensor<[2, 2], f32>) -> !mo.tensor<[2, 2], f32
   mo.output %1 : !mo.tensor<[2, 2], f32>
 }
 
-// A fused routine whose members are all immediate is immediate too.
+// A fused routine is immediate if every routine it fuses is.
 // CHECK-LABEL: mo.graph @all_immediate
 // CHECK:       mogg.routine dispatch(immediate) (
 // CHECK:         mogg.graph_blob {
-// CHECK:           mogg.call.execute_device @{{.*}}MapLowerDeclarative
-// CHECK:           mogg.call.execute_device @{{.*}}MapLowerDeclarative
+// CHECK:           mogg.call.opaque @{{.*}}MapLowerDeclarative
+// CHECK:           mogg.call.opaque @{{.*}}MapLowerDeclarative
 // CHECK-NEXT:    }
 // CHECK-NOT:   mogg.routine
 // CHECK:       mo.output

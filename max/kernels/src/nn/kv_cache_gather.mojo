@@ -43,9 +43,9 @@ def kv_cache_gather_rows_ragged[
     dtype: DType,
     //,
 ](
-    output: TileTensor[mut=True, dtype, address_space=.GENERIC, ...],
-    slots: TileTensor[mut=False, .int32, address_space=.GENERIC, ...],
-    row_offsets: TileTensor[mut=False, .uint32, address_space=.GENERIC, ...],
+    output: TileTensor[mut=True, dtype, address_space=.generic, ...],
+    slots: TileTensor[mut=False, .int32, address_space=.generic, ...],
+    row_offsets: TileTensor[mut=False, .uint32, address_space=.generic, ...],
     cache: cache_t,
     ctx: DeviceContext,
 ) raises:
@@ -146,8 +146,8 @@ def kv_cache_pack_owned_rows[
     dcp_size: Int,
     dcp_interleave: Int,
 ](
-    output: TileTensor[mut=True, DType.uint8, address_space=.GENERIC, ...],
-    row_offsets: TileTensor[mut=False, .uint32, address_space=.GENERIC, ...],
+    output: TileTensor[mut=True, DType.uint8, address_space=.generic, ...],
+    row_offsets: TileTensor[mut=False, .uint32, address_space=.generic, ...],
     cache: cache_t,
     dcp_rank: Int,
     ctx: DeviceContext,
@@ -214,13 +214,13 @@ def kv_cache_pack_owned_rows[
             var src = cache.block_paged_ptr[1](b, slot, 0).unsafe_bitcast[
                 UInt32
             ]()
-            dst[w] = src[w]
+            dst.unsafe_offset(w)[] = src.unsafe_offset(w)[]
         else:
             comptime if row_words > value_words:
                 var src = cache.scales_block_paged_ptr(
                     b, slot, 0, 0
                 ).unsafe_bitcast[UInt32]()
-                dst[w] = src[w - value_words]
+                dst.unsafe_offset(w)[] = src.unsafe_offset(w - value_words)[]
 
     elementwise[1, _trace_description="kv_cache_pack_owned_rows"](
         copy_word, Coord(num_rows, row_words), ctx
@@ -236,8 +236,8 @@ def kv_cache_unpack_prefix_rows[
     dcp_size: Int,
     dcp_interleave: Int,
 ](
-    gathered: TileTensor[mut=False, DType.uint8, address_space=.GENERIC, ...],
-    row_offsets: TileTensor[mut=False, .uint32, address_space=.GENERIC, ...],
+    gathered: TileTensor[mut=False, DType.uint8, address_space=.generic, ...],
+    row_offsets: TileTensor[mut=False, .uint32, address_space=.generic, ...],
     cache: cache_t,
     ctx: DeviceContext,
 ) raises:
@@ -304,13 +304,13 @@ def kv_cache_unpack_prefix_rows[
             var dst = cache.block_paged_ptr[1](b, pos, 0).unsafe_bitcast[
                 UInt32
             ]()
-            dst[w] = src[w]
+            dst.unsafe_offset(w)[] = src.unsafe_offset(w)[]
         else:
             comptime if row_words > value_words:
                 var dst = cache.scales_block_paged_ptr(
                     b, pos, 0, 0
                 ).unsafe_bitcast[UInt32]()
-                dst[w - value_words] = src[w]
+                dst.unsafe_offset(w - value_words)[] = src.unsafe_offset(w)[]
 
     elementwise[1, _trace_description="kv_cache_unpack_prefix_rows"](
         copy_word, Coord(total, row_words), ctx

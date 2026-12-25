@@ -42,14 +42,12 @@ def fa4_correction[
     qkv_dtype: DType,
     rope_dtype_: Optional[DType],
     scale_dtype_: Optional[DType],
-    cross_p: Bool,
     MaskType: MHAMask,
     //,
     config: FA4Config[
         qkv_dtype,
         rope_dtype_=rope_dtype_,
         scale_dtype_=scale_dtype_,
-        cross_p=cross_p,
     ],
     page_size: Int,
     # Workspace (traditional/unfused) split-K: window the KV by a RUNTIME
@@ -225,7 +223,7 @@ def fa4_correction[
         while t_left_so != 0:
             t_left_so -= 1
             pipeline_c0_so.wait()
-            var c_scalar = correction_smem_so[0]
+            var c_scalar = correction_smem_so[]
             var change = vote[.uint32](c_scalar < 1.0) != 0
             pipeline_o_so.wait()
             if change:
@@ -299,6 +297,7 @@ def fa4_correction[
     # once more after the main loop for any extra c0-only iter (1Q
     # odd-T case where WG0 has one more main-loop commit than WG1).
     @inline(.always)
+    @__allow_legacy_any_origin_fields
     def _correction_step[
         i: Int
     ]() {mut pipeline_c0, mut pipeline_c1, mut pipeline_o, imm}:
@@ -307,10 +306,10 @@ def fa4_correction[
 
         comptime if i == 0:
             pipeline_c0.wait()
-            c_scalar = correction_smem_0[0]
+            c_scalar = correction_smem_0[]
         else:
             pipeline_c1.wait()
-            c_scalar = correction_smem_1[0]
+            c_scalar = correction_smem_1[]
 
         var change = vote[.uint32](c_scalar < 1.0) != 0
         pipeline_o.wait()

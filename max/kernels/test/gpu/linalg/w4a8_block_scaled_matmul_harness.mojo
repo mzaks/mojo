@@ -347,10 +347,10 @@ def run_w4a8_block_scaled_matmul[
 def fill_w4a8_operands[
     N: Int, K: Int, realistic_data: Bool
 ](
-    a_host: HostBuffer[W4A8_A_DTYPE],
-    b_host: HostBuffer[W4A8_B_DTYPE],
-    sfa_host: HostBuffer[SF_DTYPE],
-    sfb_host: HostBuffer[SF_DTYPE],
+    mut a_host: HostBuffer[W4A8_A_DTYPE],
+    mut b_host: HostBuffer[W4A8_B_DTYPE],
+    mut sfa_host: HostBuffer[SF_DTYPE],
+    mut sfb_host: HostBuffer[SF_DTYPE],
     batch: Int,
     M: Int,
 ):
@@ -372,7 +372,7 @@ def fill_w4a8_operands[
             a_host[i] = A_VALUES[Int(random_ui64(0, 7))].cast[W4A8_A_DTYPE]()
     # `K // 2` is a multiple of 64, so whole 8-byte words tile the buffer.
     for word in range(batch * N * (K // 2) // 8):
-        var bits = random_ui64(0, UInt64.MAX)
+        var bits = random_ui64(0, UInt64.max)
         for byte in range(8):
             b_host[word * 8 + byte] = UInt8((bits >> UInt64(8 * byte)) & 0xFF)
 

@@ -29,7 +29,7 @@ and it runs float32-precise arithmetic up to 256 rows, so a row's routing does
 not depend on how many rows share the launch in the band a served request
 reaches: a 64-row context step and a 256-row verify step agree bit for bit.
 The activation's widening is normally a launch of its own; on SM100 the GEMV
-instead widens it in registers (``mo.router.gate.mixed.gemv``), which is
+instead widens it in registers (``moe.router.gate.mixed.gemv``), which is
 bit-identical to the cast followed by the fp32 GEMV because BF16 widens
 losslessly and the fused launch keeps that GEMV's K split. Above the fused
 window the op stages the cast and the matmul again, and this model bounds that
@@ -49,26 +49,15 @@ from __future__ import annotations
 import numpy as np
 from max import functional as F
 from max.dtype import DType
-from max.nn._graph_ops import _router_gate_mixed_gemv
 from max.nn.common_layers.moe import MoEGate
-from max.nn.kernels import moe_router_group_limited
+from max.nn.kernels import (
+    moe_router_softmax_single_group,
+    router_gate_mixed_gemv,
+)
 from max.tensor import Tensor
-from max.tensor.sharding import DeviceMapping, match_operand_placement
+from max.tensor.sharding import DeviceMapping
 
 from ._dispatch import fused_fp32_gemv_applies
-
-_GATE_OP = "mo.router.gate.mixed.gemv"
-"""The fused router gate's custom op."""
-
-_FUSED_GEMV = F.functional(
-    _router_gate_mixed_gemv,
-    rule=match_operand_placement(_router_gate_mixed_gemv, "hidden_states"),
-)
-"""The gate GEMV that widens its BF16 activation in registers.
-
-Its logits take the activation's placement: the router runs replicated, so a
-rank's own logits stay on that rank.
-"""
 
 _FUSED_GEMV_MAX_ROWS = 64
 """The last row count that takes the fused launch rather than the chain.
@@ -107,7 +96,7 @@ def _gate_logits(hidden_states: Tensor, weight: Tensor) -> Tensor:
         weight: The ``(num_experts, hidden_dim)`` gate weight.
     """
     if fused_fp32_gemv_applies(hidden_states, weight):
-        return _FUSED_GEMV(
+        return router_gate_mixed_gemv(
             hidden_states,
             F.cast(weight, DType.float32),
             max_m=_FUSED_GEMV_MAX_ROWS,
@@ -157,8 +146,8 @@ class MistralLarge4Router(MoEGate):
         logits = _gate_logits(hidden_states, weight)
         # The reference softmaxes all experts, then renormalizes the selection;
         # with one group the group mask is all-true, so no group selection and
-        # no `noaux_tc` two-stage trick.
-        scores = F.softmax(logits, axis=-1)
+        # no `noaux_tc` two-stage trick. The router softmaxes each token's row
+        # itself, which is the same softmax without two launches ahead of it.
         # No `e_score_correction_bias` tensor exists in this checkpoint, so the
         # kernel's per-expert bias term is an all-zero constant rather than a
         # loaded parameter. It is built at the replicated mapping every rank
@@ -168,19 +157,17 @@ class MistralLarge4Router(MoEGate):
         bias = F.constant(
             np.zeros(self.num_experts, dtype=np.float32),
             DType.float32,
-            device=DeviceMapping.replicated(scores.mesh),
+            device=DeviceMapping.replicated(logits.mesh),
         )
-        topk_idx, topk_weight = moe_router_group_limited(
-            scores,
+        topk_idx, topk_weight = moe_router_softmax_single_group(
+            logits,
             bias,
             self.num_experts,
             self.num_experts_per_token,
-            1,
-            1,
             True,
             1.0,
         )
         return (
-            topk_idx.rebind_mapping(scores.mapping),
-            topk_weight.rebind_mapping(scores.mapping),
+            topk_idx.rebind_mapping(logits.mapping),
+            topk_weight.rebind_mapping(logits.mapping),
         )

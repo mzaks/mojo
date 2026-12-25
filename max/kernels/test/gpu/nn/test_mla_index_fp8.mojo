@@ -217,7 +217,7 @@ def test_mla_index_fp8_paged_variable_lengths[
     check_remap: Bool = False,
     check_physical_only: Bool = False,
     check_scale_remap: Bool = False,
-    Topk: IndexerTopk = BlockSplitTopk[],
+    Topk: IndexerTopk = BlockSplitTopk[False],
 ](
     seq_lens: List[Int],
     cache_lens: List[Int],
@@ -291,7 +291,8 @@ def test_mla_index_fp8_paged_variable_lengths[
             count, and a block stride of three layers of pages), and compare
             both halves slot by slot against a host remap of its own logical
             output.
-        Topk: The top-k the op runs (`BlockSplitTopk` by default).
+        Topk: The top-k the op runs (`BlockSplitTopk[False]` by default, the
+            route that may take the cluster-cooperative kernel).
 
     Args:
         seq_lens: Length of each sequence (new tokens) per batch item.
@@ -470,8 +471,8 @@ def test_mla_index_fp8_paged_variable_lengths[
         kv_params,
         page_size,
         MutAnyOrigin,
-        ImmutAnyOrigin,
-        ImmutAnyOrigin,
+        ImmAnyOrigin,
+        ImmAnyOrigin,
         MutAnyOrigin,
         scale_dtype_=DType.float32,
         quantization_granularity_=128,
@@ -939,7 +940,7 @@ def test_mla_index_fp8_paged_variable_lengths[
             ), "the SM100 host reference reads depth-wide rows"
             var sc_size = total_seq_len * total_num_keys_max
             var sc_buf = ctx.enqueue_create_buffer[.float32](sc_size)
-            sc_buf.enqueue_fill(-Float32.MAX)
+            sc_buf.enqueue_fill(-Float32.max)
             var sc_tile = TileTensor(
                 sc_buf, row_major(total_seq_len, total_num_keys_max)
             )
@@ -1096,7 +1097,7 @@ def test_mla_index_fp8_paged_variable_lengths[
 
     comptime if check_scores and _has_gfx950_accelerator():
         comptime assert num_layers == 1, "the host reference reads layer 0"
-        comptime fill = -Float32.MAX
+        comptime fill = -Float32.max
         # Columns past the widest row's candidates: a store that misses the
         # row stride or runs past the key bound lands where the fill must stay.
         var stride = total_num_keys_max // kpool + 3
@@ -1243,7 +1244,7 @@ struct _SelStats(Copyable, Movable):
         self.deficit_sum = 0.0
         self.deficit_max = 0.0
         self.gap_max = 0.0
-        self.spread_min = Float32.MAX
+        self.spread_min = Float32.max
         self.fp_a = 0
         self.fp_b = 0
 
@@ -1580,8 +1581,8 @@ def test_mla_index_frozen_metadata_equivalence[
             kv_params,
             page_size,
             MutAnyOrigin,
-            ImmutAnyOrigin,
-            ImmutAnyOrigin,
+            ImmAnyOrigin,
+            ImmAnyOrigin,
             MutAnyOrigin,
             scale_dtype_=DType.float32,
             quantization_granularity_=128,
@@ -1861,8 +1862,8 @@ def test_mla_index_chunked_equivalence[
         kv_params,
         page_size,
         MutAnyOrigin,
-        ImmutAnyOrigin,
-        ImmutAnyOrigin,
+        ImmAnyOrigin,
+        ImmAnyOrigin,
         MutAnyOrigin,
         scale_dtype_=DType.float32,
         quantization_granularity_=128,

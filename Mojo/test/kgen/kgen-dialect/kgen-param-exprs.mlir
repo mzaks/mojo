@@ -525,6 +525,22 @@ kgen.generator @datalayout_operators() {
   // CHECK-NEXT: <1>
   kgen.param.constant: scalar<index> = <get_alignof(!kgen.simd<0, f32>, #target)>
 
+  // A scalar bool takes one byte. A bool vector packs one bit per element.
+  // CHECK-NEXT: <1>
+  kgen.param.constant: scalar<index> = <get_sizeof(!kgen.scalar<bool>, #target)>
+  // CHECK-NEXT: <1>
+  kgen.param.constant: scalar<index> = <get_sizeof(!kgen.simd<4, bool>, #target)>
+  // CHECK-NEXT: <1>
+  kgen.param.constant: scalar<index> = <get_sizeof(!kgen.simd<8, bool>, #target)>
+  // CHECK-NEXT: <2>
+  kgen.param.constant: scalar<index> = <get_sizeof(!kgen.simd<16, bool>, #target)>
+  // CHECK-NEXT: <8>
+  kgen.param.constant: scalar<index> = <get_sizeof(!kgen.simd<64, bool>, #target)>
+  // CHECK-NEXT: <1>
+  kgen.param.constant: scalar<index> = <get_alignof(!kgen.simd<8, bool>, #target)>
+  // CHECK-NEXT: <8>
+  kgen.param.constant: scalar<index> = <get_alignof(!kgen.simd<64, bool>, #target)>
+
   hlcf.return
 }
 
@@ -836,12 +852,12 @@ kgen.generator @bindParams<c, d: type, fn: <index, type>(!pop.array<*(0,0), *(0,
   // CHECK-SAME: <bind_params(:<index, type>(!pop.array<*(0,0), *(0,1)>) -> () fn, c, :type d)>
   kgen.param.declare bind_all: (!pop.array<c, d>) -> () =
     <#kgen.bind_params<:!kgen.generator<<index, type>(!pop.array<*(0,0), *(0,1)>) -> ()> fn, c, :type d>>
-  // CHECK: declare bind_discharged_all = <bind_params(:!lit.generator<<index, {<true, {{.*}}>, <true, {{.*}}>, <true, {{.*}}>}>index> ?, 1 | "111")>
+  // CHECK: declare bind_discharged_all = <bind_params(:!lit.generator<<index, {<true, {{.*}}>, <true, {{.*}}>, <true, {{.*}}>}>index> *?, 1 | "111")>
   kgen.param.declare bind_discharged_all: index =
-    <#kgen.bind_params<:!lit.generator<<index, {<true, loc("bind_params":1:1)>, <true, loc("bind_params":1:2)>, <true, loc("bind_params":1:3)>}>index> ?, 1 | "111">>
+    <#kgen.bind_params<:!lit.generator<<index, {<true, loc("bind_params":1:1)>, <true, loc("bind_params":1:2)>, <true, loc("bind_params":1:3)>}>index> *?, 1 | "111">>
   // CHECK: declare bind_discharged_none: !lit.generator<{{.*}} | "000"
   kgen.param.declare bind_discharged_none: !lit.generator<<{<true, loc("bind_params":2:1)>, <true, loc("bind_params":2:2)>, <true, loc("bind_params":2:3)>}>index> =
-    <#kgen.bind_params<:!lit.generator<<index, {<true, loc("bind_params":2:1)>, <true, loc("bind_params":2:2)>, <true, loc("bind_params":2:3)>}>index> ?, 1 | "000">>
+    <#kgen.bind_params<:!lit.generator<<index, {<true, loc("bind_params":2:1)>, <true, loc("bind_params":2:2)>, <true, loc("bind_params":2:3)>}>index> *?, 1 | "000">>
   // CHECK: declare bind0_then_bind1: (!pop.array<c, d>) -> () =
   // CHECK-SAME: <bind_params(:<type>(!pop.array<c, *(0,0)>) -> () bind0, :type d)>
   kgen.param.declare bind0_then_bind1: (!pop.array<c, d>) -> () =
@@ -871,27 +887,27 @@ kgen.generator @bindParams<c, d: type, fn: <index, type>(!pop.array<*(0,0), *(0,
   // constraint 0 maps back to original constraint 0. The flattened
   // original-indexed mask is therefore "110".
   // CHECK: declare nested_discharged: !lit.generator<<{<true, {{.*}}}>index> =
-  // CHECK-SAME: <bind_params(:!lit.generator<<index, type, {<true, {{.*}}>, <true, {{.*}}>, <true, {{.*}}>}>index> ?, 1, :type i64 | "110")>
+  // CHECK-SAME: <bind_params(:!lit.generator<<index, type, {<true, {{.*}}>, <true, {{.*}}>, <true, {{.*}}>}>index> *?, 1, :type i64 | "110")>
   kgen.param.declare nested_discharged: !lit.generator<<{<true, loc("bind_params":3:3)>}>index> =
     <#kgen.bind_params<
       :!lit.generator<<type, {<true, loc("bind_params":3:1)>, <true, loc("bind_params":3:3)>}>index>
-        #kgen.bind_params<:!lit.generator<<index, type, {<true, loc("bind_params":3:1)>, <true, loc("bind_params":3:2)>, <true, loc("bind_params":3:3)>}>index> ?, 1, :type ? | "010">,
+        #kgen.bind_params<:!lit.generator<<index, type, {<true, loc("bind_params":3:1)>, <true, loc("bind_params":3:2)>, <true, loc("bind_params":3:3)>}>index> *?, 1, ? | "010">,
       :type i64 | "10">>
   // A fully bound inner bind_params with an undischarged constraint is still
   // its own generator, so a discharge-only binding flattens into it.
-  // CHECK: declare discharge_after_full_bind = <bind_params(:!lit.generator<<index, {<true, {{.*}}>, <true, {{.*}}>}>index> ?, 1 | "11")>
+  // CHECK: declare discharge_after_full_bind = <bind_params(:!lit.generator<<index, {<true, {{.*}}>, <true, {{.*}}>}>index> *?, 1 | "11")>
   kgen.param.declare discharge_after_full_bind: index =
     <#kgen.bind_params<
       :!lit.generator<<{<true, loc("bind_params":4:2)>}>index>
-        #kgen.bind_params<:!lit.generator<<index, {<true, loc("bind_params":4:1)>, <true, loc("bind_params":4:2)>}>index> ?, 1 | "10">
+        #kgen.bind_params<:!lit.generator<<index, {<true, loc("bind_params":4:1)>, <true, loc("bind_params":4:2)>}>index> *?, 1 | "10">
       | "1">>
   // A fully bound inner bind_params instantiates its generator's body, so new
   // bindings bind that body instead of flattening into the outer generator.
-  // CHECK: declare bind_instantiated_body = <bind_params(:!lit.generator<<index>index> bind_params(:!lit.generator<<index>!lit.generator<<index>index>> ?, 1), 2)>
+  // CHECK: declare bind_instantiated_body = <bind_params(:!lit.generator<<index>index> bind_params(:!lit.generator<<index>!lit.generator<<index>index>> *?, 1), 2)>
   kgen.param.declare bind_instantiated_body: index =
     <#kgen.bind_params<
       :!lit.generator<<index>index>
-        #kgen.bind_params<:!lit.generator<<index>!lit.generator<<index>index>> ?, 1>,
+        #kgen.bind_params<:!lit.generator<<index>!lit.generator<<index>index>> *?, 1>,
       2>>
   hlcf.return
 }
@@ -1173,9 +1189,9 @@ kgen.generator @param_identical_float_reflexivity<f: scalar<f32>, i: scalar<inde
 // COM: kgen-elaborate/elaborate-pop-attrs.mlir.
 // CHECK-LABEL: @param_identical_index_defers
 kgen.generator @param_identical_index_defers() {
-  // CHECK-NEXT: = kgen.param.constant: scalar<bool> = <identical(:scalar<index> 4294967296, 0)>
+  // CHECK-NEXT: = kgen.param.constant: scalar<bool> = <identical(:scalar<index> 0, 4294967296)>
   kgen.param.constant: scalar<bool> = <eq(:scalar<index> 4294967296, 0)>
-  // CHECK-NEXT: = kgen.param.constant: scalar<bool> = <identical(:scalar<index> 4294967296, 0)>
+  // CHECK-NEXT: = kgen.param.constant: scalar<bool> = <identical(:scalar<index> 0, 4294967296)>
   kgen.param.constant: scalar<bool> = <identical(:scalar<index> 4294967296, 0)>
   hlcf.return
 }
@@ -1262,7 +1278,7 @@ kgen.generator @param_identical_generic_syntax<t1: type, t2: type, t3: type>() {
 kgen.generator @param_identical_nested_index() {
   // CHECK: "test.someop"
   "test.someop" () {
-    // CHECK-SAME: identical_defers = #kgen.param.identical<#kgen.param_list<4294967296> : !kgen.param_list<scalar<index>>, #kgen.param_list<0> : !kgen.param_list<scalar<index>>> : !kgen.scalar<bool>
+    // CHECK-SAME: identical_defers = #kgen.param.identical<#kgen.param_list<0> : !kgen.param_list<scalar<index>>, #kgen.param_list<4294967296> : !kgen.param_list<scalar<index>>> : !kgen.scalar<bool>
     identical_defers = #kgen.param.identical<
       #kgen.param_list<#kgen<simd 4294967296> : !kgen.scalar<index>> : !kgen.param_list<!kgen.scalar<index>>,
       #kgen.param_list<#kgen<simd 0> : !kgen.scalar<index>> : !kgen.param_list<!kgen.scalar<index>>>,
@@ -1305,7 +1321,7 @@ kgen.generator @param_identical_nested_index() {
 // COM: An unknown nested inside an aggregate is undecidable for the same reason
 // COM: a top-level one is: it carries no value, so the representations differing
 // COM: proves nothing. Unlike the index-width case, no target settles it -- it
-// COM: stays symbolic through elaboration and reaches `validateForElaborator`.
+// COM: stays symbolic through elaboration and is diagnosed there.
 // COM: `eq` decides the same operands from representation alone.
 // CHECK-LABEL: @param_identical_nested_unknown
 kgen.generator @param_identical_nested_unknown() {

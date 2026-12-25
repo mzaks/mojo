@@ -258,7 +258,6 @@ def run_one_case(
     var b_scales_host_ptr = ctx.enqueue_create_host_buffer[scales_dtype](
         b_scales_shape.product()
     )
-    var b_scales_host = TileTensor(b_scales_host_ptr, b_scales_shape)
 
     var a_scales_device = ctx.enqueue_create_buffer[scales_dtype](
         a_scales_shape.product()
@@ -274,7 +273,7 @@ def run_one_case(
 
     # A scales: zero everything, then fill the in-range region per active expert.
     for i in range(a_scales_host.num_elements()):
-        a_scales_host._storage[i] = Scalar[scales_dtype](0.0)
+        a_scales_host._storage.unsafe_offset(i)[] = Scalar[scales_dtype](0.0)
     for i in range(num_active_experts):
         var start = Int(a_offsets_host_ptr[i])
         var actual_start = (
@@ -357,7 +356,7 @@ def run_one_case(
             Idx[SF_ATOM_M[1]],
             Idx[SF_ATOM_K],
         ),
-    ).as_unsafe_any_origin()
+    )
     var b_scales_tt = TileTensor(
         b_scales_device,
         row_major(
@@ -368,10 +367,10 @@ def run_one_case(
             Idx[SF_ATOM_M[1]],
             Idx[SF_ATOM_K],
         ),
-    ).as_unsafe_any_origin()
+    )
     var expert_scales_tt = TileTensor(
         expert_scales_device, row_major(Idx[num_experts])
-    ).as_unsafe_any_origin()
+    )
 
     grouped_matmul_block_scaled[transpose_b=transpose_b, config=matmul_config](
         c_tensor,
@@ -656,7 +655,6 @@ def _run_batch_composition(
     var b_scales_host_ptr = ctx.enqueue_create_host_buffer[scales_dtype](
         b_scales_shape.product()
     )
-    var b_scales_host = TileTensor(b_scales_host_ptr, b_scales_shape)
 
     var a_scales_device = ctx.enqueue_create_buffer[scales_dtype](
         a_scales_shape.product()
@@ -713,7 +711,7 @@ def _run_batch_composition(
 
     # A scales: zero, then fill fillers (filler_seed) and the probe (probe_seed).
     for i in range(a_scales_host.num_elements()):
-        a_scales_host._storage[i] = Scalar[scales_dtype](0.0)
+        a_scales_host._storage.unsafe_offset(i)[] = Scalar[scales_dtype](0.0)
 
     # Fillers (slots 1..) from the filler stream.
     seed(filler_seed)
@@ -781,7 +779,7 @@ def _run_batch_composition(
             Idx[SF_ATOM_M[1]],
             Idx[SF_ATOM_K],
         ),
-    ).as_unsafe_any_origin()
+    )
     var b_scales_tt = TileTensor(
         b_scales_device,
         row_major(
@@ -792,10 +790,10 @@ def _run_batch_composition(
             Idx[SF_ATOM_M[1]],
             Idx[SF_ATOM_K],
         ),
-    ).as_unsafe_any_origin()
+    )
     var expert_scales_tt = TileTensor(
         expert_scales_device, row_major(Idx[num_experts])
-    ).as_unsafe_any_origin()
+    )
 
     grouped_matmul_block_scaled[transpose_b=transpose_b, config=matmul_config](
         c_tensor,

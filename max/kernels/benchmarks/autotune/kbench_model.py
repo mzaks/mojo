@@ -96,7 +96,7 @@ from std.sys import stderr
 
 
 @export
-def benchmark_entry() abi("C") -> Int32:
+def benchmark_entry() abi(.c) -> Int32:
     # Shared libraries don't get the __wrap_and_execute_main
     # startup that executables do, so the Mojo async runtime is
     # never registered.  Benchmarks that use CPU parallelism
@@ -267,7 +267,10 @@ class ParamSpace:
 # Singleton build failed state
 @dataclass(frozen=True)
 class _BuildFailed:
-    pass
+    # The cache is pickled between the CI compile and run jobs, and callers
+    # check `is BuildFailed`, so unpickling must return the singleton.
+    def __reduce__(self) -> str:
+        return "BuildFailed"
 
 
 BuildFailed = _BuildFailed()
@@ -2189,6 +2192,7 @@ class Scheduler:
                 failure_records.append(
                     {
                         "mesh_idx": idx,
+                        "spec": str(s),
                         "params": s.to_obj(),
                         "failure_type": failure_type,
                         "exec_stderr": bi_list[idx].exec_output.stderr or "",

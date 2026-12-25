@@ -17,7 +17,7 @@ from layout import RowMajorLayout, TileTensor, row_major
 from layout._host_device_tile_tensor import HostDeviceTileTensor
 
 
-trait BaseT(TrivialRegisterPassable):
+trait BaseT(Deinitable, ImplicitlyCopyable, RegisterPassable):
     def get_val(self, idx: Int) -> Float32:
         ...
 
@@ -35,7 +35,7 @@ def trait_repro_sub[t: BaseT](thing: t, ctx: DeviceContext, size: Int) raises:
         var idx = thread_idx.x
         print(thing.get_val(idx) * 2)
 
-    ctx.enqueue_function(kernel_fn, grid_dim=(1,), block_dim=(size))
+    ctx.enqueue_closure(kernel_fn, grid_dim=(1,), block_dim=(size))
 
 
 def trait_repro(ctx: DeviceContext) raises:

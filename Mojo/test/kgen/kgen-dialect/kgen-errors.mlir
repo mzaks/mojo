@@ -316,21 +316,28 @@ kgen.func @invalid(%arg0: !kgen.pointer<index> byref_result, %arg1: index) -> !k
 // -----
 
 // expected-error @below {{element #1 of pack argument #0 should be a `!kgen.pointer` but got: 'index'}}
-kgen.func @invalid(%arg0: !kgen.pointer<struct<(pointer<index>, index) isParamPack>> pack_mut) {
+kgen.func @invalid(%arg0: !kgen.pointer<struct<(pointer<index>, index)>> pack_mut) {
   hlcf.unreachable
 }
 
 // -----
 
 // expected-error @below {{element #0 of pack argument #0 should be a `!kgen.pointer` but got: '!kgen.struct<(pointer<none>)>'}}
-kgen.func @invalid(%arg0: !kgen.pointer<struct<(struct<(pointer<none>)>) isParamPack>> pack_imm_mem) {
+kgen.func @invalid(%arg0: !kgen.pointer<struct<(struct<(pointer<none>)>)>> pack_imm_mem) {
   hlcf.unreachable
 }
 
 // -----
 
 // expected-error @below {{argument #0 with convention 'pack_imm_mem' in func type should be a `!kgen.pointer`}}
-kgen.func @invalid(%arg0: !kgen.struct<(pointer<index>) isParamPack> pack_imm_mem) {
+kgen.func @invalid(%arg0: !kgen.struct<(pointer<index>)> pack_imm_mem) {
+  hlcf.unreachable
+}
+
+// -----
+
+// expected-error @below {{func type cannot have more than one pack argument}}
+kgen.func @invalid(%arg0: !kgen.pointer<struct<(pointer<index>)>> pack_imm_mem, %arg1: !kgen.pointer<struct<(pointer<index>)>> pack_mut) {
   hlcf.unreachable
 }
 
@@ -447,7 +454,7 @@ kgen.func @illegal_applied_struct_param_length(%arg0: !kgen.struct_inst<"Bar"[el
 kgen.generator @bind_params_discharged_mask_size() {
   // expected-error @+2 {{bind_params discharged mask has size 1 but the generator has 2 body constraints}}
   kgen.param.declare bad: index =
-    <#kgen.bind_params<:!lit.generator<<index, {<true, loc("bind_params":3:1)>, <true, loc("bind_params":3:2)>}>index> ?, 1 | "1">>
+    <#kgen.bind_params<:!lit.generator<<index, {<true, loc("bind_params":3:1)>, <true, loc("bind_params":3:2)>}>index> *?, 1 | "1">>
   hlcf.return
 }
 
@@ -521,3 +528,24 @@ kgen.func @struct_concat_no_operands() {
   %0 = "kgen.struct.concat"() : () -> !kgen.struct<()>
   hlcf.return
 }
+
+// -----
+
+// expected-error @+2 {{expected a step of type [N, '!kgen.param_list<index>'] 'index', got: }}
+"some.op"() {
+  a = #kgen.type_tree.rec<#kgen.type<typevalue<#kgen.trait_ref<[@A]>>, type> : !kgen.type, #kgen.gen<*(0,0)> : !kgen.generator<<index> index>, #kgen.param.decl.ref<"T"> : !kgen.type> : index
+} : () -> ()
+
+// -----
+
+// expected-error @+2 {{expected step to have GeneratorType, got: 'index'}}
+"some.op"() {
+  a = #kgen.type_tree.rec<#kgen.type<typevalue<#kgen.trait_ref<[@A]>>, type> : !kgen.type, 0 : index, #kgen.param.decl.ref<"T"> : !kgen.type> : index
+} : () -> ()
+
+// -----
+
+// expected-error @+2 {{expected step to accept}}
+"some.op"() {
+  a = #kgen.type_tree.rec<#kgen.type<!lit.trait<@A, @C>> : !kgen.type, #kgen.gen<1> : !kgen.generator<<!lit.trait<@B>, !kgen.param_list<index>> index>, #kgen.param.decl.ref<"T"> : !kgen.type> : index
+} : () -> ()

@@ -21,6 +21,9 @@
 #include "GraphCompiler/Support/DataflowUtils.h"
 #include "Support/ML/Permutation.h"
 
+#include "mlir/IR/Dominance.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+
 using namespace M;
 using namespace MO;
 using namespace GraphCompiler::Matchers;
@@ -161,10 +164,6 @@ struct ConvertBatchMatmulToMatmulPattern
     auto weightTy = cast<MO::TensorType>(weight.getType());
     auto broadcastTy = cast<MO::TensorType>(broadcast->getResult(0).getType());
     auto bmmTy = cast<MO::TensorType>(op->getResult(0).getType());
-    if (!bmmTy.hasRank()) {
-      return rewriter.notifyMatchFailure(
-          op, "ops aren't parameterized, can't rewrite");
-    }
     ArrayRef<TypedAttr> outDims =
         broadcastTy.getDims().drop_front(broadcastTy.getRank() - 2);
     ArrayRef<TypedAttr> inDims = bcastedTensorTy.getDims();
@@ -246,10 +245,6 @@ struct ConvertBatchMatmulBatchSizeOneToMatmulPattern
     TensorType bType = op.getTensorB().getType();
     TensorType cType = op.getResult().getType();
 
-    if (!aType.hasRank())
-      return rewriter.notifyMatchFailure(
-          op, "rank must be known in order to match");
-
     auto rank = aType.getRank();
     // Verifier ensures rank >= 3, so requiredOneDims >= 1
     auto requiredOneDims = rank - 2;
@@ -314,7 +309,7 @@ struct ConvToMatmulPattern
 
     TensorType inputTy = input.getType();
     TensorType filterTy = filter.getType();
-    if (!inputTy.hasRank() || inputTy.getRank() != 4)
+    if (inputTy.getRank() != 4)
       return rewriter.notifyMatchFailure(op, "input rank must be 4");
 
     // Detect filter layout: FCRS has spatial dims at [2,3], RSCF at [0,1].
@@ -466,9 +461,6 @@ struct BroadcastReshapePattern
 
     TensorType inType = llvm::cast<TensorType>(input.getType());
 
-    if (!inType.hasRank())
-      return rewriter.notifyMatchFailure(op, "failed to match pattern");
-
     for (size_t i = 0, e = inType.getRank(); i < e; ++i)
       if (inType.getIntDim(i) != 1)
         return rewriter.notifyMatchFailure(op, "failed to match pattern");
@@ -489,16 +481,178 @@ struct BroadcastReshapePattern
   }
 };
 
+/// Computes an si64 arg_max or arg_min over a static axis that fits in 32 bits
+/// in si32, then casts it back. The narrower index halves its share of the
+/// reduction's state, so the generated kernel runs at a wider SIMD width.
+///
+///   %i = arg_max(%x : [M, N]) [axis = 1] : si64
+/// ===>
+///   %n = arg_max(%x : [M, N]) [axis = 1] : si32
+///   %i = cast(%n) : si64
+template <typename ArgOp>
+struct NarrowArgExtremumIndexPattern
+    : public DeviceAwareRewritePattern<OpRewritePattern, ArgOp> {
+  NarrowArgExtremumIndexPattern(MLIRContext *ctx)
+      : DeviceAwareRewritePattern<OpRewritePattern, ArgOp>(ctx, 1) {}
+
+  LogicalResult
+  deviceAwareMatchAndRewrite(ArgOp op,
+                             DeviceAwareRewriter &rewriter) const override {
+    TensorType resultType = op.getResult().getType();
+    std::optional<int64_t> axis = op.getReductionAxis();
+    if (resultType.getDtype() != M::DType::si64 || !axis ||
+        !op.getOutputParamDecls().empty())
+      return rewriter.notifyMatchFailure(op, "not an si64 index on an axis");
+    int64_t length = op.getInput().getType().getIntDim(*axis);
+    if (ShapedType::isDynamic(length) || !llvm::isInt<32>(length))
+      return rewriter.notifyMatchFailure(op, "axis length not a static int32");
+    if (!rewriter.addOps())
+      return rewriter.notifyMatchFailure(op, "inconsistent devices");
+
+    auto narrow = rewriter.create<ArgOp>(op.getLoc(), op.getInput(), *axis,
+                                         resultType.cloneWith(M::DType::si32));
+    rewriter.replaceOpWithNewOp<CastOp>(op, narrow, M::DType::si64);
+    return mlir::success();
+  }
+};
+
+/// True when `producer` and its producers are defined before `insertionPoint`,
+/// or can be moved there: same block, memory-effect free, built from
+/// constants only.
+static bool canHoistBeforeInsertionPoint(Operation *producer,
+                                         Operation *insertionPoint) {
+  if (!producer)
+    return true; // A block argument dominates every op in its block.
+  if (producer->getBlock() != insertionPoint->getBlock())
+    // Nothing moves across blocks: the producer is usable where it is or not
+    // at all, as when it sits in an enclosing region.
+    return mlir::DominanceInfo().properlyDominates(producer, insertionPoint);
+  if (!insertionPoint->isBeforeInBlock(producer))
+    return true;
+  if (!mlir::isMemoryEffectFree(producer) ||
+      !MOGG::dependsOnNoAliasConstantLikesOnly(producer))
+    return false;
+  return llvm::all_of(producer->getOperands(), [&](Value operand) {
+    return canHoistBeforeInsertionPoint(operand.getDefiningOp(),
+                                        insertionPoint);
+  });
+}
+
+/// Moves `producer` and its producers just before `insertionPoint`, for a
+/// producer `canHoistBeforeInsertionPoint` accepted.
+static void hoistBeforeInsertionPoint(Operation *producer,
+                                      Operation *insertionPoint) {
+  if (!producer || producer->getBlock() != insertionPoint->getBlock() ||
+      !insertionPoint->isBeforeInBlock(producer))
+    return;
+  for (Value operand : producer->getOperands())
+    hoistBeforeInsertionPoint(operand.getDefiningOp(), insertionPoint);
+  producer->moveBefore(insertionPoint);
+}
+
+/// Moves a concat of transposes before them, so one transpose covers the
+/// concatenated operands instead of one per operand:
+///
+///   transpose[1, 0](w1)      concat(w1, w2)      [sum(out), in]
+///   transpose[1, 0](w2)  =>  transpose[1, 0]     [in, sum(out)]
+///   concat
+///
+/// The axis follows the permutation: output dim `c` is input dim `perm[c]`,
+/// so concatenating output dim `c` is concatenating input dim `perm[c]`.
+struct MoveConcatBeforeTransposePattern
+    : public DeviceAwareRewritePattern<OpRewritePattern, ConcatOp> {
+  MoveConcatBeforeTransposePattern(MLIRContext *ctx)
+      : DeviceAwareRewritePattern(ctx, 2) {}
+
+  LogicalResult
+  deviceAwareMatchAndRewrite(ConcatOp op,
+                             DeviceAwareRewriter &rewriter) const override {
+    if (op.getInputs().size() < 2)
+      return rewriter.notifyMatchFailure(op, "No transposes to move");
+
+    SmallVector<Value> operands;
+    std::optional<SmallVector<int64_t>> permutation;
+    for (Value input : op.getInputs()) {
+      auto transpose = input.getDefiningOp<MO::TransposeOp>();
+      if (!transpose)
+        return rewriter.notifyMatchFailure(op, "Input is not a transpose");
+      rewriter.pushOp(transpose);
+
+      auto perm =
+          tryGetConstantIntVector(cast<MO::TensorValue>(transpose.getPerm()));
+      if (!perm)
+        return rewriter.notifyMatchFailure(op, "No constant permutation");
+      if (permutation && *permutation != *perm)
+        return rewriter.notifyMatchFailure(
+            op, "Inputs are transposed by different permutations");
+
+      permutation = perm;
+      operands.push_back(transpose.getInput());
+    }
+
+    int64_t rank = static_cast<int64_t>(permutation->size());
+    int64_t axis = op.getAxisAttr().getInt();
+    if (axis < 0)
+      axis += rank;
+    if (axis < 0 || axis >= rank)
+      return rewriter.notifyMatchFailure(op, "Concat axis is out of range");
+    int64_t operandAxis = (*permutation)[axis];
+
+    auto firstType = cast<TensorType>(operands.front().getType());
+    if (static_cast<int64_t>(firstType.getRank()) != rank)
+      return rewriter.notifyMatchFailure(op, "Ranks do not match");
+
+    int64_t total = 0;
+    for (Value operand : operands) {
+      auto type = cast<TensorType>(operand.getType());
+      if (static_cast<int64_t>(type.getRank()) != rank ||
+          mlir::ShapedType::isDynamic(type.getIntDim(operandAxis)))
+        return rewriter.notifyMatchFailure(op, "Concatenated dim is dynamic");
+      total += type.getIntDim(operandAxis);
+    }
+
+    if (!rewriter.addOps())
+      return rewriter.notifyMatchFailure(
+          op, "matched ops have inconsistent devices");
+
+    Location loc = op.getLoc();
+    Value concatenated =
+        rewriter
+            .create<ConcatOp>(loc,
+                              firstType.cloneWithNewDim(operandAxis, total),
+                              rewriter.getIndexAttr(operandAxis), operands)
+            .getResult();
+    rewriter.replaceOpWithNewOp<MO::TransposeOp>(
+        op, op.getType(), concatenated,
+        op.getInputs().front().getDefiningOp<MO::TransposeOp>().getPerm());
+    return mlir::success();
+  }
+};
+
 // clang-format off
 /// Merges matmuls that share activations to increase throughput.
+///
 /// BEFORE:
 /// matmul(A, B1) -> C1
 /// matmul(A, B2) -> C2
 /// matmul(A, B3) -> C3
+///
 /// AFTER:
 /// matmul(A, concat(B1, B2, B3)) -> C -> split -> C1
 ///                                            |-> C2
 ///                                            |-> C3
+///
+/// A transposed weight needs no special case: B is `[in, out]` either way, so
+/// the concat runs along the columns of the transpose's result.
+/// `MoveConcatBeforeTransposePattern` then folds the transposes it brings
+/// together into one.
+///
+/// A concat that reads a run of these results back folds to one slice in the
+/// split stage (`ConcatOfSplitResultsPattern`), so the merge leaves consumers
+/// alone.
+///
+/// Declines on a device that compiles its fusions tile-based, where each
+/// matmul's consumers fuse into its own tile epilogue.
 // clang-format on
 template <typename MatmulOpType>
 struct MergeParallelMatmulPattern
@@ -509,6 +663,14 @@ struct MergeParallelMatmulPattern
   LogicalResult
   deviceAwareMatchAndRewrite(MatmulOpType op,
                              DeviceAwareRewriter &rewriter) const override {
+    // Under tile-based fusion a matmul's consumers can fuse into its own
+    // tile epilogue. After a merge, each consumer reads its half of the
+    // merged result through a slice, which output fusion cannot fold, so the
+    // epilogue is lost.
+    if (MO::usesTileBasedFusion(op))
+      return rewriter.notifyMatchFailure(
+          op, "parallel matmuls stay separate under tile-based fusion");
+
     Value activations = op.getInputA();
     SmallVector<MatmulOpType> matmulUsers;
     for (Operation *user : activations.getUsers()) {
@@ -531,63 +693,57 @@ struct MergeParallelMatmulPattern
           op, "Matmuls are all feeding into output ops");
     }
 
-    auto oldMatmulType = cast<TensorType>(op.getType());
+    // Uses are stored last-in-first-out: sort so the merged columns, and the
+    // split results built from them, follow program order.
+    if (!llvm::all_of(matmulUsers, [&](MatmulOpType matmul) {
+          return matmul->getBlock() == op->getBlock();
+        }))
+      return rewriter.notifyMatchFailure(
+          op, "Parallel matmuls are in different blocks");
+    llvm::sort(matmulUsers, [](MatmulOpType a, MatmulOpType b) {
+      return a->isBeforeInBlock(b);
+    });
+
+    auto oldMatmulType = cast<TensorType>(matmulUsers.front().getType());
+    auto weightDtype = matmulUsers.front().getInputB().getType().getDtype();
     TypedAttr expectedNumberOfRows =
         oldMatmulType.getDim(oldMatmulType.getRank() - 2);
     if (!llvm::all_of(matmulUsers, [&](MatmulOpType matmulOp) {
           auto resultType = matmulOp.getType();
 
-          if (!resultType.hasRank())
+          // One merged matmul has one weight and one result dtype.
+          if (resultType.getDtype() != oldMatmulType.getDtype() ||
+              matmulOp.getInputB().getType().getDtype() != weightDtype)
             return false;
 
-          if (resultType.getDim(0) != expectedNumberOfRows)
+          if (resultType.getRank() != oldMatmulType.getRank())
             return false;
 
-          if (mlir::ShapedType::isDynamic(resultType.getIntDim(1)))
+          if (resultType.getDim(resultType.getRank() - 2) !=
+              expectedNumberOfRows)
+            return false;
+
+          if (mlir::ShapedType::isDynamic(
+                  resultType.getIntDim(resultType.getRank() - 1)))
             return false;
 
           if (!MOGG::dependsOnNoAliasConstantLikesOnly(
                   matmulOp.getInputB().getDefiningOp()))
             return false;
 
-          // TODO(GEX-1978): Skipped to unblock GEX-1968, as it can forbid
-          // `ForceMatmulTransposeBForGPU`. Sink the transpose after the concat
-          // instead to enable both patterns:
-          //
-          // mo.transpose
-          // mo.matmul
-          // mo.transpose
-          // mo.matmul
-          // =>
-          // mo.concat
-          // mo.transpose
-          // mo.matmul
-          //
-          // rather than the current:
-          //
-          // mo.transpose
-          // mo.transpose
-          // mo.concat
-          // mo.matmul
-          if (isa<MO::TransposeOp>(matmulOp.getInputB().getDefiningOp()))
+          // A `transpose_b` weight is stored [N, K], so it concatenates on
+          // its other axis.
+          if (matmulOp.getTransposeB())
             return false;
 
           return true;
         })) {
       return rewriter.notifyMatchFailure(
-          op, "Parallel matmuls must have the same number of rows, a static "
-              "number of columns and constant weights");
+          op, "Parallel matmuls must have the same dtypes and number of rows, "
+              "a static number of columns and constant weights");
     }
 
-    if (!rewriter.addOps()) {
-      return rewriter.notifyMatchFailure(
-          op, "matched ops have inconsistent devices");
-    }
-
-    // The last user is the earliest in the block.
-    auto firstMatmulIndex = matmulUsers.size() - 1;
-    Location loc = matmulUsers[firstMatmulIndex]->getLoc();
-    rewriter.setInsertionPoint(matmulUsers[firstMatmulIndex]);
+    int64_t innerDimIndex = oldMatmulType.getRank() - 1;
 
     SmallVector<Value> weightsToConcatenate;
     SmallVector<Type> matmulTypes;
@@ -595,19 +751,37 @@ struct MergeParallelMatmulPattern
     int64_t totalColumns = 0;
     for (MatmulOpType matmulOp : matmulUsers) {
       weightsToConcatenate.push_back(matmulOp.getInputB());
+
       TensorType matmulType = matmulOp.getType();
       matmulTypes.push_back(matmulType);
 
-      size_t matmulRank = matmulType.getRank();
-      columnsInEachMatmul.push_back(matmulType.getIntDim(matmulRank - 1));
-      totalColumns += columnsInEachMatmul.back();
+      int64_t columns = matmulType.getIntDim(matmulType.getRank() - 1);
+      columnsInEachMatmul.push_back(columns);
+      totalColumns += columns;
     }
 
-    auto concatType =
-        cast<TensorType>(op.getInputB().getType())
-            .cloneWithNewDim(oldMatmulType.getRank() - 1, totalColumns);
+    // The merged matmul goes before the earliest one, whose split results its
+    // later siblings may already consume, so its weights must move above that
+    // point rather than the matmul moving below it.
+    Operation *insertionPoint = matmulUsers.front();
+    for (Value weight : weightsToConcatenate)
+      if (!canHoistBeforeInsertionPoint(weight.getDefiningOp(), insertionPoint))
+        return rewriter.notifyMatchFailure(
+            op, "Weights are defined after the matmuls that read them");
 
-    int64_t innerDimIndex = oldMatmulType.getRank() - 1;
+    if (!rewriter.addOps()) {
+      return rewriter.notifyMatchFailure(
+          op, "matched ops have inconsistent devices");
+    }
+
+    for (Value weight : weightsToConcatenate)
+      hoistBeforeInsertionPoint(weight.getDefiningOp(), insertionPoint);
+
+    Location loc = insertionPoint->getLoc();
+    rewriter.setInsertionPoint(insertionPoint);
+
+    auto concatType = cast<TensorType>(weightsToConcatenate.front().getType())
+                          .cloneWithNewDim(innerDimIndex, totalColumns);
     Value concatenatedWeights =
         rewriter
             .create<ConcatOp>(loc, concatType,
@@ -615,23 +789,26 @@ struct MergeParallelMatmulPattern
                               weightsToConcatenate)
             .getResult();
 
-    auto newMatmulType = oldMatmulType.cloneWithNewDim(
-        oldMatmulType.getRank() - 1, totalColumns);
+    auto newMatmulType =
+        oldMatmulType.cloneWithNewDim(innerDimIndex, totalColumns);
     Value newMatmul = rewriter
                           .create<MatmulOpType>(loc, newMatmulType, activations,
                                                 concatenatedWeights)
                           .getResult();
 
-    Value splitSizes = rewriter.createHostConstant(loc, columnsInEachMatmul);
+    // One result per member. A concat that reads a run of them back folds to
+    // one slice in the split stage; the merge need not look at consumers.
+    Value splitSizesValue =
+        rewriter.createHostConstant(loc, columnsInEachMatmul);
     auto splitOp =
-        rewriter.create<SplitOp>(loc, matmulTypes, newMatmul, splitSizes,
+        rewriter.create<SplitOp>(loc, matmulTypes, newMatmul, splitSizesValue,
                                  llvm::APInt(64, innerDimIndex));
 
-    for (uint64_t idx = 0; idx < matmulUsers.size(); ++idx) {
-      rewriter.replaceAllUsesWith(matmulUsers[idx].getResult(),
-                                  splitOp.getResult(idx));
+    for (auto [index, matmulOp] : llvm::enumerate(matmulUsers)) {
+      rewriter.replaceAllUsesWith(matmulOp.getResult(),
+                                  splitOp.getResult(index));
       // Erase to avoid re-doing the same optimization on the other matmuls.
-      rewriter.eraseOp(matmulUsers[idx]);
+      rewriter.eraseOp(matmulOp);
     }
 
     return mlir::success();
@@ -649,8 +826,7 @@ struct ArithmeticFoldingAddWithZero
     Value x;
     if (!m_BinaryCommutativeOp<MO::AddOp>(
              m_Any(&x),
-             m_SplatOrBroadcastedConstantOfAnyType<MO::Static::BroadcastToOp>(
-                 0))
+             m_ZeroThroughCastsAndBroadcasts<MO::Static::BroadcastToOp>())
              .match(addOp)) {
       return failure();
     }
@@ -671,8 +847,7 @@ struct ArithmeticFoldingSubWithZero
     Value x;
     if (!m_Op<MO::SubOp>(
              m_Any(&x),
-             m_SplatOrBroadcastedConstantOfAnyType<MO::Static::BroadcastToOp>(
-                 0))
+             m_ZeroThroughCastsAndBroadcasts<MO::Static::BroadcastToOp>())
              .match(subOp)) {
       return failure();
     }
@@ -709,8 +884,7 @@ struct ArithmeticFoldingMulWithOne
     Value x;
     if (!m_BinaryCommutativeOp<MO::MulOp>(
              m_Any(&x),
-             m_SplatOrBroadcastedConstantOfAnyType<MO::Static::BroadcastToOp>(
-                 1))
+             m_OneThroughCastsAndBroadcasts<MO::Static::BroadcastToOp>())
              .match(mulOp)) {
       return failure();
     }
@@ -767,8 +941,7 @@ struct ArithmeticFoldingDivByOne
     Value x;
     if (!m_Op<MO::DivOp>(
              m_Any(&x),
-             m_SplatOrBroadcastedConstantOfAnyType<MO::Static::BroadcastToOp>(
-                 1))
+             m_OneThroughCastsAndBroadcasts<MO::Static::BroadcastToOp>())
              .match(divOp)) {
       return failure();
     }
@@ -1725,9 +1898,6 @@ struct MathematicalSimplificationDivOfDivToDivByMul
 
 static std::optional<int64_t> getMinBroadcastFactor(TensorType inputType,
                                                     TensorType bcastType) {
-  if (!inputType.hasRank() || !bcastType.hasRank())
-    return std::nullopt;
-
   ArrayRef<TypedAttr> inDims = inputType.getDims();
   ArrayRef<TypedAttr> outDims = bcastType.getDims();
   if (inDims.size() > outDims.size())
@@ -1985,9 +2155,6 @@ struct GathersToSplitPattern
 
     TensorValue input = op.getInput();
     TensorType inputTy = input.getType();
-    if (!inputTy.hasRank())
-      return rewriter.notifyMatchFailure(op, "unranked input");
-
     int64_t inputAxis0Dim = inputTy.getIntDim(0);
     if (inputAxis0Dim <= 0) {
       return rewriter.notifyMatchFailure(
@@ -2110,9 +2277,6 @@ struct SplitAndSqueezesPattern
 
     TensorType inTy = reshapeOp.getInput().getType();
     TensorType outTy = reshapeOp.getResult().getType();
-    if (!inTy.hasRank() || !outTy.hasRank())
-      return false;
-
     // TODO(#13348) simplify all these once we have shape inference for SplitOp
     size_t inRank = inTy.getRank();
     if (inRank != outTy.getRank() + 1 || inRank <= squeezeAxis)
@@ -2138,8 +2302,6 @@ struct SplitAndSqueezesPattern
                              DeviceAwareRewriter &rewriter) const override {
     TensorValue input = op.getInput();
     TensorType inputTy = input.getType();
-    if (!inputTy.hasRank())
-      return rewriter.notifyMatchFailure(op, "unranked input");
     int64_t inputRank = inputTy.getRank();
 
     int64_t splitAxis = op.getAxisAttr().getInt();
@@ -2243,10 +2405,14 @@ void populateAlgebraicPatterns(mlir::RewritePatternSet &patterns,
 
   patterns.add<BroadcastReshapePattern>(context);
 
+  patterns.add<NarrowArgExtremumIndexPattern<ArgMaxOp>,
+               NarrowArgExtremumIndexPattern<ArgMinOp>>(context);
+
   patterns.add<ConvertBatchMatmulToMatmulPattern,
                ConvertBatchMatmulBatchSizeOneToMatmulPattern,
                ConvToMatmulPattern, MergeParallelMatmulPattern<MatmulOp>,
-               MergeParallelMatmulPattern<BatchMatmulOp>>(context);
+               MergeParallelMatmulPattern<BatchMatmulOp>,
+               MoveConcatBeforeTransposePattern>(context);
 
   patterns.add<FlattenNestedConcatPattern, GathersToSplitPattern,
                SplitAndSqueezesPattern, PadConvPattern>(context);

@@ -14,18 +14,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar, runtime_checkable
 
 from max.driver import Buffer, Device
 from max.graph import BufferType, TensorType, Value
 from max.nn.legacy.layer import Module
-from max.nn.outputs import ReturnHiddenStates
+from max.nn.outputs import TapSpec
 from max.pipelines.context import TextContext
 
 if TYPE_CHECKING:
-    from ..block_driver import BlockProposer
+    from ..block_driver import BlockProposer, SpecWatermark
     from ..config import SpeculativeConfig
     from ..driver import SequentialProposer
     from . import VerifyFn
@@ -68,19 +69,6 @@ def _default_batch_distributed_buffers(
     )
 
 
-def _default_export_contract(
-    speculative: SpeculativeConfig,
-    draft_config: Any,
-    target_config: Any,
-    kv_params: Any,
-    input_types: Sequence[TensorType | BufferType],
-    structured_output: bool,
-) -> None:
-    """Returns no engine contract."""
-    del speculative, draft_config, target_config, kv_params
-    del input_types, structured_output
-
-
 def _default_check(
     speculative: SpeculativeConfig, structured_output: bool
 ) -> None:
@@ -92,6 +80,12 @@ def _default_trailing_input_types(target_config: Any) -> list[TensorType]:
     """Returns no inputs past the canonical tail."""
     del target_config
     return []
+
+
+def _default_takes_vision_inputs(target_config: Any) -> bool:
+    """Preserves architecture-declared vision inputs by default."""
+    del target_config
+    return True
 
 
 def _default_trailing_input_tree(
@@ -244,6 +238,53 @@ class ReplayBatching(Protocol):
         ...
 
 
+@dataclass(frozen=True)
+class TracedSpecGraph:
+    """The module a fused ModuleV3 spec graph compiles from, as traced."""
+
+    module: Any
+    """The module to compile. It takes the fused module's named input tree
+    as its one argument, and returns the spec outputs by group."""
+    input_tree: Mapping[str, object]
+    """The graph's input types, in the fused module's named tree."""
+    step_limits: object | None = None
+    """The steps the graph runs, for an engine to schedule within, or
+    ``None`` when it runs any step."""
+    host_inputs: frozenset[int] = frozenset()
+    """The inputs the graph takes on the host, by leaf position."""
+    dim_names: Mapping[str, str] = field(default_factory=dict)
+    """The driver's dim each symbolic dim of the graph stands for, where the
+    trace renamed it. An export bounds the dim as that one."""
+
+
+@dataclass(frozen=True)
+class SpecGraphTrace:
+    """How a target traces the fused ModuleV3 spec graph itself.
+
+    For example, a static-shape backend traces it once per step shape, as
+    the branches of one shape dispatch.
+    """
+
+    context: Callable[[], AbstractContextManager[object]]
+    """Entered while the graph's inputs are declared, traced and compiled."""
+    trace: Callable[[Any, Mapping[str, object]], TracedSpecGraph]
+    """Takes the fused module and its named input tree, and returns the
+    module to compile in its place."""
+    tile_based_fusion: bool = False
+    """Whether the graph compiles under the tile-based programming model."""
+    k_major_matmul_weights: bool = True
+    """Whether fusion may store the graph's constant matmul weights as
+    ``[N, K]``."""
+
+
+def _default_graph_trace(
+    pipeline_config: Any, max_batch_size: int
+) -> SpecGraphTrace | None:
+    """Traces the graph once, over symbolic dims."""
+    del pipeline_config, max_batch_size
+    return None
+
+
 @dataclass(frozen=True, kw_only=True)
 class TargetAdapter:
     """How a spec-decode driver calls a target architecture's module.
@@ -257,7 +298,7 @@ class TargetAdapter:
     """The KV leaf a driver dispatches the target over; ``""`` for a target
     with one leaf."""
 
-    verify: Callable[[Module, Any, ReturnHiddenStates, Any], VerifyFn]
+    verify: Callable[[Module, Any, TapSpec, Any], VerifyFn]
     """Returns how a built target module verifies under a driver."""
 
     ep_input_tree: Callable[[Any], object | None] = _default_ep_input_tree
@@ -296,11 +337,6 @@ class TargetAdapter:
     """Returns the per-device context lengths and the expert-parallel
     buffers the target's batch processor prepared."""
 
-    export_contract: Callable[..., Mapping[str, object] | None] = (
-        _default_export_contract
-    )
-    """Returns the record an engine checks the export's inputs against."""
-
     check: Callable[[SpeculativeConfig, bool], None] = _default_check
     """Raises if the target can't verify under the speculative config."""
 
@@ -308,9 +344,19 @@ class TargetAdapter:
     """Whether a reasoning model's drafts may be accepted under the relaxed
     in-thinking rule, which adds the ``in_thinking_phase`` input."""
 
+    fold_index_glue: bool = False
+    """Whether the accept path answers its per-step index glue in one
+    launch, the folded ops a target opts into; the default keeps the
+    whole-tensor op chains."""
+
     prepares_every_batch: bool = False
     """Whether the target's own batch processor prepares every batch of the
     pairing, as it does a distributed one."""
+
+    host_token_domain: bool = False
+    """Whether the fused graph takes its tokens, drafts and sampling
+    parameters on the host, for a target whose backend has no kernels for
+    the token bookkeeping between the verify and the draft."""
 
     verify_commits_long_rows: bool = False
     """Whether the target's verify commits a row longer than one token and
@@ -327,12 +373,45 @@ class TargetAdapter:
     """Whether an engine replays a cached prompt row's boundary token
     for the draft head."""
 
+    per_row_verify_methods: frozenset[str] = frozenset()
+    """The speculative methods whose verify path wires per-row prefix
+    selection into the graph; an export may ask for per-row verify only
+    under one of them."""
+
+    merged_rows_marker_methods: frozenset[str] = frozenset()
+    """The speculative methods whose per-row block verify needs the
+    ``merged_rows`` host-marker input, which pins ``merged_seq_len`` for
+    the block driver's width read: the DSV4.1 ``image_token_mask``
+    pattern, for a route that does not already carry a pin. A route that
+    already pins the dim, as DSV4.1's own does, must not opt in: its
+    engine contract validates the input list strictly, and a second pin
+    would fail it. The driver declares the marker only under one of
+    these methods and per-row verify together."""
+
+    per_row_verify_layout_error: (
+        (Callable[[int, bool, int, int], str | None]) | None
+    ) = None
+    """Returns why an export layout cannot serve the per-row verify its
+    method wires, or ``None`` when it can. The arguments are the export's
+    data-parallel degree, HiSparse flag, decode-context-parallel degree
+    and device count. ``None`` (unset) serves every layout the method
+    does, the behavior of every adapter that has not checked layouts
+    apart."""
+
+    head_score_methods: frozenset[str] = frozenset()
+    """The speculative methods whose drafter wires a checkpoint confidence
+    head into its graph; an export may ask for the ``head`` score source
+    only under one of them."""
+
     signal_buffer_index: int | None = None
     """Where a ModuleV3 target's fused graph takes its signal buffers, on
     every device count, for an engine that binds them there. It counts the
     inputs of an undistributed, text-only signature; the distributed inputs
     and the image rows come ahead of it. ``None`` takes them after every
     other input, and none on one device."""
+
+    takes_vision_inputs: Callable[[Any], bool] = _default_takes_vision_inputs
+    """Whether the deployment takes the architecture's cached vision inputs."""
 
     trailing_input_types: Callable[[Any], Sequence[TensorType | BufferType]] = (
         _default_trailing_input_types
@@ -407,5 +486,55 @@ class TargetAdapter:
     :data:`STAGE_BOUNDARY`, and the draft reads only what the last stage
     holds."""
 
+    graph_trace: Callable[[Any, int], SpecGraphTrace | None] = (
+        _default_graph_trace
+    )
+    """Returns how the target traces the fused ModuleV3 graph, given the
+    pipeline config and the largest batch, or ``None`` for one trace over
+    symbolic dims."""
+
+    watermark: SpecWatermark | None = None
+    """The text watermark a ``speculative.watermark`` export builds into the
+    target's block draft, or ``None`` for a target that provides none."""
+
     by_method: Mapping[str, TargetAdapter] = field(default_factory=dict)
-    """The adapter to use under a speculative method, where it differs."""
+    """The adapter to use under a speculative method, where it differs.
+
+    A field is read from here only where its accessor resolves the
+    adapter under the method, through ``_adapter(target_arch, method)``.
+    Every other field comes from the trunk adapter, even where its
+    accessor takes the method."""
+    served_spec_methods: frozenset[str] = frozenset()
+    """The speculative methods this target serves. Read by a target's
+    own config when it sizes caches or refuses a method, so the answer
+    comes from the adapter the registry holds, not a second list."""
+
+
+_AdapterT = TypeVar("_AdapterT")
+
+
+class LazyByMethod(Mapping[str, _AdapterT]):
+    """One method's adapter, loaded on first lookup.
+
+    A model registers the class with a loader that imports its own
+    method adapter, which imports the registering module back, so the
+    import waits for a pairing to ask for the method.
+    """
+
+    def __init__(self, method: str, load: Callable[[], _AdapterT]) -> None:
+        self._method = method
+        self._load = load
+        self._adapter: _AdapterT | None = None
+
+    def __getitem__(self, key: str) -> _AdapterT:
+        if key != self._method:
+            raise KeyError(key)
+        if self._adapter is None:
+            self._adapter = self._load()
+        return self._adapter
+
+    def __iter__(self) -> Iterator[str]:
+        yield self._method
+
+    def __len__(self) -> int:
+        return 1

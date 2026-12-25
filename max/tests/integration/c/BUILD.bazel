@@ -179,6 +179,31 @@ modular_cc_test(
     dynamic_deps = ["//max/lib/max_license:max"],
     deps = [
         ":Utils",
+        "//MLRT:Driver/CAPIHeaders",
+        "//max:CAPI.headers",
+        "//max/lib/max_license:max.static",
+    ],
+)
+
+modular_cc_test(
+    name = "ThreadBusyWaitEnvTest",
+    srcs = ["ThreadBusyWaitEnvTest.cpp"],
+    dynamic_deps = [
+        "@llvm-project//llvm:LLVM",
+        "//AsyncRT:RuntimeGlobals",
+        "//GraphCompiler:MGPRT",
+        "//MLRT:Driver/Compilation",
+        "//MLRT:Driver/DeviceContext",
+        "//MLRT:Driver/Runtime",
+        "//Mojo:CompilerRT",
+        "//Support:Globals",
+        "//bazel/internal:MLIR",
+        "//max/lib/max_license:max",
+    ],
+    env = {"MODULAR_THREAD_BUSY_WAIT_US": "777"},
+    deps = [
+        ":Utils",
+        "//AsyncRT:Runtime",
         "//max:CAPI.headers",
     ],
 )
@@ -226,7 +251,9 @@ modular_cc_test(
     tags = ["gpu"],
     deps = [
         ":Utils",
+        "//MLRT:Driver/CAPIHeaders",
         "//max:CAPI.headers",
+        "//max/lib/max_license:max.static",
     ],
 )
 

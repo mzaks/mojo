@@ -36,9 +36,10 @@ def red_elif(i: Int, n: Int) -> Int requires 0 <= i requires i < n:
 
 
 @no_inline
-def distance(a: Int, b: Int) -> Int requires 0 <= a requires 0 <= b ensures (
-    result >= 0
-):
+def distance(a: Int, b: Int) -> Int
+    requires 0 <= a
+    requires 0 <= b
+    ensures result >= 0:
     return a - b if a > b else b - a
 
 

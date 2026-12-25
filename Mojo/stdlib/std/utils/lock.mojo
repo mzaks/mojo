@@ -19,7 +19,7 @@ shared resources in multi-threaded code.
 """
 
 from std.atomic import Atomic, Ordering
-from std.ffi import external_call
+from std.ffi import external_call, c_size_t
 
 # ===-----------------------------------------------------------------------===#
 # SpinWaiter
@@ -29,27 +29,31 @@ from std.ffi import external_call
 struct SpinWaiter(Defaultable):
     """A proxy for the C++ runtime's SpinWaiter type."""
 
-    var storage: OpaquePointer[MutUntrackedOrigin]
-    """Pointer to the underlying SpinWaiter instance."""
+    var storage: c_size_t
+    """Underlying SpinWaiter instance.
+
+    This memory must be sized and aligned to accommodate a
+    C++ SpinWaiter<true> class instance.
+    """
 
     def __init__(out self):
         """Initializes a SpinWaiter instance."""
-        self.storage = external_call[
-            "KGEN_CompilerRT_AsyncRT_InitializeSpinWaiter",
-            OpaquePointer[MutUntrackedOrigin],
-        ]()
+        self.storage = 0
+        external_call["KGEN_CompilerRT_AsyncRT_InitializeSpinWaiter", NoneType](
+            Pointer(to=self.storage)
+        )
 
     def __deinit__(deinit self):
         """Destroys the SpinWaiter instance."""
         external_call["KGEN_CompilerRT_AsyncRT_DestroySpinWaiter", NoneType](
-            self.storage
+            Pointer(to=self.storage)
         )
 
-    def wait(self):
+    def wait(mut self):
         """Blocks the current task for a duration determined by the underlying
         policy."""
         external_call["KGEN_CompilerRT_AsyncRT_SpinWaiter_Wait", NoneType](
-            self.storage
+            Pointer(to=self.storage)
         )
 
 
@@ -57,7 +61,7 @@ struct BlockingSpinLock(Defaultable):
     """A basic locking implementation that uses an integer to represent the
     owner of the lock."""
 
-    comptime UNLOCKED: Int64 = -1
+    comptime unlocked: Int64 = -1
     """Non-zero means locked, -1 means unlocked."""
 
     var counter: Atomic[Int64]
@@ -66,7 +70,7 @@ struct BlockingSpinLock(Defaultable):
     def __init__(out self):
         """Default constructor."""
 
-        self.counter = Atomic[Int64](Self.UNLOCKED)
+        self.counter = Atomic[Int64](Self.unlocked)
 
     def lock(mut self, owner: Int):
         """Acquires the lock.
@@ -75,14 +79,14 @@ struct BlockingSpinLock(Defaultable):
             owner: The lock's owner (usually an address).
         """
 
-        var expected = Int64(Self.UNLOCKED)
+        var expected = Int64(Self.unlocked)
         var waiter = SpinWaiter()
         while not self.counter.compare_exchange[
-            success_ordering=.ACQUIRE, failure_ordering=.RELAXED
+            success_ordering=.acquire, failure_ordering=.relaxed
         ](expected, Int64(owner)):
             # this should be yield
             waiter.wait()
-            expected = Self.UNLOCKED
+            expected = Self.unlocked
 
     def unlock(mut self, owner: Int) -> Bool:
         """Releases the lock.
@@ -97,10 +101,10 @@ struct BlockingSpinLock(Defaultable):
         # we don't care about anything except the value of the counter here
         # and any modifications to shared data in the case we're not locked
         # are UB data races by (almost) definition.
-        if self.counter.load[ordering=Ordering.RELAXED]() != Int64(owner):
+        if self.counter.load[ordering=.relaxed]() != Int64(owner):
             # No one else can modify other than owner
             return False
-        self.counter.store[ordering=.RELEASE](Self.UNLOCKED)
+        self.counter.store[ordering=.release](Self.unlocked)
         return True
 
 
@@ -136,14 +140,14 @@ struct BlockingScopedLock[origin: MutOrigin, //]:
 
     @inline(.never)
     def __enter__(mut self):
-        """Acquire the lock on entry.
+        """Acquires the lock on entry.
         This is done by setting the owner of the lock to own address."""
         var address = Pointer(to=self)
         self.lock[].lock(Int(address))
 
     @inline(.never)
     def __exit__(mut self):
-        """Release the lock on exit.
-        Reset the address on the underlying lock."""
+        """Releases the lock on exit.
+        Resets the address on the underlying lock."""
         var address = Pointer(to=self)
         _ = self.lock[].unlock(Int(address))

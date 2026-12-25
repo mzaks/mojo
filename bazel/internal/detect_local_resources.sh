@@ -13,18 +13,47 @@
 ##===----------------------------------------------------------------------===##
 
 # Detects number and memory amounts of local GPUs.
-# Outputs relevant bazelrc lines.
+# Outputs relevant bazelrc lines, stamped with the host fingerprint unless a
+# probe failed.
+# With --fingerprint, prints only the fingerprint.
 
 set -euo pipefail
+
+# Changes only across a reboot or a container restart. Containers on one node
+# share the kernel's boot_id, hence PID 1's start time as well.
+host_fingerprint() {
+    if [[ "$(uname)" == "Linux" ]]; then
+        local boot_id pid1_start
+        boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)
+        # Field 22, counted from after the comm field, which may contain spaces.
+        pid1_start=$(sed 's/.*) //' /proc/1/stat 2>/dev/null | awk '{print $20}')
+        echo "${boot_id}-${pid1_start:-unknown}"
+    else
+        sysctl -n kern.boottime | sed -E 's/^\{ sec = ([0-9]+).*/\1/'
+    fi
+}
+
+if [[ "${1:-}" == "--fingerprint" ]]; then
+    host_fingerprint
+    exit 0
+fi
+
+# A failed probe may be transient (driver still loading, device permissions
+# not yet granted). Its fallback has no fingerprint stamp, so the bazel
+# wrappers do not cache it and probe again on the next run.
+probe_failed() {
+    echo "warning: GPU probe failed, assuming no local GPUs for this run: $1" >&2
+    echo "# local-resources: probe failed, not cached"
+    echo "build --local_resources=gpu-memory=0"
+    exit 0
+}
 
 if [[ "$(uname)" == "Linux" ]]; then
     if command -v nvidia-smi > /dev/null; then
         # One line per GPU, in MiB. GPU-less images can still ship nvidia-smi,
         # which then fails to reach the driver.
         if ! output=$(nvidia-smi --query-gpu=memory.total --format=noheader,nounits); then
-            echo "warning: nvidia-smi failed, assuming no local GPUs: $output" >&2
-            echo "build --local_resources=gpu-memory=0"
-            exit 0
+            probe_failed "nvidia-smi: $output"
         fi
         # We assume all GPUs are the same, so just grab the first
         mem_mib="$(echo "$output" | head -n 1)"
@@ -47,7 +76,11 @@ if [[ "$(uname)" == "Linux" ]]; then
             echo "error: jq not found, necessary for gpu memory detection with amd-smi. please install jq." >&2
             exit 1
         fi
-        output=$(amd-smi static --vram --json)
+        # As with nvidia-smi, GPU-less images can ship amd-smi without the
+        # amdgpu driver loaded.
+        if ! output=$(amd-smi static --vram --json 2>/dev/null); then
+            probe_failed "'amd-smi static --vram' exited non-zero"
+        fi
         # For simplicity, we're assuming that this is output in MB
         unit=$(echo "$output" | jq -r '.gpu_data[0].vram.size.unit')
         if [[ "$unit" != "MB" ]]; then
@@ -66,6 +99,7 @@ if [[ "$(uname)" == "Linux" ]]; then
         exit 1
     else
         # No GPUs
+        echo "# host-fingerprint: $(host_fingerprint)"
         echo "build --local_resources=gpu-memory=0"
         exit 0
     fi
@@ -80,6 +114,7 @@ else # We assume Mac is the only other case
     gpu_count=1
 fi
 
+echo "# host-fingerprint: $(host_fingerprint)"
 echo "build --local_resources=gpu-memory=$mem_gib"
 # At this point, we assume we have at least 1 GPU
 echo "build --local_resources=gpu-1=1"

@@ -154,6 +154,7 @@ comptime OStoreT[depth: Int] = RaggedTMA3DTile[
 # GPU kernel: inject known O_p into TMEM, run the two-level combine + TMA egress.
 # ---------------------------------------------------------------------------
 @__llvm_arg_metadata(o_store, `nvvm.grid_constant`)
+@__allow_legacy_any_origin_fields
 def combine_kernel[
     depth: Int,
 ](
@@ -184,7 +185,7 @@ def combine_kernel[
     # ---- Dynamic SMEM carve ----
     # [stage0 | stage1 | maxsum0 | maxsum1 | l2_stage | l2_maxsum | pad | o_smem | meta]
     var smem_base = external_memory[
-        UInt8, address_space=.SHARED, alignment=1024
+        UInt8, address_space=.shared, alignment=1024
     ]()
     var f32_base = smem_base.unsafe_bitcast[Scalar[ACC_TYPE]]()
     var stage0 = f32_base
@@ -209,17 +210,15 @@ def combine_kernel[
         tcgen05_alloc[1](ptr_tmem_addr, MAX_TMEM_COLS)
     barrier()
 
-    var tmem_addr = ptr_tmem_addr[0]
+    var tmem_addr = ptr_tmem_addr[]
     # WG0 O band at [128, 128+depth); WG1 at [128+depth, 128+2*depth) (mirror
     # TMEM_O0 / TMEM_O1 = TMEM_O0 + padded_ov_depth).
     var c_tmem = tmem_addr + C_TMEM_OFFSET_0 + UInt32(wg * depth)
 
     # ---- (A) inject known O_p into this WG's C-TMEM band (shared base per WG) ----
     for t in range(num_d_tiles):
-        var o_frag = Array[_, DEPTH_TILE](
-            fill_with=lambda (j: Int) -> Scalar[ACC_TYPE]: O_in[
-                p * ROWS + row, t * DEPTH_TILE + j
-            ]
+        var o_frag = Array[Scalar[ACC_TYPE], DEPTH_TILE](
+            fill_with=lambda j: O_in[p * ROWS + row, t * DEPTH_TILE + j]
         )
         tcgen05_st[datapaths=32, bits=32, repeat=DEPTH_TILE, pack=False](
             c_tmem + UInt32(t) * UInt32(DEPTH_TILE), o_frag

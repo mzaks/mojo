@@ -71,9 +71,9 @@ def host_cast_k_fp8_to_bf16[
             for h in range(kv_num_heads):
                 var base = b_off + (i * kv_num_heads + h) * depth
                 for j in range(depth):
-                    k_bf16[unsafe_offset=base + j] = k_fp8[
-                        unsafe_offset=base + j
-                    ].cast[k_bf16_t]()
+                    k_bf16.unsafe_offset(base + j)[] = k_fp8.unsafe_offset(
+                        base + j
+                    )[].cast[k_bf16_t]()
 
 
 def is_benchmark() -> Bool:
@@ -176,6 +176,7 @@ def test[
     var scalar_args_buf_tt = mla_args.gpu_tile_tensor()
 
     @inline(.always)
+    @__allow_legacy_any_origin_fields
     def kernel_launch(
         ctx: DeviceContext[ctx.target],
     ) raises {var q_tt, var k_tt, var out_tt, var scalar_args_buf_tt, imm}:

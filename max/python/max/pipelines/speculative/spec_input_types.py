@@ -40,11 +40,13 @@ from max.nn.legacy.graph_groups import (
     BatchContext,
     DecoderGraphInputs,
     DecoderGraphScratch,
+    HiSparseTables,
     SpecDecode,
     SpecDecodeOutputs,
     TokenBitmask,
     TPSignals,
     VisionMerge,
+    Watermark,
 )
 from max.tensor import Tensor
 from typing_extensions import TypeVar
@@ -85,6 +87,12 @@ class SpecDecodeInputTypeSpec:
     """Declare signal-buffer inputs even when not distributed, for targets
     whose layers unconditionally use collectives (e.g. Gemma4's
     VocabParallelEmbedding on a single device). Implied by ``distributed``."""
+    host_token_domain: bool = False
+    """Declare ``tokens``, ``draft_tokens`` and the per-row sampling
+    parameters on the host rather than on the first device, for a target
+    whose backend has no kernels for the token bookkeeping between the
+    verify and the draft. Set from the target's adapter."""
+    # TODO(MXSERV-1144): Remove once the token bookkeeping runs on the device.
     include_skippable_draft: bool = False
     """Declare the ``draft_slot_ids`` / ``draft_block_offsets`` inputs, which
     let a step run its drafter over a runtime-chosen number of rows. The count
@@ -99,6 +107,24 @@ class SpecDecodeInputTypeSpec:
     sequential driver skips on one device, tensor-parallel or data-parallel,
     and the block driver on one device, for argmax and sampled proposals
     alike. A sampled step pads the skipped rows' distributions with zeros."""
+    include_per_row_verify: bool = False
+    """Declare the ``draft_scores`` and ``draft_score_coeffs`` inputs, which
+    a per-row verify chooses each row's verified prefix from. Set by the
+    driver from ``SpeculativeConfig.per_row_verify``, never by an
+    architecture. Requires ``num_draft_positions``."""
+    num_draft_positions: int | None = None
+    """Static draft count ``K``, required by ``include_per_row_verify``."""
+    include_merged_rows_marker: bool = False
+    """Declare the ``merged_rows`` host-marker input, a zeroed ``uint8``
+    tensor of shape ``["merged_seq_len"]`` whose extent pins the merged
+    extent the block driver's per-row width read host-reads. Without a pin
+    the read closes a dependency cycle: the prefix merge consumes the packed
+    count a shape read computes from the merge's own output extent. The
+    DSV4.1 ``image_token_mask`` pattern, which that route already carries;
+    set by the driver from the target adapter's opt-in under
+    ``per_row_verify``, never by an architecture. The marker's bytes are
+    never read: its extent carries the step's chosen verify width, so the
+    adaptive width schedule flows through it."""
     trace_owns_signal_buffers: bool = False
     """Declare no signal-buffer inputs, whatever the flags above say.
 
@@ -150,6 +176,12 @@ class SpecDecodeInputTypeSpec:
     group, which counts the drafts the step verifies, in place of the
     page-aligned ``int32`` ``length``. For a target whose sparse-attention
     prefill plan sizes its buffers from it, such as MiniMax-M3."""
+    draft_query_len: int = 1
+    """Query rows per request in a draft forward, unused block slots
+    included."""
+    watermark: Watermark[TensorType | BufferType] | None = None
+    """The ``watermark`` group the graph declares, from the driver's
+    watermark; ``None`` for a graph without one."""
 
 
 def draft_probs_rows_name(replica: int) -> str:
@@ -234,9 +266,22 @@ class SpecDecodeGraphInputs(Generic[_T, _B, _V]):
     """The draft forward's ragged row offsets: ``[0, K, 2K, ...]`` to draft,
     all zeros to skip. ``None`` unless the spec set
     ``include_skippable_draft``."""
+    draft_scores: _T | None = None
+    """The previous step's per-draft scores, which a per-row verify chooses
+    each row's verified prefix from. ``None`` unless the spec set
+    ``include_per_row_verify``."""
+    draft_score_coeffs: _T | None = None
+    """The host-fitted calibrator coefficients over the draft positions.
+    ``None`` unless the spec set ``include_per_row_verify``."""
+    merged_rows: _V | None = None
+    """The host-marker leaf whose extent pins ``merged_seq_len`` for the
+    block driver's per-row width read. ``None`` unless the spec set
+    ``include_merged_rows_marker``. Its bytes are never read."""
     pinned_bitmask: _T | None = None
-    wait_payload: _B | None = None
+    wait_payload: _T | None = None
     device_bitmask_scratch: _B | None = None
+    watermark: Watermark[_V] | None = None
+    """The watermark's inputs, ``None`` unless the spec declared them."""
 
     vision_embeddings: list[_T] = field(default_factory=list)
     vision_scatter_indices: list[_T] = field(default_factory=list)
@@ -329,15 +374,32 @@ def declared_spec_decode_inputs(
             canonical tail.
 
     Raises:
-        ValueError: If ``spec`` samples its drafts with no ``vocab_size``.
+        ValueError: If ``spec`` declares inputs whose static size it
+            lacks: sampled drafts with no ``vocab_size``, or
+            ``include_per_row_verify`` with no ``num_draft_positions``.
     """
     devices = spec.devices
     device = devices[0]
     cpu = DeviceRef.CPU()
+    token_device = cpu if spec.host_token_domain else device
 
     def per_row(dtype: DType) -> TensorType:
-        return TensorType(dtype, shape=["batch_size"], device=device)
+        return TensorType(dtype, shape=["batch_size"], device=token_device)
 
+    draft_scores: TensorType | None = None
+    draft_score_coeffs: TensorType | None = None
+    if spec.include_per_row_verify:
+        if spec.num_draft_positions is None:
+            raise ValueError(
+                "num_draft_positions is required when"
+                " include_per_row_verify is set"
+            )
+        draft_scores = TensorType(
+            DType.float32, ["batch_size", spec.num_draft_positions], device
+        )
+        draft_score_coeffs = TensorType(
+            DType.float32, [spec.num_draft_positions + 1], device
+        )
     draft_probs_full: TensorType | None = None
     draft_probs_replicas: list[TensorType] | None = None
     if spec.enable_sampled_draft_proposal:
@@ -408,7 +470,9 @@ def declared_spec_decode_inputs(
     )
 
     return SpecDecodeGraphInputs(
-        tokens=TensorType(DType.int64, shape=["total_seq_len"], device=device),
+        tokens=TensorType(
+            DType.int64, shape=["total_seq_len"], device=token_device
+        ),
         input_row_offsets=TensorType(
             DType.uint32, shape=["input_row_offsets_len"], device=device
         ),
@@ -417,7 +481,7 @@ def declared_spec_decode_inputs(
         ),
         kv_tree=kv_params.get_symbolic_inputs(),
         draft_tokens=TensorType(
-            DType.int64, ["batch_size", "num_steps"], device=device
+            DType.int64, ["batch_size", "num_steps"], device=token_device
         ),
         seed=per_row(DType.uint64),
         temperature=per_row(DType.float32),
@@ -456,13 +520,21 @@ def declared_spec_decode_inputs(
             if skippable
             else None
         ),
+        draft_scores=draft_scores,
+        draft_score_coeffs=draft_score_coeffs,
+        watermark=spec.watermark,
+        merged_rows=(
+            TensorType(DType.uint8, shape=["merged_seq_len"], device=device)
+            if spec.include_merged_rows_marker
+            else None
+        ),
         pinned_bitmask=(
             TensorType(DType.int32, shape=bitmask, device=cpu)
             if structured
             else None
         ),
         wait_payload=(
-            BufferType(DType.int64, shape=[2], device=cpu)
+            TensorType(DType.int64, shape=[2], device=cpu)
             if structured
             else None
         ),
@@ -516,6 +588,10 @@ class _SpecDecodeTail(Protocol):
     @property
     def draft_block_offsets(self) -> object: ...
     @property
+    def draft_scores(self) -> object: ...
+    @property
+    def draft_score_coeffs(self) -> object: ...
+    @property
     def pinned_bitmask(self) -> object: ...
     @property
     def wait_payload(self) -> object: ...
@@ -529,10 +605,11 @@ def spec_decode_tail_groups(
     """Groups the canonical tail every unified spec-decode graph ends with.
 
     The ``spec`` group holds the drafts, the distributions they were sampled
-    from, each row's sampling inputs, the thinking-phase flags and the draft
-    row inputs; the ``bitmask`` group follows it. A pipeline sets the
-    distributions and the draft row inputs exactly when its graph declares
-    them, so their presence in ``inputs`` stands for the signature's flags.
+    from, each row's sampling inputs, the thinking-phase flags, the draft
+    row inputs and the per-row verify inputs; the ``bitmask`` group follows
+    it. A pipeline sets the distributions, the draft row inputs and the
+    per-row verify inputs exactly when its graph declares them, so their
+    presence in ``inputs`` stands for the signature's flags.
 
     Args:
         inputs: The declared types, the graph's values or a step's buffers,
@@ -580,6 +657,11 @@ def spec_decode_tail_groups(
         tail["draft_block_offsets"] = required(
             "draft_block_offsets", inputs.draft_block_offsets
         )
+    if inputs.draft_scores is not None:
+        tail["draft_scores"] = inputs.draft_scores
+        tail["draft_score_coeffs"] = required(
+            "draft_score_coeffs", inputs.draft_score_coeffs
+        )
     groups: list[SpecDecode[object] | TokenBitmask[object]] = [tail]
     if bitmask:
         groups.append(
@@ -620,9 +702,10 @@ def spec_decode_input_tree(
     inputs by its structure, and a pipeline packs a step's buffers as its
     leaves. The groups are [scratch], tokens, [vision], input_row_offsets,
     [host_input_row_offsets], return_n_logits, [data_parallel_splits],
-    [signals], kv, [batch_context_lengths, ep], spec, [bitmask], [ep] and
-    [trailing], a bracketed group gated by ``spec`` or, for ``scratch``,
-    by a model that declares workspace buffers. The expert-parallel inputs
+    [signals], kv, [batch_context_lengths, ep], spec, [bitmask],
+    [watermark], [batch_context_merged_rows], [ep] and [trailing], a
+    bracketed group gated by ``spec`` or, for ``scratch``, by a model that
+    declares workspace buffers. The expert-parallel inputs
     sit beside the distributed group, beside the KV tree when the spec sets
     ``ep_tail``, or after the tail for a target whose attention isn't
     data-parallel. ``inputs.leading`` stays outside the tree, ahead of it.
@@ -677,7 +760,7 @@ def spec_decode_input_tree(
         # rather than after the tail.
         named["ep"] = _laid_out(ep, inputs.ep_inputs)
     if inputs.hisparse:
-        named["hisparse"] = tuple(inputs.hisparse)
+        named["hisparse"] = HiSparseTables.of(inputs.hisparse)
     tail, *bitmask = spec_decode_tail_groups(
         inputs,
         thinking=spec.include_in_thinking_phase,
@@ -686,12 +769,29 @@ def spec_decode_input_tree(
     named["spec"] = tail
     if bitmask:
         named["bitmask"] = bitmask[0]
+    if spec.watermark is not None:
+        if inputs.watermark is None:
+            raise ValueError(
+                "the spec-decode signature takes a watermark, which these"
+                " inputs lack"
+            )
+        named["watermark"] = inputs.watermark
+    if spec.include_merged_rows_marker:
+        # The graph reads only the marker's extent, not its bytes.
+        named["batch_context_merged_rows"] = BatchContext(
+            merged_rows=inputs.merged_rows
+        )
     if not spec.distributed and inputs.ep_inputs and not spec.ep_tail:
         named["ep"] = _laid_out(ep, inputs.ep_inputs)
     if inputs.trailing:
         if trailing is None:
             named["trailing"] = tuple(inputs.trailing)
         else:
+            collisions = set(named).intersection(trailing)
+            if collisions:
+                raise ValueError(
+                    f"trailing input groups overwrite canonical groups: {sorted(collisions)}"
+                )
             named.update(_laid_out(trailing, inputs.trailing))
     return named
 
@@ -804,8 +904,16 @@ def decode_spec_decode_input_values(
         in_thinking_phase=_tensor(tail.get("in_thinking_phase")),
         draft_slot_ids=_tensor(tail.get("draft_slot_ids")),
         draft_block_offsets=_tensor(tail.get("draft_block_offsets")),
+        draft_scores=_tensor(tail.get("draft_scores")),
+        draft_score_coeffs=_tensor(tail.get("draft_score_coeffs")),
+        merged_rows=(
+            named["batch_context_merged_rows"]["merged_rows"]
+            if "batch_context_merged_rows" in named
+            else None
+        ),
         pinned_bitmask=(bitmask["pinned_bitmask"].tensor if bitmask else None),
-        wait_payload=bitmask["wait_payload"].buffer if bitmask else None,
+        watermark=named.get("watermark"),
+        wait_payload=bitmask["wait_payload"].tensor if bitmask else None,
         device_bitmask_scratch=(
             bitmask["device_bitmask_scratch"].buffer if bitmask else None
         ),
@@ -840,6 +948,10 @@ def decode_spec_decode_input_values(
 
 def spec_decode_outputs(
     outputs: Sequence[_T],
+    *,
+    scores: bool = False,
+    verify_lengths: bool = False,
+    watermark_states: int = 0,
 ) -> OrderedDict[str, SpecDecodeOutputs[_T]]:
     """Names a spec-decode driver's outputs, as a decoder names its groups.
 
@@ -847,21 +959,35 @@ def spec_decode_outputs(
         outputs: ``(num_accepted, next_tokens, next_draft_tokens)``, then
             under a sampled draft proposal the draft's distributions, one
             per data-parallel replica when it holds them per replica.
+        scores: The fourth output is the drafts' per-position head-free
+            scores, not distributions.
+        verify_lengths: The last output before the distributions is each
+            row's verified draft count, from a per-row verify.
+        watermark_states: How many outputs at the end are a watermark's
+            state for the next step, one per replica that verifies.
 
     Returns:
         The outputs in one ``spec`` group, in the same order.
     """
     num_accepted, next_tokens, next_draft_tokens = outputs[:3]
-    probs = outputs[3:]
+    extra = outputs[3 : len(outputs) - watermark_states]
     named: SpecDecodeOutputs[_T] = SpecDecodeOutputs(
         num_accepted=num_accepted,
         next_tokens=next_tokens,
         next_draft_tokens=next_draft_tokens,
     )
-    if probs:
+    if scores:
+        named["next_draft_scores"] = extra[0]
+        extra = extra[1:]
+    if verify_lengths:
+        named["verify_lengths"] = extra[0]
+        extra = extra[1:]
+    if extra:
         named["next_draft_probs"] = (
-            probs[0] if len(probs) == 1 else tuple(probs)
+            extra[0] if len(extra) == 1 else tuple(extra)
         )
+    if watermark_states:
+        named["next_watermark_state"] = tuple(outputs[-watermark_states:])
     return OrderedDict(spec=named)
 
 
@@ -1032,10 +1158,16 @@ class SpecDecodeGraphSignature:
         )
         # The driver declares the draft row inputs from the config, so it
         # takes them back here rather than having every model forward them.
+        # The per-row verify inputs follow the same rule.
         self._decoded_draft_rows = (
             decoded.draft_slot_ids,
             decoded.draft_block_offsets,
         )
+        self._decoded_per_row_verify = (
+            decoded.draft_scores,
+            decoded.draft_score_coeffs,
+        )
+        self._decoded_watermark = decoded.watermark
         return as_tensors(decoded) if takes_tensors else decoded
 
     def input_tree(
@@ -1059,12 +1191,10 @@ class SpecDecodeGraphSignature:
         Returns:
             The named inputs, or ``None`` for a signature with inputs no
             group names: trailing or expert-parallel ones without their
-            tree, and HiSparse ones.
+            tree.
         """
-        if (
-            (self.has_trailing_inputs and trailing is None)
-            or (self.ep_input_types() and ep is None)
-            or self.hisparse_input_types()
+        if (self.has_trailing_inputs and trailing is None) or (
+            self.ep_input_types() and ep is None
         ):
             return None
         declared = declared_spec_decode_inputs(
@@ -1085,14 +1215,39 @@ class SpecDecodeGraphSignature:
         draft_block_offsets: TensorValue | None,
     ) -> tuple[TensorValue | None, TensorValue | None]:
         """The draft row inputs: the caller's, else the decoded graph's."""
-        if draft_slot_ids is not None or not (
-            self.input_spec.include_skippable_draft
-        ):
-            return draft_slot_ids, draft_block_offsets
-        decoded = getattr(self, "_decoded_draft_rows", None)
+        return self._caller_or_decoded(
+            (draft_slot_ids, draft_block_offsets),
+            self.input_spec.include_skippable_draft,
+            getattr(self, "_decoded_draft_rows", None),
+            "draft row",
+        )
+
+    def _per_row_verify(
+        self,
+        draft_scores: TensorValue | None,
+        draft_score_coeffs: TensorValue | None,
+    ) -> tuple[TensorValue | None, TensorValue | None]:
+        """The per-row verify inputs: the caller's, else the decoded graph's."""
+        return self._caller_or_decoded(
+            (draft_scores, draft_score_coeffs),
+            self.input_spec.include_per_row_verify,
+            getattr(self, "_decoded_per_row_verify", None),
+            "per-row verify",
+        )
+
+    def _caller_or_decoded(
+        self,
+        given: tuple[TensorValue | None, TensorValue | None],
+        declared: bool,
+        decoded: tuple[TensorValue | None, TensorValue | None] | None,
+        noun: str,
+    ) -> tuple[TensorValue | None, TensorValue | None]:
+        """Returns the caller's input pair, else the decoded graph's."""
+        if given[0] is not None or not declared:
+            return given
         if decoded is None:
             raise ValueError(
-                f"{type(self).__name__} declares the draft row inputs, so"
+                f"{type(self).__name__} declares the {noun} inputs, so"
                 " build its graph through decode_inputs() or pass them"
             )
         return decoded

@@ -40,10 +40,11 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from max import tree
 from max.driver import Buffer, Device
 from max.graph import BufferType, SymbolicDim, TensorType
 from max.nn.legacy.graph_groups import GraphGroup
-from max.nn.outputs import ReturnHiddenStates, ReturnLogits
+from max.nn.outputs import TapSpec
 from max.pipelines.context import TextContext
 from max.pipelines.modeling.types import RequestID
 
@@ -76,8 +77,12 @@ class RequestStateStore(ABC):
     """
 
     @abstractmethod
-    def input_types(self) -> tuple[TensorType | BufferType, ...]:
-        """Returns the graph inputs the state adds, in graph order."""
+    def input_types(self) -> tuple[tree.Tree[TensorType | BufferType], ...]:
+        """Returns the graph inputs the state adds, in graph order.
+
+        Entries may be kinded groups, which retain their names in an artifact;
+        :meth:`prepare` returns the same tree with buffers at its leaves.
+        """
 
     def max_dims(self) -> Mapping[str, int]:
         """Returns the largest size of each symbolic dim of the state inputs.
@@ -91,7 +96,9 @@ class RequestStateStore(ABC):
         return {}
 
     @abstractmethod
-    def prepare(self, batch: Sequence[TextContext]) -> tuple[Buffer, ...]:
+    def prepare(
+        self, batch: Sequence[TextContext]
+    ) -> tuple[tree.Tree[Buffer], ...]:
         """Returns the step's state inputs for a batch.
 
         Gives each request it hasn't seen a fresh slot first; a request it
@@ -169,7 +176,7 @@ def build_state_store(
     bounds = store.max_dims()
     unbounded = [
         dim.name
-        for input_type in store.input_types()
+        for input_type in tree.leaves(store.input_types())
         if isinstance(input_type, TensorType)
         for dim in input_type.shape
         if isinstance(dim, SymbolicDim) and dim.name not in bounds
@@ -184,21 +191,17 @@ def build_state_store(
 
 def split_state_outputs(
     outputs: Sequence[Any],
-    return_logits: ReturnLogits,
-    return_hidden_states: ReturnHiddenStates,
+    taps: Sequence[TapSpec],
 ) -> tuple[Sequence[Any], Sequence[Any]]:
     """Splits a decoder graph's flat outputs into the role's and the state.
 
-    The role's outputs are the next-token logits, then the logits and their
-    offsets when variable or full logits are returned, then the hidden states
-    when they are.
+    The role's outputs come first in their fixed order: the logits, then one
+    hidden-states tensor per tap. The per-request state follows them.
 
     Returns:
         The role's outputs and the state outputs that follow them.
     """
-    has_offsets = return_logits in (ReturnLogits.VARIABLE, ReturnLogits.ALL)
-    has_hidden_states = return_hidden_states != ReturnHiddenStates.NONE
-    count = 1 + 2 * int(has_offsets) + int(has_hidden_states)
+    count = 1 + len(taps)
     return outputs[:count], outputs[count:]
 
 

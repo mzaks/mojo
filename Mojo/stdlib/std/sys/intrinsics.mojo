@@ -23,6 +23,7 @@ import std.math
 from std.collections.string.string_span import _get_kgen_string
 from std.memory._poison import _check_not_poison_masked
 from std.sys.info import is_gpu
+from std.traits import is_trivially_copyable, is_trivially_deinitable
 from std._plugin import CurrentPlugin
 
 
@@ -37,16 +38,17 @@ from .info import size_of
 @inline(.nodebug)
 def llvm_intrinsic[
     intrin: StaticString,
-    type: TrivialRegisterPassable,
-    *types: AnyType,
+    ReturnType: RegisterPassable,
+    *Ts: AnyType,
     has_side_effect: Bool = True,
-](*args: *types) -> type:
-    """Calls an LLVM intrinsic with the name `intrin` and return type `type`.
+](*args: *Ts) -> ReturnType:
+    """Calls an LLVM intrinsic with the name `intrin` and return type
+    `ReturnType`.
 
     Parameters:
         intrin: The name of the llvm intrinsic.
-        type: The return type of the intrinsic.
-        types: The argument types for the function.
+        ReturnType: The return type of the intrinsic.
+        Ts: The argument types for the function.
         has_side_effect: If `True` the intrinsic will have side effects,
             otherwise its pure.
 
@@ -61,19 +63,21 @@ def llvm_intrinsic[
 
     comptime intrin_kgen_string = _get_kgen_string[intrin]()
 
-    comptime if type == NoneType:
+    comptime if ReturnType == NoneType:
         __mlir_op.`pop.call_llvm_intrinsic`[
             intrin=intrin_kgen_string,
             _type=None,
             hasSideEffects=has_side_effect.__mlir_i1__(),
+            expandPackOperandIdx=__mlir_attr.`0 : index`,
         ](loaded_pack)
-        return rebind[type](None)
+        return rebind_var[ReturnType](None)
 
     else:
         return __mlir_op.`pop.call_llvm_intrinsic`[
             intrin=intrin_kgen_string,
-            _type=type,
+            _type=ReturnType,
             hasSideEffects=has_side_effect.__mlir_i1__(),
+            expandPackOperandIdx=__mlir_attr.`0 : index`,
         ](loaded_pack)
 
 
@@ -140,7 +144,7 @@ def gather[
     """
 
     comptime if size == 1:
-        return Pointer[Scalar[dtype], MutUntrackedOrigin](
+        return Pointer[Scalar[dtype], MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(base[0])
         ).unsafe_load[invariant=invariant]() if mask else SIMD[dtype, size](
             passthrough[0]
@@ -150,7 +154,7 @@ def gather[
         var result = SIMD[dtype, size]()
 
         comptime for i in range(size):
-            result[i] = Pointer[Scalar[dtype], MutUntrackedOrigin](
+            result[i] = Pointer[Scalar[dtype], MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(base[i])
             ).unsafe_load[invariant=invariant]() if mask[i] else Scalar[dtype](
                 passthrough[i]
@@ -242,7 +246,7 @@ def scatter[
 
     comptime if size == 1:
         if mask:
-            var ptr = Pointer[Scalar[dtype], MutUntrackedOrigin](
+            var ptr = Pointer[Scalar[dtype], MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(base[0])
             )
             ptr.unsafe_store(value[0])
@@ -264,12 +268,12 @@ def scatter[
 
 
 comptime _PrefetchPluginHookFnType[address_space: AddressSpace] = def(
-    Pointer[NoneType, ImmUntrackedOrigin, address_space=address_space]
+    Pointer[NoneType, ImmUnsafeUntrackedOrigin, address_space=address_space]
 ) thin -> None
 """Plugin-hook signature for `PluginHooks.prefetch_fn`; keep in sync with `prefetch`."""
 
 
-struct PrefetchLocality(TrivialRegisterPassable):
+enum PrefetchLocality(Equatable, Hashable, TrivialRegisterPassable):
     """The prefetch locality.
 
     The locality, rw, and cache type correspond to LLVM prefetch intrinsic's
@@ -277,81 +281,61 @@ struct PrefetchLocality(TrivialRegisterPassable):
     [LLVM prefetch locality](https://llvm.org/docs/LangRef.html#llvm-prefetch-intrinsic))
     """
 
-    var value: Int32
-    """The prefetch locality to use. It should be a value in [0, 3]."""
-    comptime NONE = PrefetchLocality(0)
+    case none
     """No locality."""
-    comptime LOW = PrefetchLocality(1)
+    case low
     """Low locality."""
-    comptime MEDIUM = PrefetchLocality(2)
+    case medium
     """Medium locality."""
-    comptime HIGH = PrefetchLocality(3)
+    case high
     """Extremely local locality (keep in cache)."""
 
-    @inline(.nodebug)
-    def __init__(out self, value: Int):
-        """Constructs a prefetch locality option.
+    def _llvm_value(self) -> Int32:
+        """Returns the `llvm.prefetch` operand for this option."""
+        match self:
+            case .none:
+                return 0
+            case .low:
+                return 1
+            case .medium:
+                return 2
+            case .high:
+                return 3
 
-        Args:
-            value: An integer value representing the locality. Should be a value
-                   in the range `[0, 3]`.
-        """
-        self.value = Int32(value)
 
-
-struct PrefetchRW(TrivialRegisterPassable):
+enum PrefetchRW(Equatable, Hashable, TrivialRegisterPassable):
     """Prefetch read or write."""
 
-    var value: Int32
-    """The read-write prefetch. It should be in [0, 1]."""
-    comptime READ = PrefetchRW(0)
+    case read
     """Read prefetch."""
-    comptime WRITE = PrefetchRW(1)
+    case write
     """Write prefetch."""
 
-    @inline(.nodebug)
-    def __init__(out self, value: Int):
-        """Constructs a prefetch read-write option.
-
-        Args:
-            value: An integer value representing the prefetch read-write option
-                   to be used. Should be a value in the range `[0, 1]`.
-        """
-        self.value = Int32(value)
-
-    @inline(.always)
-    def __eq__(self, other: Self) -> Bool:
-        """Checks if two prefetch read-write options are equal.
-
-        Args:
-            other: The option to compare with.
-
-        Returns:
-            True if the two prefetch read-write options are equal and False otherwise.
-        """
-        return self.value == other.value
+    def _llvm_value(self) -> Int32:
+        """Returns the `llvm.prefetch` operand for this option."""
+        match self:
+            case .read:
+                return 0
+            case .write:
+                return 1
 
 
 # LLVM prefetch cache type
-struct PrefetchCache(TrivialRegisterPassable):
+enum PrefetchCache(Equatable, Hashable, TrivialRegisterPassable):
     """Prefetch cache type."""
 
-    var value: Int32
-    """The cache prefetch. It should be in [0, 1]."""
-    comptime INSTRUCTION = PrefetchCache(0)
+    case instruction
     """The instruction prefetching option."""
-    comptime DATA = PrefetchCache(1)
+    case data
     """The data prefetching option."""
 
-    @inline(.nodebug)
-    def __init__(out self, value: Int):
-        """Constructs a prefetch option.
-
-        Args:
-            value: An integer value representing the prefetch cache option to be
-                   used. Should be a value in the range `[0, 1]`.
-        """
-        self.value = Int32(value)
+    def _llvm_value(self) -> Int32:
+        """Returns the `llvm.prefetch` operand for this option."""
+        match self:
+            case .instruction:
+                return 0
+            case .data:
+                return 1
 
 
 struct PrefetchOptions(Defaultable, TrivialRegisterPassable):
@@ -380,9 +364,9 @@ struct PrefetchOptions(Defaultable, TrivialRegisterPassable):
     @inline(.nodebug)
     def __init__(out self):
         """Constructs an instance of PrefetchOptions with default params."""
-        self.rw = PrefetchRW.READ
-        self.locality = PrefetchLocality.HIGH
-        self.cache = PrefetchCache.DATA
+        self.rw = .read
+        self.locality = .high
+        self.cache = .data
 
     @inline(.nodebug)
     def for_read(self) -> Self:
@@ -393,7 +377,7 @@ struct PrefetchOptions(Defaultable, TrivialRegisterPassable):
             The updated prefetch parameter.
         """
         var updated = self
-        updated.rw = PrefetchRW.READ
+        updated.rw = .read
         return updated
 
     @inline(.nodebug)
@@ -405,7 +389,7 @@ struct PrefetchOptions(Defaultable, TrivialRegisterPassable):
             The updated prefetch parameter.
         """
         var updated = self
-        updated.rw = PrefetchRW.WRITE
+        updated.rw = .write
         return updated
 
     @inline(.nodebug)
@@ -417,7 +401,7 @@ struct PrefetchOptions(Defaultable, TrivialRegisterPassable):
             The updated prefetch parameter.
         """
         var updated = self
-        updated.locality = PrefetchLocality.NONE
+        updated.locality = .none
         return updated
 
     @inline(.nodebug)
@@ -429,7 +413,7 @@ struct PrefetchOptions(Defaultable, TrivialRegisterPassable):
             The updated prefetch parameter.
         """
         var updated = self
-        updated.locality = PrefetchLocality.LOW
+        updated.locality = .low
         return updated
 
     @inline(.nodebug)
@@ -441,7 +425,7 @@ struct PrefetchOptions(Defaultable, TrivialRegisterPassable):
             The updated prefetch parameter.
         """
         var updated = self
-        updated.locality = PrefetchLocality.MEDIUM
+        updated.locality = .medium
         return updated
 
     @inline(.nodebug)
@@ -453,7 +437,7 @@ struct PrefetchOptions(Defaultable, TrivialRegisterPassable):
             The updated prefetch parameter.
         """
         var updated = self
-        updated.locality = PrefetchLocality.HIGH
+        updated.locality = .high
         return updated
 
     @inline(.nodebug)
@@ -465,7 +449,7 @@ struct PrefetchOptions(Defaultable, TrivialRegisterPassable):
             The updated prefetch parameter.
         """
         var updated = self
-        updated.cache = PrefetchCache.DATA
+        updated.cache = .data
         return updated
 
     @inline(.nodebug)
@@ -477,7 +461,7 @@ struct PrefetchOptions(Defaultable, TrivialRegisterPassable):
             The updated prefetch parameter.
         """
         var updated = self
-        updated.cache = PrefetchCache.INSTRUCTION
+        updated.cache = .instruction
         return updated
 
 
@@ -499,23 +483,27 @@ def prefetch[
     """
 
     comptime assert (
-        params.rw == PrefetchRW.READ or type_of(addr).mut == True
+        params.rw == .read or type_of(addr).mut == True
     ), "prefetch pointer mutability must match the prefetch read-write option"
 
-    comptime if case .Some(_prefetch) = CurrentPlugin.prefetch_fn[
+    comptime if case .some(_prefetch) = CurrentPlugin.prefetch_fn[
         type_of(addr).address_space, params
     ]:
         _prefetch(
             addr.unsafe_bitcast[NoneType]()
             .as_imm()
-            .unsafe_origin_cast[ImmUntrackedOrigin]()
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
         )
     else:
+        # `llvm.prefetch` needs constant operands, even at -O0.
+        comptime rw = params.rw._llvm_value()
+        comptime locality = params.locality._llvm_value()
+        comptime cache = params.cache._llvm_value()
         llvm_intrinsic["llvm.prefetch", NoneType](
             addr.unsafe_bitcast[NoneType](),
-            params.rw,
-            params.locality,
-            params.cache,
+            rw,
+            locality,
+            cache,
         )
 
 
@@ -681,8 +669,8 @@ def strided_load[
         ]()
 
     comptime if not CurrentPlugin.has_generic_address_space or (
-        type_of(addr).address_space != .GENERIC
-        and type_of(addr).address_space != .GLOBAL
+        type_of(addr).address_space != .generic
+        and type_of(addr).address_space != .global
     ):
         # The `gather` path below rebuilds lane pointers from `Int(addr)`,
         # which loses the address space, so load through `addr` instead.
@@ -736,8 +724,8 @@ def strided_store[
         return
 
     comptime if not CurrentPlugin.has_generic_address_space or (
-        type_of(addr).address_space != .GENERIC
-        and type_of(addr).address_space != .GLOBAL
+        type_of(addr).address_space != .generic
+        and type_of(addr).address_space != .global
     ):
         # The `scatter` path below rebuilds lane pointers from `Int(addr)`,
         # which loses the address space, so store through `addr` instead.
@@ -759,16 +747,22 @@ def strided_store[
 # ===----------------------------------------------------------------------=== #
 
 
-struct _RegisterPackType[*Ts: TrivialRegisterPassable](TrivialRegisterPassable):
-    comptime _mlir_type = __mlir_type[
-        `!kgen.struct<`, ~Self.Ts.values, ` isParamPack>`
-    ]
+comptime _is_trivial_register_value[
+    T: ImplicitlyCopyable & Deinitable & RegisterPassable
+] = is_trivially_copyable[T] and is_trivially_deinitable[T]
+
+
+@__transparent_wrapper
+struct _RegisterPackType[
+    *Ts: ImplicitlyCopyable & Deinitable & RegisterPassable
+](TrivialRegisterPassable) where Ts.all[_is_trivial_register_value]():
+    comptime _mlir_type = __mlir_type[`!kgen.struct<`, ~Self.Ts.values, `>`]
 
     var _mlir_value: Self._mlir_type
 
     @inline(.nodebug)
     def __getitem_param__[i: Int](self) -> Self.Ts[i]:
-        """Get the element.
+        """Gets the element.
 
         Parameters:
             i: The element index.
@@ -776,9 +770,9 @@ struct _RegisterPackType[*Ts: TrivialRegisterPassable](TrivialRegisterPassable):
         Returns:
             The tuple element at the requested index.
         """
-        return __mlir_op.`kgen.struct.extract`[index=i.__mlir_index__()](
-            self._mlir_value
-        )
+        return __mlir_op.`kgen.struct.extract`[
+            indices=__mlir_attr[`[`, i.__mlir_index__(), `]`]
+        ](self._mlir_value)
 
 
 # ===----------------------------------------------------------------------=== #
@@ -787,7 +781,9 @@ struct _RegisterPackType[*Ts: TrivialRegisterPassable](TrivialRegisterPassable):
 
 
 @inline(.nodebug)
-def expect[T: TrivialRegisterPassable, //, expected_val: T](val: T) -> T:
+def expect[
+    T: ImplicitlyCopyable & Deinitable & RegisterPassable, //, expected_val: T
+](val: T) -> T where _is_trivial_register_value[T]:
     """Provides information about expected (the most probable) value of `val`,
     which can be used by optimizers.
 

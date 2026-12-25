@@ -33,6 +33,7 @@ from max.nn.kv_cache import (
     MultiKVCacheParams,
     spec_decode_cache_slack,
 )
+from max.nn.outputs import TapSpec
 from max.nn.quant_config import QuantConfig
 from max.pipelines.kv_cache import cache_dtype_for_encoding
 from max.pipelines.lib import (
@@ -45,8 +46,11 @@ from max.pipelines.lib.config.model_config import _select_quantization_encoding
 from max.pipelines.lib.interfaces.arch_config import (
     ArchConfigWithKVCache,
     ArchConfigWithVisionCache,
+    LogitRowsConfig,
     ModelOutputConfig,
+    TapLayers,
 )
+from max.pipelines.lib.pipeline_parallel import PartitionSpec, stage_layers
 from max.pipelines.lib.registration_runtime import (
     ExpertParallelDeploymentConfig,
     ModuleRuntime,
@@ -58,12 +62,12 @@ from max.pipelines.modeling.config_enums import (
 )
 from max.pipelines.weights import resolve_hf_quant_config
 from max.tensor.sharding import DeviceMesh
-from transformers import AutoConfig
+from transformers import PreTrainedConfig
 from typing_extensions import Self, override
 
 from . import hybrid_layout
 from .checkpoint import (
-    _stored_hc_fn_dtype,
+    _stored_dtype,
     check_raw_projections,
     checkpoint_quant_scheme,
 )
@@ -78,7 +82,7 @@ from .quantization import Glm5NextQuantScheme
 from .vision.config import Glm5NextVisionConfig
 from .vision.image_processor import Glm5NextImageProcessor
 
-__all__ = ["Glm5NextConfig"]
+__all__ = ["Glm5NextConfig", "Glm5NextDFlyConfig"]
 
 _DECLARED_DTYPES = {
     "bfloat16": DType.bfloat16,
@@ -87,7 +91,7 @@ _DECLARED_DTYPES = {
 }
 
 
-def _declared_dtype(text_config: AutoConfig) -> DType | None:
+def _declared_dtype(text_config: PreTrainedConfig) -> DType | None:
     """The dtype the checkpoint declares for its unquantized tensors."""
     for attr in ("dtype", "torch_dtype"):
         declared = getattr(text_config, attr, None)
@@ -96,8 +100,103 @@ def _declared_dtype(text_config: AutoConfig) -> DType | None:
     return None
 
 
+@dataclass(frozen=True, kw_only=True)
+class Glm5NextDFlyConfig:
+    """The DFly2 drafter's fields, from the ``dflash_config`` block.
+
+    The block's key is a naming coincidence with the unrelated DFlash2
+    method; the drafter reads it only through this dataclass.
+    """
+
+    num_hidden_layers: int
+    block_size: int
+    mask_token_id: int
+    target_index_topk: int
+    target_kv_layers: list[int]
+    hidden_correction_intermediate_size: int
+    mtp_fusion: str | None = None
+    """The block's fusion mode, checked against what the graph bakes."""
+    causal: bool | None = None
+    """Whether the drafter's attention is causal, as the graph bakes."""
+    source_layer: int = -1
+    """The draft layer whose paired target cache the correction reads;
+    ``-1`` is the last layer."""
+    context_local_window: int | None = None
+    """The checkpoint's local context width, or ``None`` when the block
+    declares none; the graph bakes no window."""
+    kv_layers: tuple[int, ...] = ()
+    # The trained block bias table width; the state dict is
+    # its only source, so from_hf leaves it None and the
+    # drafter's configure sets it.
+    block_bias_width: int | None = None
+
+    def __post_init__(self) -> None:
+        """Refuses a source layer the drafter's paired cache layers lack."""
+        paired = len(self.target_kv_layers)
+        if not -paired <= self.source_layer < paired:
+            raise ValueError(
+                "the dfly drafter's attentive source_layer must name one of"
+                f" its {paired} paired cache layers, got {self.source_layer}"
+            )
+
+    @classmethod
+    def from_hf(cls, huggingface_config: PreTrainedConfig) -> Self:
+        """Reads each field from the checkpoint's ``dflash_config``."""
+        block = getattr(huggingface_config, "dflash_config", None) or {}
+        correction = block.get("hidden_correction", {})
+        if not isinstance(correction, dict):
+            raise ValueError(
+                "a dfly drafter's hidden_correction must be a mapping, got"
+                f" {correction!r}"
+            )
+        attentive = correction.get("attentive") or {}
+        if not isinstance(attentive, dict):
+            raise ValueError(
+                "a dfly drafter's hidden_correction.attentive must be a"
+                f" mapping, got {attentive!r}"
+            )
+        source_layer = attentive.get("source_layer", -1)
+        if not isinstance(source_layer, int) or isinstance(source_layer, bool):
+            raise ValueError(
+                "a dfly drafter's hidden_correction.attentive.source_layer"
+                f" must be an int, got {source_layer!r}"
+            )
+        window = block.get("context_local_window")
+        if window is not None and (
+            not isinstance(window, int) or isinstance(window, bool)
+        ):
+            raise ValueError(
+                "a dfly drafter's context_local_window must be an int, got"
+                f" {window!r}"
+            )
+        target_kv_layers = list(block["target_kv_layers"])
+        index_layers = block.get("target_index_layers")
+        if index_layers is not None and list(index_layers) != target_kv_layers:
+            raise ValueError(
+                "a dfly drafter's target_index_layers must equal its"
+                f" target_kv_layers ({target_kv_layers}), got"
+                f" {list(index_layers)}; the tap and the cache slots both"
+                " follow target_kv_layers"
+            )
+        return cls(
+            num_hidden_layers=int(huggingface_config.num_hidden_layers),
+            block_size=int(block["block_size"]),
+            mask_token_id=int(block["mask_token_id"]),
+            target_index_topk=int(block["target_index_topk"]),
+            target_kv_layers=target_kv_layers,
+            hidden_correction_intermediate_size=int(
+                correction["intermediate_size"]
+            ),
+            mtp_fusion=block.get("mtp_fusion"),
+            causal=block.get("causal"),
+            source_layer=source_layer,
+            context_local_window=window,
+        )
+
+
 @dataclass(kw_only=True)
 class Glm5NextConfig(
+    LogitRowsConfig,
     ArchConfigWithKVCache,
     ExpertParallelDeploymentConfig,
     ArchConfigWithVisionCache,
@@ -105,9 +204,13 @@ class Glm5NextConfig(
     """Configuration for GLM-5.3-Flash on ModuleV3."""
 
     DEFAULT_ENCODING: ClassVar[SupportedEncoding] = "float8_e4m3fn"
-    SUPPORTED_ENCODINGS: ClassVar[set[SupportedEncoding]] = {"float8_e4m3fn"}
+    SUPPORTED_ENCODINGS: ClassVar[set[SupportedEncoding]] = {
+        "float8_e4m3fn",
+        "float4_e2m1fnx2",
+    }
 
     takes_batch_context_lengths: ClassVar[bool] = True
+    tap_layers: ClassVar[TapLayers] = TapLayers.FINAL
 
     # The decoder's weights carry their own `language_model.` prefix, so it
     # takes the whole checkpoint and binds only its own names.
@@ -124,6 +227,8 @@ class Glm5NextConfig(
 
     mesh: DeviceMesh | None = None
     """Device mesh for sharding across multiple devices."""
+    taps: tuple[TapSpec, ...] = ()
+    """The hidden-state taps the decoder returns, one output each."""
 
     ep_config: EPConfig | None = None
     """Expert-parallel configuration, or ``None`` for replicated/TP experts.
@@ -132,8 +237,20 @@ class Glm5NextConfig(
     """
 
     data_parallel_degree: int = 1
-    """Number of data-parallel attention replicas. Selects the decoder layer's
-    parallelism mode together with :attr:`ep_config`."""
+    """Number of data-parallel attention replicas: 1 for tensor-parallel
+    attention, or the device count for one replica per device. Under data
+    parallelism every device runs whole heads on its own replica's rows, and
+    the MoE layers run expert-parallel."""
+
+    layer_ids: range | None = None
+    """The decoder layers this config builds: every layer, unless it builds
+    one pipeline stage. Weight names stay global; the caches hold slots for
+    only these layers, padded to the widest stage's."""
+
+    last_stage_embeds: bool = False
+    """Whether the last of several pipeline stages also builds the token
+    embedding: its fused graph runs the MTP layer, whose draft embeds each
+    position's successor token through the target's table."""
 
     vocab_size: int = 129280
     hidden_size: int = 7168
@@ -178,6 +295,10 @@ class Glm5NextConfig(
     max_batch_context_length: int = 131072
     graph_mode: str = "auto"  # "auto" | "prefill" | "decode"
 
+    deterministic: bool = True
+    """Whether the indexers' top-k is deterministic, from
+    :attr:`~max.pipelines.MAXModelConfig.deterministic`."""
+
     quant_config: QuantConfig | None = None
     """Block-scaled quantization config when the checkpoint is FP8/FP4.
 
@@ -212,6 +333,9 @@ class Glm5NextConfig(
     linear_head_dim: int = 128
     linear_conv_kernel_dim: int = 4
     linear_lower_bound: float = -5.0
+    linear_conv_dtype: DType = DType.bfloat16
+    """Storage dtype of the KDA short-conv weights: float32 in NVIDIA's NVFP4
+    export, bfloat16 in the FP8 checkpoint."""
     state_pool_dtype: DType = DType.float32
     """Storage dtype of the KDA conv and recurrent pools."""
 
@@ -227,7 +351,8 @@ class Glm5NextConfig(
 
     mla_latent_pad_to: int = 576
     """Latent width the MLA kernels compile against; the 512-wide NoPE latent
-    is zero-padded to it on the way in."""
+    is zero-padded to it on the way in, or on SM100 read as padded by the
+    kernel itself."""
 
     swiglu_limit: float = 10.0
     """Clamp applied before the activation in every MLP and expert."""
@@ -235,6 +360,12 @@ class Glm5NextConfig(
     index_share_for_mtp_iteration: bool = True
     """Whether the MTP draft's later steps reuse its first step's top-k
     selection."""
+
+    dfly: Glm5NextDFlyConfig | None = None
+    """The DFly2 drafter's fields, from the ``dflash_config`` block."""
+
+    dfly_draft: bool = False
+    """Whether this config was narrowed to the DFly2 drafter."""
 
     hf_quantization_config: dict[str, Any] | None = None
     quant_scheme: Glm5NextQuantScheme | None = None
@@ -244,24 +375,25 @@ class Glm5NextConfig(
     vision_config: Glm5NextVisionConfig | None = None
     """Vision tower configuration; ``None`` for a text-only checkpoint."""
 
-    ep_dispatch_token_layout: ClassVar[str] = "tp_sharded"
-
     def finalize(
         self,
-        huggingface_config: AutoConfig,
+        huggingface_config: PreTrainedConfig,
         state_dict: Mapping[str, Any],
         outputs: ModelOutputConfig,
     ) -> Self:
         """Resolves checkpoint precision.
 
-        The decoder returns only the last token's logits, whatever
-        ``outputs`` asks for; the fused MTP graph sets its own outputs.
+        The decoder returns the last token's logits and whatever taps
+        ``outputs`` declares; the fused MTP graph sets its own outputs.
 
         Raises:
             ValueError: If the checkpoint's ``modules_to_not_convert``
                 disagrees with which MLA projections carry a scale.
+            ValueError: If the checkpoint mixes dtypes within the
+                ``*.hc_fn`` or the ``*_conv1d`` weights.
         """
-        del outputs
+        self.taps = outputs.taps
+        self.logit_row_kind = outputs.logit_row_kind
         check_raw_projections(state_dict)
         self.quant_config = self.resolve_quant_scheme(state_dict)
         for name, weight in state_dict.items():
@@ -270,7 +402,17 @@ class Glm5NextConfig(
                 break
         # Held as stored: the fused pre-site op reads a bfloat16 projection,
         # and the unfused path widens it to float32, which is exact.
-        self.hc_fn_dtype = _stored_hc_fn_dtype(state_dict)
+        self.hc_fn_dtype = _stored_dtype(state_dict, ".hc_fn", DType.float32)
+        # Held as stored: the conv core widens the weights to float32.
+        self.linear_conv_dtype = _stored_dtype(
+            state_dict, "_conv1d", DType.bfloat16
+        )
+        # A drafter checkpoint ships its fields in a ``dflash_config``
+        # block; a target's has none, so the field stays unset.
+        if self.dfly is None and getattr(
+            huggingface_config, "dflash_config", None
+        ):
+            self.dfly = Glm5NextDFlyConfig.from_hf(huggingface_config)
         return self
 
     def __post_init__(self) -> None:
@@ -300,10 +442,13 @@ class Glm5NextConfig(
                 f"reuse a top-k selection from (got {self.indexer_types[0]!r})."
             )
 
-        if self.data_parallel_degree != 1:
+        if self.data_parallel_degree not in (1, len(self.devices)):
+            # Each replica runs whole heads on one device; replicas of
+            # several devices would need tensor parallelism inside each.
             raise ValueError(
-                "GLM-5.3-Flash is tensor-parallel only: data_parallel_degree "
-                f"must be 1, got {self.data_parallel_degree}."
+                "GLM-5.3-Flash runs one data-parallel replica per device: "
+                f"data_parallel_degree must be 1 or {len(self.devices)} "
+                f"(the device count), got {self.data_parallel_degree}."
             )
         if self.qk_rope_head_dim != 0:
             raise ValueError(
@@ -315,6 +460,46 @@ class Glm5NextConfig(
                 f"layer_types has {len(self.layer_types)} entries but "
                 f"num_hidden_layers is {self.num_hidden_layers}."
             )
+        if self.layer_ids not in (None, range(self.num_hidden_layers)):
+            self._check_pipeline_stage()
+
+    def _check_pipeline_stage(self) -> None:
+        """Refuses a pipeline stage the decoder does not build.
+
+        A stage hands the next its residual streams as one tensor for one
+        replica, and its experts are its own device's, so it runs without
+        data or expert parallelism.
+        """
+        if self.data_parallel_degree > 1:
+            raise ValueError(
+                "a pipeline stage runs one attention replica (got"
+                f" data_parallel_degree {self.data_parallel_degree})."
+            )
+        if self.ep_config is not None:
+            raise ValueError(
+                "a pipeline stage runs its experts on its own device, not"
+                " expert-parallel."
+            )
+
+    @classmethod
+    def construct_partition_spec(
+        cls, huggingface_config: PreTrainedConfig
+    ) -> PartitionSpec:
+        """Returns where the decoder may be cut into pipeline stages.
+
+        Any layer may start a stage: a KDA layer's state and a sparse
+        layer's caches are each their own layer's, and no layer reads a
+        selection an earlier layer made. A speculating last stage holds the
+        MTP layers' latents past its own.
+        """
+        return PartitionSpec(
+            num_layers=hybrid_layout.get_num_layers(huggingface_config),
+            draft_slots=getattr(
+                hybrid_layout.get_text_config(huggingface_config),
+                "num_nextn_predict_layers",
+                1,
+            ),
+        )
 
     @override
     def get_kv_params(self) -> KVCacheParamInterface:
@@ -327,7 +512,7 @@ class Glm5NextConfig(
     @override
     @classmethod
     def calculate_max_seq_len(
-        cls, huggingface_config: AutoConfig, model_config: MAXModelConfig
+        cls, huggingface_config: PreTrainedConfig, model_config: MAXModelConfig
     ) -> int:
         """Bounds against the *text* config's ``max_position_embeddings``."""
         return upper_bounded_default(
@@ -340,15 +525,26 @@ class Glm5NextConfig(
     def expert_parallel_config(self, runtime: ModuleRuntime) -> EPConfig:
         """Sizes the expert-parallel buffers for ``runtime``.
 
-        Tokens dispatch in the checkpoint's FP8 or NVFP4 format when it is
-        quantized, else in bf16. The shared expert fuses with the routed ones
-        only when it has their shape and weight layout. Flash is
-        tensor-parallel only, so attention reduce-scatters every step's tokens
-        evenly across the ranks before the dispatch.
+        Tokens dispatch in the checkpoint's FP8 or NVFP4 format when every
+        routed expert loaded is quantized, else in bf16: NVIDIA's NVFP4
+        export keeps its MTP experts in bf16 (an ``mtp_quantization_config``
+        makes them FP8), and the MTP layer's config, built first, sizes the
+        buffers the target shares. The shared expert fuses
+        with the routed ones only when it has their shape and weight layout,
+        which a bf16 exchange's experts and the bf16 shared expert share.
+        Under tensor-parallel attention the ranks' token counts differ by at
+        most one: each dispatches an even share of the step's rows, or all of
+        them under allreduce. Data-parallel replicas each dispatch their own
+        requests' rows, which need not split evenly.
         """
         quant_config = self.quant_config
-        quantized_dispatch = quant_config is not None and (
-            self.dtype.is_float8() or quant_config.is_nvfp4
+        quantized_dispatch = (
+            quant_config is not None
+            and (self.dtype.is_float8() or quant_config.is_nvfp4)
+            and (
+                self.quant_scheme is None
+                or self.quant_scheme.quantizes_every_moe
+            )
         )
         n_devices = len(runtime.mesh.devices)
         return EPConfig(
@@ -366,13 +562,16 @@ class Glm5NextConfig(
             ),
             n_gpus_per_node=n_devices,
             n_nodes=runtime.ep_size // n_devices,
+            # A bf16 exchange's experts share the bf16 shared expert's
+            # weight layout, so it fuses with them.
             fused_shared_expert=self.n_shared_experts == 1
             and (
                 quant_config is None
+                or not quantized_dispatch
                 or quant_config.shared_experts_use_quant(self.dtype)
             ),
             use_allreduce=runtime.ep_use_allreduce,
-            tokens_split_evenly=True,
+            tokens_split_evenly=runtime.data_parallel_degree <= 1,
         )
 
     def apply_runtime(self, runtime: ModuleRuntime) -> Self:
@@ -402,18 +601,35 @@ class Glm5NextConfig(
         return self.declared_dtype or DType.bfloat16
 
     @property
+    def built_layers(self) -> range:
+        """The decoder layers this config builds."""
+        if self.layer_ids is None:
+            return range(self.num_hidden_layers)
+        return self.layer_ids
+
+    def _built_layers_of(self, kind: str) -> tuple[int, ...]:
+        built = self.built_layers
+        return tuple(
+            i for i in layer_indices(self.layer_types, kind) if i in built
+        )
+
+    @property
     def kda_layers(self) -> tuple[int, ...]:
-        """Indices of the KDA linear-attention layers."""
-        return layer_indices(self.layer_types, LINEAR_ATTENTION)
+        """Indices of the KDA linear-attention layers this config builds."""
+        return self._built_layers_of(LINEAR_ATTENTION)
 
     @property
     def sparse_attention_layers(self) -> tuple[int, ...]:
-        """Indices of the sparse-MLA layers."""
-        return layer_indices(self.layer_types, SPARSE_ATTENTION)
+        """Indices of the sparse-MLA layers this config builds.
+
+        Their count is the slot the MTP layer's caches take, one past this
+        config's sparse layers' slots.
+        """
+        return self._built_layers_of(SPARSE_ATTENTION)
 
     @classmethod
     def estimate_vision_cache_entry_bytes(
-        cls, huggingface_config: AutoConfig
+        cls, huggingface_config: PreTrainedConfig
     ) -> int:
         """Bytes one largest-budget image occupies in the vision cache."""
         spec = cls.get_vision_cache_row_spec(huggingface_config)
@@ -425,7 +641,7 @@ class Glm5NextConfig(
 
     @classmethod
     def get_vision_cache_row_spec(
-        cls, huggingface_config: AutoConfig
+        cls, huggingface_config: PreTrainedConfig
     ) -> tuple[int, DType] | None:
         """One decoder-width bfloat16 row per merged vision token.
 
@@ -439,13 +655,13 @@ class Glm5NextConfig(
         return text_config.hidden_size, DType.bfloat16
 
     @staticmethod
-    def get_num_layers(huggingface_config: AutoConfig) -> int:
+    def get_num_layers(huggingface_config: PreTrainedConfig) -> int:
         """How many layers the text tower has."""
         return hybrid_layout.get_num_layers(huggingface_config)
 
     @staticmethod
     def construct_kv_params(
-        huggingface_config: AutoConfig,
+        huggingface_config: PreTrainedConfig,
         pipeline_config: PipelineConfig,
         devices: list[DeviceRef],
         kv_cache_config: KVCacheConfig,
@@ -474,12 +690,21 @@ class Glm5NextConfig(
         )
         return self.quant_scheme.config if self.quant_scheme else None
 
+    @property
+    def devices_per_replica(self) -> int:
+        """Returns the devices one replica splits its heads over.
+
+        That is every device under tensor parallelism, one under data
+        parallelism.
+        """
+        return len(self.devices) // max(1, self.data_parallel_degree)
+
     def per_request_state_bytes(self) -> int:
         """Returns the GPU bytes one request's recurrent state occupies.
 
-        The count is summed over every device.
+        The count is summed over the devices of the request's replica.
         """
-        return recurrent_state_bytes(self.kv_params, len(self.devices))
+        return recurrent_state_bytes(self.kv_params, self.devices_per_replica)
 
     @override
     @classmethod
@@ -561,11 +786,19 @@ class Glm5NextConfig(
                 "above 0."
             )
 
+        speculative = pipeline_config.speculative
         return cls(
             dtype=dtype,
             kv_params=kv_params,
             devices=device_refs,
             data_parallel_degree=model_config.data_parallel_degree,
+            deterministic=model_config.deterministic,
+            layer_ids=stage_layers(
+                pipeline_config, text_config.num_hidden_layers
+            ),
+            # Flash speculates with its MTP layer only, whose drafts the last
+            # stage embeds.
+            last_stage_embeds=speculative is not None,
             quantization_encoding=quantization_encoding,
             vocab_size=text_config.vocab_size,
             hidden_size=text_config.hidden_size,

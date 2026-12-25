@@ -15,6 +15,9 @@ discussion, understanding, and growth.
   conversation. We expect you to show up as a human and respond to comments
   yourself.
 - The burden is on you to demonstrate that you're present and respectful.
+- Don't post LLM-generated review comments, or run an agent that comments for
+  you, on pull requests you don't own. Using a tool to help you read a change is
+  fine, but check what it finds and write the comment yourself.
 
 ## Assume positive intent
 
@@ -48,6 +51,16 @@ is clean and concise.
 Issues, PRs, and comments that are low-effort are likely to be closed or
 ignored, whether or not they're AI-generated. Reviewers are under no obligation
 to prove you're using AI.
+
+## Tell us how you found a bug
+
+When you report a bug, say how you came across it: the project you were
+working on and the step that failed, or the fuzzer or other automated tool
+that found it. The bug report form asks for this.
+
+We prioritize problems people hit during normal use of Mojo. Fuzzer and other
+automated findings are welcome, but we triage them at lower priority, and we
+ask you not to file them in bulk.
 
 ## Keep pull requests small
 

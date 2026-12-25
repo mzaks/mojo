@@ -64,12 +64,22 @@ OverloadSet::OverloadSet(StringRef baseName, ArrayRef<ASTDecl *> fnDecls,
     : baseName(baseName), fnDecls(fnDecls.begin(), fnDecls.end()),
       explicitParamBindings(std::move(paramBindings)),
       contextualType(contextualType), syntax(syntax), erroneous(erroneous) {
+  additionalAssumptions =
+      explicitParamBindings.declScope.getShared().noAssumptions;
   for (auto fnDecl : fnDecls) {
     assert(fnDecl->resolvedness >= DeclResolvedness::signature &&
            "Overload set must contain fully resolved declarations");
 
     // TODO: partially bind the call target here using contextual type.
   }
+}
+
+OverloadSet::OverloadSet(ASTDecl &declScope, const ExprNode *expr,
+                         CallSyntax syntax, bool erroneous,
+                         ASTType contextualType)
+    : explicitParamBindings(declScope, expr), contextualType(contextualType),
+      syntax(syntax), erroneous(erroneous) {
+  additionalAssumptions = declScope.getShared().noAssumptions;
 }
 
 SMLoc OverloadSet::getExprLoc() const { return getExpr()->getLoc(); }
@@ -88,9 +98,8 @@ static ParamBindings getBindingsForDeclaredType(ASTDecl &declScope,
   // We need to do extra work to forward a generator's parameters.
   if (auto gen = LIT::StructTypeGenerator::dynCast(type)) {
     GeneratorType genType = gen.getType();
-    auto pogs = genType.getParamListAttrs().getPogs();
-    for (auto [type, pog] : llvm::zip_equal(gen.getInputParamTypes(), pogs))
-      paramBindings.add(expr, UnboundAttr::get(type), pog.getName());
+    for (PogMetadataAttr pog : genType.getParamListAttrs().getPogs())
+      paramBindings.addUnprovided(expr, pog.getName());
 
     return paramBindings;
   }
@@ -100,8 +109,6 @@ static ParamBindings getBindingsForDeclaredType(ASTDecl &declScope,
     ArrayRef<PogMetadataAttr> pogs =
         structDecl->getOp().getSignature().getParamListAttrs().getPogs();
     for (auto [value, pog] : llvm::zip_equal(type.getParamBindings(), pogs)) {
-      // The struct type must be fully bound.
-      assert(!isa<UnboundAttr>(value));
       paramBindings.add(expr, value, pog.getName());
     }
     return paramBindings;
@@ -172,12 +179,12 @@ static SMLoc getAttributeNameLoc(const ExprNode *expr) {
 }
 
 PValue OverloadSet::getCallee(ASTDecl *fnDecl) const {
-  return getCallee(fnDecl, VerifiedParamBindings());
+  VerifiedParamBindings emptyBindings;
+  return getCallee(fnDecl, emptyBindings);
 }
 
-PValue
-OverloadSet::getCallee(ASTDecl *fnDecl,
-                       const VerifiedParamBindings &verifiedBindings) const {
+PValue OverloadSet::getCallee(ASTDecl *fnDecl,
+                              VerifiedParamBindings &verifiedBindings) const {
   ParamBindings paramBindings = getParamBindings(fnDecl);
   // Check deprecation and stability warnings for the resolved function.
   // For method calls (instance or static via attribute access), compute the
@@ -187,7 +194,8 @@ OverloadSet::getCallee(ASTDecl *fnDecl,
     fixitLoc = getAttributeNameLoc(paramBindings.getExpr());
   checkDeclUsageWarnings(*fnDecl, paramBindings.getExprLoc(),
                          paramBindings.declScope, paramBindings.shared,
-                         paramBindings.getExpr()->getRange(), syntax, fixitLoc);
+                         paramBindings.getExpr()->getRange(), syntax, fixitLoc,
+                         /*checkDeprecation=*/!isConformanceWitness);
 
   ASTType ctxType = getContextualType(fnDecl);
   // Take the fast path to avoid verify binding again if a verified binding has
@@ -211,7 +219,8 @@ OverloadSet::getCallee(ASTDecl *fnDecl,
   ParamInf inference(paramBindings, signature.getInputParamTypes(),
                      signature.getParamListAttrs(),
                      /*allowImplicitConversions=*/true, fnDecl,
-                     /*discardError=*/false);
+                     /*discardError=*/false,
+                     paramBindings.declScope.getShared().noAssumptions);
   VerifiedParamBindings verified = inference.inferForStruct();
   if (!verified)
     return {};
@@ -521,7 +530,7 @@ PValue OverloadSet::filterOverloadSetForParamBindings(
   if (evaluations.size() == 1) {
     ASTDecl *selectedDecl = evaluations[0].first;
     // We don't have arguments, so can't need re-emission.
-    assert(bestFitness.getOperandsNeedingOrigins().empty() &&
+    assert(bestFitness.getOperandsNeedingReEmission().empty() &&
            "No arguments to require re-emission");
 
     // If body-constraint deferral applies to this candidate, record the
@@ -557,131 +566,78 @@ PValue OverloadSet::filterOverloadSetForParamBindings(
   return {};
 }
 
-/// This method is called when we have selected an overload candidate that
-/// matches the operand list, but some argument requires an origin and the
-/// argument doesn't have it. This could be because the argument is a computed
-/// lvalue or SRValue, but either way we need to spill it to memory to expose
-/// the origin.
-///
-/// This operands in question are indicated by the
-/// info.getOperandsNeedingOrigins() bitset, and this method emits them and
-/// mutates the operand list so that overload resolution can be iterated and
-/// will succeed.
-static LogicalResult emitOperandsNeedingOriginsToMemory(
-    const OperandsNeedingOriginsList &operandsNeedingOrigins,
+/// Spill the operand at `operandIdx`, or the result slot for
+/// `kExprDestOperandIdx`, to memory so that it exposes an origin.
+static LogicalResult emitOperandsNeedingReEmission(
+    const OperandsNeedingReEmissionList &operandsNeedingReEmission,
     CallOperands &operands, IREmitter &emitter) {
-  assert(!operandsNeedingOrigins.empty() && "should emit something");
+  assert(!operandsNeedingReEmission.empty() && "should emit something");
 
   SmallPtrSet<size_t, 4> operandsAlreadySpilled;
 
   // Emit each of the arguments that needs a origin to an MValue.
-  for (const OperandNeedingOrigin &info : operandsNeedingOrigins) {
+  for (const OperandNeedingReEmission &info : operandsNeedingReEmission) {
     auto operandIdx = info.operandIdx;
-    auto expectedArgType = info.expectedArgType;
+
     // If the operand is a positional argument it will be in the normal
     // operand list, otherwise it will be in the kwargs list.
     assert((operandIdx < operands.size() ||
-            operandIdx == OperandNeedingOrigin::kExprDestOperandIdx) &&
+            operandIdx == OperandNeedingReEmission::kExprDestOperandIdx ||
+            operandIdx == OperandNeedingReEmission::kDefaultIdx) &&
            "argument index incorrect");
 
     if (!operandsAlreadySpilled.insert(operandIdx).second)
       continue; // Ignore duplicates.
 
-    // Handle the result slot if we have to materialize it into memory.
-    if (operandIdx == OperandNeedingOrigin::kExprDestOperandIdx) {
-      MLValue addr = operands.dest.getMLValueForResult(
+    // Handle the result slot if we have to materialize it into memory. If the
+    // destination can supply memory, for example a 'var' pattern, resolve it
+    // so that inference can use it. Otherwise make a temporary. Do not
+    // replace the destination: the call result must still go to it as an
+    // owned value.
+    if (operandIdx == OperandNeedingReEmission::kExprDestOperandIdx) {
+      ASTType expectedArgType = info.getNeedingOrigins().expectedArgType;
+      if (operands.dest.getDefinedMLValueIfExists(expectedArgType, emitter))
+        continue;
+      ExprDest temporary(operands.dest.getContext());
+      operands.resultSlot = temporary.getMLValueForResult(
           operands.getExprLoc(), expectedArgType, emitter);
-      if (!addr)
+      if (!operands.resultSlot)
         return failure();
-      operands.dest = ExprDest(addr, operands.dest.getContext());
       continue;
     }
 
-    // Derive the convention from the signature this argument belongs to, which
-    // is the implicit constructor's signature when the operand is spilled to
-    // feed a conversion rather than the call itself.  If the argument is a
-    // variadic, the elements have their own convention.
-    ArgConvention argConvention = info.getArgConvention();
-
-    // If the argument is a DLValue, then we might have a getter/setter pair,
-    // but we are only going to use the getter.  In the case when the getter
-    // returns a reference, we can directly use that. Reference arguments cannot
-    // support writeback anyway.
-    //
-    // TODO: Explicit handling of DLValues shouldn't be needed here -
-    // emitMBValue (et al) already do this. The problem is that the code below
-    // isn't handling all the arg conventions correctly, notably ref and mut can
-    // bind to a mutable ref returned by getitem.
-    // We should generalize "needsRValue" to a full ArgConvention.
-    if (auto lv = operands[operandIdx].ir.getIfDLValue()) {
-      ExprDest loadDest(EC_RefBinding);
-      auto newVal = lv->emitLoad(loadDest, emitter);
+    if (operandIdx == OperandNeedingReEmission::kDefaultIdx) {
+      assert(info.isNeedingOrigins() && info.defaultToEmit);
+      // The default value context allows materializing a comptime value that
+      // is not 'ImplicitlyCopyable'.
+      AnyValue newVal = info.reEmit(
+          {PValue(info.defaultToEmit->getDefaultValue()), operands.getExpr()},
+          ExprContext::EC_CallArgDefaultValue, emitter);
       if (!newVal)
-        return failure(); // Failed to emit the PValue/SValue to an MRValue.
-      operands.values[operandIdx].ir = newVal;
-
-      // If the getter returned a reference, then use that value, otherwise drop
-      // an RValue into a temporary and bind an immutable ref.
-      if (operands[operandIdx].ir.isMValue())
-        continue;
-    }
-
-    // Ref convention isn't supported, so if we still have something in the
-    // wrong address space, we need to emit a copy.
-    if (operands[operandIdx].ir.isMValue() &&
-        !operands[operandIdx].ir.getMValueType().isDefaultAddrSpace()) {
-      auto eltType = operands[operandIdx].ir.getMValueType().getElementType();
-      // Non-trivially copyable types cannot be copied from a non-default
-      // address space, because copyinit doesn't allow 'ref'.
-      if (!ASTType(eltType).isProvablyImplicitlyTriviallyCopyable(
-              operands[operandIdx].expr->getLoc(), emitter.shared,
-              emitter.declScope)) {
-        emitter.emitError(
-            operands[operandIdx].expr->getLoc(),
-            "non-implicitly trivially copyable value cannot be copied from a "
-            "non-default address space")
-            << operands[operandIdx].expr->getRange();
         return failure();
-      }
-
-      // Because this is a trivially copyable value, then we can do a copy by
-      // doing a load.
-      operands.values[operandIdx].ir =
-          emitter.emitSRValue(operands[operandIdx], EC_CallArgValue);
-      if (!operands[operandIdx].ir)
-        return failure();
+      // Pass the spilled default by keyword, so that the next inference binds
+      // the argument to it instead of to the default value.
+      //
+      // FIXME: Passing by keyword does not work for a positional-only argument.
+      // But passing the spilled default positionally is not a general fix.
+      // Consider:
+      //
+      //   def f(a: Int = 1, b: Span[Int, _] = make_list(), /): ...
+      //   f()
+      //
+      // A positional operand for `b` binds to `a`, because `a` is the first
+      // omitted positional argument.  To bind `b` positionally, `a` must also
+      // be materialized here.
+      operands.add(info.defaultToEmit->getName(), {newVal, operands.getExpr()},
+                   ArgUnpackStyle::kKeyword);
+      continue;
     }
 
-    AnyValue newVal;
-    if (emitter.builder) {
-      // We emit this as an MBValue instead of an MRValue specifically so
-      // 'ref' arguments do not infer mutability from the temporary.
-      if (argConvention != ArgConvention::OwnedMem) {
-        newVal = emitter.emitMBValue({operands[operandIdx]},
-                                     ExprContext::EC_CallRefArgValue,
-                                     expectedArgType);
-      } else {
-        // "var" variadic list arguments need ot turn into RValues though.
-        newVal = emitter.emitMRValue({operands[operandIdx]},
-                                     ExprContext::EC_CallRefArgValue,
-                                     expectedArgType);
-      }
-      if (!newVal)
-        return failure(); // Failed to emit the PValue/SValue to an MBValue.
-
-    } else {
-      // In a comptime context, convert to expected type then drop in
-      // memory.
-      auto convertedArg =
-          emitter.emitPValue(operands[operandIdx],
-                             ExprContext::EC_CallRefArgValue, expectedArgType);
-      if (!convertedArg)
-        return failure(); // Failed to emit the PValue/SValue to an MRValue.
-      if (argConvention != ArgConvention::OwnedMem)
-        newVal = PMBValue::getFromPValue(convertedArg);
-      else
-        newVal = PMRValue::getFromPValue(convertedArg);
-    }
+    AnyValue newVal = info.reEmit(operands[operandIdx],
+                                  ExprContext::EC_CallRefArgValue, emitter);
+    // A lambda already reported why it could not be emitted.
+    if (!newVal)
+      return failure();
     operands.values[operandIdx].ir = newVal;
   }
   return success();
@@ -699,7 +655,15 @@ bool LIT::isNeverCallableSynthesizedCandidate(ASTDecl *candidate) {
   return false;
 }
 
-/// Evaluate the fnDecls candidates and see if there is an unambiguous
+CalleeResult OverloadSet::filterOverloadSet(
+    CallOperands &operands, bool emitDiagnosticOnFailure, IREmitter &emitter,
+    bool disableMaterialization,
+    OperandsNeedingReEmissionList *forwardedNeedingReEmission) const {
+  return filterDecls(fnDecls, operands, emitDiagnosticOnFailure, emitter,
+                     disableMaterialization, forwardedNeedingReEmission);
+}
+
+/// Evaluate the decls candidates and see if there is an unambiguous
 /// candidate that works with the specified parameter bindings and provided
 /// arguments.  If so, return the single entry that works.
 ///
@@ -710,10 +674,11 @@ bool LIT::isNeverCallableSynthesizedCandidate(ASTDecl *candidate) {
 /// list, e.g. when calling a static method that doesn't need a self value, and
 /// by pre-emitting PValues when not in an parameter context. The actual
 /// emission needs to use the updated argument list.
-CalleeResult OverloadSet::filterOverloadSet(
-    CallOperands &operands, bool emitDiagnosticOnFailure, IREmitter &emitter,
+CalleeResult OverloadSet::filterDecls(
+    ArrayRef<ASTDecl *> fnDecls, CallOperands &operands,
+    bool emitDiagnosticOnFailure, IREmitter &emitter,
     bool disableMaterialization,
-    OperandsNeedingOriginsList *forwardedNeedingOrigins) const {
+    OperandsNeedingReEmissionList *forwardedNeedingReEmission) const {
   // We allow implicit conversion of the operands to this call unless it is
   // itself an implicit conversion.  We don't want to allow A->B->C conversions.
   bool allowImplicitConversions = syntax != CallSyntax::kImplicitConvert;
@@ -986,22 +951,26 @@ CalleeResult OverloadSet::filterOverloadSet(
     // (from PValue or SValues) to be passed as 'ref' arguments.  If this
     // happens, emit them now and then re-infer the correct origins.  If not,
     // we're done.
-    if (!bestFitness.getOperandsNeedingOrigins().empty()) {
-      if (forwardedNeedingOrigins)
-        *forwardedNeedingOrigins = bestFitness.getOperandsNeedingOrigins();
+    if (!bestFitness.getOperandsNeedingReEmission().empty()) {
+      if (forwardedNeedingReEmission)
+        *forwardedNeedingReEmission =
+            bestFitness.getOperandsNeedingReEmission();
       if (!disableMaterialization) {
         // Emit one or more operands to memory.  We know this can't infinitely
         // loop because there is a forward progress guarantee here.
-        if (failed(emitOperandsNeedingOriginsToMemory(
-                bestFitness.getOperandsNeedingOrigins(), operands, emitter)))
+        if (failed(emitOperandsNeedingReEmission(
+                bestFitness.getOperandsNeedingReEmission(), operands, emitter)))
           return CalleeResult::no();
 
         // Now that we mutated the operand list by introducing some new memory
-        // types to provide origins, try again.  This will re-evaluate parameter
-        // bindings and either succeed or fail based on the new information.
+        // types to provide origins, try again.
         // The recursive call will push deferred body constraints (if any) onto
         // the context itself, so do not push them here.
-        return filterOverloadSet(operands, emitDiagnosticOnFailure, emitter);
+        //
+        // We don't have to reevaluate the entire overload set, only re-evaluate
+        // over the best fitness.
+        return filterDecls({selectedDecl}, operands, emitDiagnosticOnFailure,
+                           emitter, disableMaterialization, nullptr);
       }
     }
 
@@ -1079,12 +1048,10 @@ CalleeAndDeclResult OverloadSet::filterOverloadSetForValueType(
                        candidateType.getParamListAttrs(),
                        /*allowImplicitConversions=*/true,
                        /*declIfDirect=*/nullptr,
-                       /*discardError=*/true,
-                       /*deferredTypingContext=*/nullptr,
-                       additionalAssumptions);
+                       /*discardError=*/true, additionalAssumptions);
     VerifiedParamBindings newBindings = inference.inferForStruct();
-    if (!newBindings)
-      return {{}, nullptr}; // If there is an error, return the problem.
+    if (!newBindings) // On error, return the problem.
+      return {VerifiedParamBindings(), nullptr};
 
     // If anything was bound, apply it to the signature so the expected
     // argument types are updated.
@@ -1101,7 +1068,7 @@ CalleeAndDeclResult OverloadSet::filterOverloadSetForValueType(
     // Pass our assumptions along: dropping the candidate's generator body
     // constraints to reach `functionType` may depend on them.
     auto conversion = IREmitter::classifyImplicitConversionWithDetails(
-        {UnboundAttr::get(boundCandidateType), getExpr()}, functionType,
+        {UnknownAttr::get(boundCandidateType), getExpr()}, functionType,
         getDeclScope(), additionalAssumptions, /*deferralCtx=*/nullptr);
     if (conversion.isYes())
       return Candidacy::kValid;
@@ -1265,6 +1232,7 @@ TypedAttr OverloadSet::getBoundConstantAttr() const {
 /// Get a OverloadSet for a lookup of a named method on the specified type.
 /// If successful, this provides a non-null OverloadSet.
 ///
+///
 /// On failure, this returns a null OverloadSet and invokes errorHandler if
 /// the problem hasn't already been diagnosed. This does not emit an error on
 /// failure.
@@ -1273,6 +1241,7 @@ OverloadSet OverloadSet::lookup(ASTDecl &declScope, ASTType type,
                                 CallSyntax syntax,
                                 function_ref<void()> errorHandler) {
   SharedState &shared = declScope.getShared();
+  bool skipExplicitInitializers = syntax == CallSyntax::kImplicitConvert;
 
   OverloadSet result(declScope, expr, syntax, /*isErroneous=*/false, type);
   result.baseName = methodName;
@@ -1291,26 +1260,52 @@ OverloadSet OverloadSet::lookup(ASTDecl &declScope, ASTType type,
     // type it encodes.
     type = ASTType(genAttr.getBody());
 
+  auto shouldSkip = [&](ASTDecl *decl) {
+    if (!skipExplicitInitializers)
+      return false;
+
+    if (decl->resolvedness >= DeclResolvedness::signature)
+      return decl->getDeclImplicitConversionKind() ==
+             ImplicitConversionKind::None;
+
+    // The parser's hint needs no signature resolution.
+    auto *fn = dyn_cast<DefASTDecl>(decl);
+    return fn && !fn->mayBeImplicitInitializer();
+  };
+
   // For struct types, we need to look in both the struct and its extensions.
   if (sugarIsa<LIT::StructType>(type)) {
     SmallVector<ASTDecl *, 4> structAndExtensions =
         declScope.collectTypeAndExtensions(type, callLoc);
     for (ASTDecl *containerDecl : structAndExtensions) {
-      LookupResult lookup =
-          shared.lookupAndResolveDecl(methodName, callLoc, *containerDecl,
-                                      /*searchParentScopes=*/false);
+      LookupResult lookup = shared.lookupAndResolveDecl(
+          methodName, callLoc, *containerDecl, /*searchParentScopes=*/false,
+          /*resolveTarget=*/false);
       if (lookup.isErroneous()) {
         result.erroneous = true;
         return result;
       }
-      if (lookup.isSuccess()) {
-        ArrayRef<ASTDecl *> foundDecls = lookup.getIfSuccess();
-        for (ASTDecl *decl : foundDecls) {
-          if (!decl->isCallableDecl())
-            continue;
-          result.fnDecls.push_back(decl);
+      if (lookup.isFailure())
+        continue;
+
+      // Resolving a signature can invalidate the entries in the scope map, so
+      // we make a local copy of the decl list here.
+      SmallVector<ASTDecl *> foundDecls(lookup.getIfSuccess());
+      for (ASTDecl *decl : foundDecls) {
+        if (shouldSkip(decl))
+          continue;
+        if (failed(shared.getDeclResolver().resolve(
+                *decl, DeclResolvedness::signature, callLoc))) {
+          result.erroneous = true;
+          return result;
         }
       }
+
+      // Resolving an inherited default can remove its placeholder when the
+      // struct provides an override. Only rank candidates still in scope.
+      for (ASTDecl *decl : containerDecl->lookupInCurrentScope(methodName))
+        if (!shouldSkip(decl) && decl->isCallableDecl())
+          result.fnDecls.push_back(decl);
     }
   } else {
     // For non-struct types, we can just look up in the target's ASTDecl.
@@ -1336,7 +1331,8 @@ OverloadSet OverloadSet::lookup(ASTDecl &declScope, ASTType type,
           // FIXME: This seems wrong. why aren't we emitting an error??
           return result;
         }
-        result.fnDecls.push_back(decl);
+        if (!shouldSkip(decl))
+          result.fnDecls.push_back(decl);
       }
     }
   }
@@ -1582,25 +1578,29 @@ CValue IREmitter::emitIndirectCall(CValue callee, CallOperands &&operands) {
         operands.dest.resetForError(*this);
         return {};
       }
-      const VerifiedParamBindings &paramBindings = fitness.getParamBindings();
+      VerifiedParamBindings &paramBindings = fitness.getParamBindings();
+      FailureOr<ParamsBindingArrayAttr> bindings =
+          paramBindings.materializeBinding();
+      if (failed(bindings)) {
+        operands.dest.resetForError(*this);
+        return {};
+      }
       auto discharged = KGEN::getDenseBoolArrayAttr(
           getContext(), paramBindings.getDischargedBodyConstraints());
-      auto paramValues =
-          ParameterExprArrayAttr::get(getContext(), paramBindings.getValues());
       Location loc = translateLocation(callExpr->getLoc());
-      auto bindOp = BindParamsOp::create(*builder, loc, calleeVal, paramValues,
-                                         discharged);
+      auto bindOp =
+          BindParamsOp::create(*builder, loc, calleeVal, *bindings, discharged);
       boundCalleeRV = SRValue(bindOp.getResult());
     }
   }
 
   // If the selected candidate needs some register operands emitted to memory,
   // do so and try again.
-  if (!fitness.getOperandsNeedingOrigins().empty()) {
+  if (!fitness.getOperandsNeedingReEmission().empty()) {
     // Emit one or more operands to memory.  We know this can't infinitely
     // loop because there is a forward progress guarantee here.
-    if (failed(emitOperandsNeedingOriginsToMemory(
-            fitness.getOperandsNeedingOrigins(), operands, *this))) {
+    if (failed(emitOperandsNeedingReEmission(
+            fitness.getOperandsNeedingReEmission(), operands, *this))) {
       operands.dest.resetForError(*this);
       return {};
     }
@@ -1758,16 +1758,21 @@ CValue IREmitter::emitConstructorCall(ASTType type,
       if (auto cValue = callOperands[0].ir.getIfCValue())
         singleOperandType = cValue.getRValueType();
 
+      // This is true if passing Int type to Int instead of Int() to Int.
+      bool isConvertingTypeValue = type.extractMetaType() == singleOperandType;
+
       auto diag = emitError(expr->getLoc());
-      if (sugarIsa<StructType>(type)) {
-        diag << "invalid implicit conversion to " << type
-             << ": no constructors found";
+      if (sugarIsa<StructType>(type) && !isConvertingTypeValue) {
+        if (singleOperandType)
+          diag << "cannot implicitly convert " << singleOperandType
+               << " value to " << type << ": no implicit constructor found";
+        else
+          diag << "invalid implicit conversion to " << type
+               << ": no implicit constructor found";
         callOperands.dest.resetForError(*this);
         return {};
       }
 
-      // This is true if passing Int type to Int instead of Int() to Int.
-      bool isConvertingTypeValue = type.extractMetaType() == singleOperandType;
       bool isImplConvert =
           callOperands.dest.getContext() != EC_CallParamValue &&
           callOperands.dest.getContext() != EC_CallArgValue;
@@ -1806,15 +1811,15 @@ CValue IREmitter::emitConstructorCall(ASTType type,
 /// any error reporting. This does not generate any IR.
 FailureOr<CalleeResult> OverloadSet::canConstructType(
     ASTType requiredType, CallOperands &operands, ASTDecl &declScope,
-    OperandsNeedingOriginsList *forwardedNeedingOrigins) {
+    OperandsNeedingReEmissionList *forwardedNeedingReEmission) {
   // Check to see if we can do an implicit conversion by invoking a `__init__`
   // method on the expected type.
   requiredType = getConstructorLookupType(requiredType, declScope);
   // Bind the Self type parameters from the contextual type, since they cannot
   // be inferred from the result.
-  OverloadSet callee = OverloadSet::lookup(
-      declScope, requiredType, "__init__", operands.getExpr(), operands.syntax,
-      /*no error emission on failure */ {});
+  OverloadSet callee = OverloadSet::lookup(declScope, requiredType, "__init__",
+                                           operands.getExpr(), operands.syntax,
+                                           /*errorHandler=*/{});
 
   // If there are no viable candidates for the construction, we fail.
   if (!callee)
@@ -1832,27 +1837,10 @@ FailureOr<CalleeResult> OverloadSet::canConstructType(
   CalleeResult result = callee.filterOverloadSet(
       operands,
       /*emitDiagnosticOnFailure=*/false, paramEmitter,
-      /*disableMaterialization=*/true, forwardedNeedingOrigins);
+      /*disableMaterialization=*/true, forwardedNeedingReEmission);
 
   if (callee.isErroneous())
     return FailureOr<CalleeResult>(failure());
-  if (!result.isYes())
-    return result;
-
-  // If we found an unambiguous initializer to build this value, make sure that
-  // it returns the right thing we were expecting.  It is possible that
-  // conditional conformances constrain the result type more than we were
-  // expecting.
-  auto resultTy = FnOrFnLiteralTypeGeneratorType::get(result.getYes().getType())
-                      .getUserResultType();
-  auto &shared = paramEmitter.shared;
-  if (!requiredType.isEqualCanon(resultTy)) {
-    // It is ok if the self type has different parameters than the
-    // declaration, this is a form of conditional conformance.
-    // TODO(requires / cond conformance): replace this with a better mechanism.
-    if (!ASTType(requiredType).isEqualAllowingUnbound(resultTy, shared))
-      return FailureOr<CalleeResult>(failure());
-  }
 
   return result;
 }

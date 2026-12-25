@@ -218,11 +218,12 @@ struct PatternEmitState {
   DenseMap<const PatternPath *, CValue> pathValues;
 
   CValue getPathValue(IREmitter &emitter, const PatternPath *path,
-                      const ExprNode *expr, bool consume = false);
+                      const ExprNode *expr);
 
-  /// Transfer the direct children of an rvalue aggregate before materializing
-  /// its bindings.  Unbound children are retained in synthesized temporaries
-  /// so normal lifetime lowering destroys them.
+  /// Produces independent RValues for the direct children of an rvalue
+  /// aggregate before materializing its bindings. Unbound children are
+  /// retained in synthesized temporaries so normal lifetime lowering destroys
+  /// them.
   LogicalResult getConsumedBindingValues(IREmitter &emitter,
                                          ArrayRef<PatternBoundName> bindings,
                                          SmallVectorImpl<CValue> &values);
@@ -292,18 +293,20 @@ public:
     return getOrCreatePath(PatternPath::EnumPayload, parent, payloadType,
                            caseIndex, 0, {});
   }
-  const PatternPath *getListElement(const PatternPath *parent, size_t index) {
-    return getOrCreatePath(PatternPath::ListElement, parent, {}, index, 0, {});
-  }
-  const PatternPath *getListElementFromEnd(const PatternPath *parent,
-                                           size_t offset) {
-    return getOrCreatePath(PatternPath::ListElementFromEnd, parent, {}, offset,
+  const PatternPath *getListElement(const PatternPath *parent, size_t index,
+                                    ASTType elementType) {
+    return getOrCreatePath(PatternPath::ListElement, parent, elementType, index,
                            0, {});
   }
+  const PatternPath *getListElementFromEnd(const PatternPath *parent,
+                                           size_t offset, ASTType elementType) {
+    return getOrCreatePath(PatternPath::ListElementFromEnd, parent, elementType,
+                           offset, 0, {});
+  }
   const PatternPath *getListSlice(const PatternPath *parent, size_t start,
-                                  size_t endOffset) {
-    return getOrCreatePath(PatternPath::ListSlice, parent, {}, start, endOffset,
-                           {});
+                                  size_t endOffset, ASTType sliceType) {
+    return getOrCreatePath(PatternPath::ListSlice, parent, sliceType, start,
+                           endOffset, {});
   }
 
   PatternCommand *createEqual(const PatternPath *path, const ExprNode *expr) {
@@ -435,6 +438,14 @@ private:
   DenseMap<PathKey, const PatternPath *, PathKeyInfo> pathUniques;
   PatternDeclKind patternKind = PatternDeclKind::kBind;
 };
+
+/// Check that an EnumLike subject's `_enum_case_names` can be read before
+/// matching it, so a construct that cannot match reports the reading's error
+/// once and abandons before any case lookup or exhaustiveness check. Returns
+/// failure when the reading fails (the error was already reported).
+LogicalResult checkEnumCaseNamesReadable(PatternMatchBuilder &builder,
+                                         const PatternPath *rootPath,
+                                         SMLoc loc);
 
 } // namespace M::KGEN::LIT
 

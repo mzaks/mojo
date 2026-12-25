@@ -77,7 +77,11 @@ def test_conv_nhwc_direct_fused() raises:
 
     comptime conv_attr = ConvInfoStatic[rank]()
 
-    var out_ptr = fused_tt.ptr
+    # FIXME: The epilogue captures output while the convolution also takes it
+    # mutably; each row is read only after convolution writes it.
+    var out_ptr = fused_tt.unsafe_ptr().unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
     var col_stride = F
     var row_stride = output_dims[1] * F
     var plane_stride = output_dims[0] * row_stride
@@ -116,11 +120,11 @@ def test_conv_nhwc_direct_fused() raises:
         input_tt,
         filter_tt,
         plain_tt,
-        stride,
-        dilation,
-        Index(0, 0),
-        Index(0, 0),
-        Index(0, 0),
+        Coord(stride),
+        Coord(dilation),
+        Coord(0, 0),
+        Coord(0, 0),
+        Coord(0, 0),
         1,
         null_epilogue,
     )
@@ -136,11 +140,11 @@ def test_conv_nhwc_direct_fused() raises:
         input_tt,
         filter_tt,
         fused_tt,
-        stride,
-        dilation,
-        Index(0, 0),
-        Index(0, 0),
-        Index(0, 0),
+        Coord(stride),
+        Coord(dilation),
+        Coord(0, 0),
+        Coord(0, 0),
+        Coord(0, 0),
         1,
         scale_epilogue,
     )
@@ -176,11 +180,11 @@ def test_conv_nhwc_direct_fused() raises:
         input_tt,
         filter_tt,
         plain_tt.layout,
-        stride,
-        dilation,
-        Index(0, 0),
-        Index(0, 0),
-        Index(0, 0),
+        Coord(stride),
+        Coord(dilation),
+        Coord(0, 0),
+        Coord(0, 0),
+        Coord(0, 0),
         1,
         layout_epilogue,
         DeviceContext.CPU(api="cpu"),
@@ -238,7 +242,11 @@ def test_conv_transposed_cpu_fused() raises:
         fused_ptr, row_major(extend_shape(Coord(output_dims), N, F))
     )
 
-    var out_ptr = fused_tt.ptr
+    # FIXME: The epilogue captures output while the convolution also takes it
+    # mutably; each row is read only after convolution writes it.
+    var out_ptr = fused_tt.unsafe_ptr().unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
     var col_stride = F
     var row_stride = output_dims[1] * F
     var plane_stride = output_dims[0] * row_stride
@@ -268,11 +276,11 @@ def test_conv_transposed_cpu_fused() raises:
         plain_tt,
         input_tt,
         filter_tt,
-        stride,
-        dilation,
-        Index(0, 0),
-        Index(0, 0),
-        Index(0, 0),
+        Coord(stride),
+        Coord(dilation),
+        Coord(0, 0),
+        Coord(0, 0),
+        Coord(0, 0),
         null_epilogue,
     )
 
@@ -280,11 +288,11 @@ def test_conv_transposed_cpu_fused() raises:
         fused_tt,
         input_tt,
         filter_tt,
-        stride,
-        dilation,
-        Index(0, 0),
-        Index(0, 0),
-        Index(0, 0),
+        Coord(stride),
+        Coord(dilation),
+        Coord(0, 0),
+        Coord(0, 0),
+        Coord(0, 0),
         scale_epilogue,
     )
 

@@ -35,7 +35,7 @@ from std.memory import (
 from std.memory.alloc import unsafe_alloc
 
 
-def fill(p: Pointer[Int, MutUntrackedOrigin], n: Int)
+def fill(p: Pointer[Int, MutUnsafeUntrackedOrigin], n: Int)
     requires 0 <= n < 1000 and _allocated(p) and p._extent() >= n
     requires _uninitialized(p, 0, n)
     ensures _initialized(p, 0, n):
@@ -43,7 +43,7 @@ def fill(p: Pointer[Int, MutUntrackedOrigin], n: Int)
         p.unsafe_offset(i).unsafe_write(i)
 
 
-def total(p: Pointer[Int, MutUntrackedOrigin], n: Int) -> Int
+def total(p: Pointer[Int, MutUnsafeUntrackedOrigin], n: Int) -> Int
     requires 0 <= n < 1000 and _allocated(p) and p._extent() >= n
     requires _initialized(p, 0, n):
     var t = 0
@@ -52,13 +52,13 @@ def total(p: Pointer[Int, MutUntrackedOrigin], n: Int) -> Int
     return t
 
 
-def release(p: Pointer[Int, MutUntrackedOrigin])
+def release(p: Pointer[Int, MutUnsafeUntrackedOrigin])
     requires _allocated(p)
     ensures not _allocated(p):
     p.unsafe_free()
 
 
-def destroy_lists(p: Pointer[List[Int], MutUntrackedOrigin], n: Int)
+def destroy_lists(p: Pointer[List[Int], MutUnsafeUntrackedOrigin], n: Int)
     requires 0 <= n < 1000 and _allocated(p) and p._extent() >= n
     requires _initialized(p, 0, n) and _uninitialized(p, n, p._extent())
     ensures _uninitialized(p, 0, n):
@@ -104,7 +104,7 @@ def bad_use_after_release() -> Int:
     return p[]  # freed by `release`
 
 
-def bad_fill_short(p: Pointer[Int, MutUntrackedOrigin], n: Int)
+def bad_fill_short(p: Pointer[Int, MutUnsafeUntrackedOrigin], n: Int)
     requires 1 <= n < 1000 and _allocated(p) and p._extent() >= n
     requires _uninitialized(p, 0, n)
     ensures _initialized(p, 0, n):
@@ -129,7 +129,7 @@ def bad_fill_on_initialized(n: Int) requires 1 <= n < 1000:
 
 # --- the frame of a call: what a callee's preconditions name is all it
 # touches; the rest is as the caller left it ---
-def fill3(p: Pointer[List[Int], MutUntrackedOrigin])
+def fill3(p: Pointer[List[Int], MutUnsafeUntrackedOrigin])
     requires _allocated(p) and p._extent() >= 3 and _uninitialized(p, 0, 3)
     ensures _initialized(p, 0, 3):
     p.unsafe_offset(0).unsafe_write(List[Int]())
@@ -137,7 +137,7 @@ def fill3(p: Pointer[List[Int], MutUntrackedOrigin])
     p.unsafe_offset(2).unsafe_write(List[Int]())
 
 
-def destroy_tail(p: Pointer[List[Int], MutUntrackedOrigin])
+def destroy_tail(p: Pointer[List[Int], MutUnsafeUntrackedOrigin])
     requires _allocated(p) and p._extent() >= 3
     requires _initialized(p, 1, 3) and _uninitialized(p, 3, p._extent())
     ensures _uninitialized(p, 1, p._extent()):
@@ -145,7 +145,7 @@ def destroy_tail(p: Pointer[List[Int], MutUntrackedOrigin])
     p.unsafe_offset(1).unsafe_deinit_pointee()
 
 
-def ok_shift_down(p: Pointer[List[Int], MutUntrackedOrigin])
+def ok_shift_down(p: Pointer[List[Int], MutUnsafeUntrackedOrigin])
     requires _allocated(p) and _initialized(p, 0, 3)
     requires _uninitialized(p, 3, p._extent())
     ensures _initialized(p, 0, 2) and _uninitialized(p, 2, p._extent())
@@ -157,7 +157,7 @@ def ok_shift_down(p: Pointer[List[Int], MutUntrackedOrigin])
     )
 
 
-def bad_shift_claims_kept(p: Pointer[List[Int], MutUntrackedOrigin])
+def bad_shift_claims_kept(p: Pointer[List[Int], MutUnsafeUntrackedOrigin])
     requires _allocated(p) and _initialized(p, 0, 3)
     requires _uninitialized(p, 3, p._extent())
     ensures _same_elements(p, old(p), 2):  # they moved down by one
@@ -167,7 +167,7 @@ def bad_shift_claims_kept(p: Pointer[List[Int], MutUntrackedOrigin])
     )
 
 
-def ok_cut_last(p: Pointer[List[Int], MutUntrackedOrigin])
+def ok_cut_last(p: Pointer[List[Int], MutUnsafeUntrackedOrigin])
     requires _allocated(p) and p._extent() >= 3 and _uninitialized(p, 0, 3)
     ensures _uninitialized(p, 2, 3):
     fill3(p)
@@ -182,7 +182,7 @@ def ok_head_kept_by_callee():
     p.unsafe_free()
 
 
-def bad_cut_claims_tail(p: Pointer[List[Int], MutUntrackedOrigin])
+def bad_cut_claims_tail(p: Pointer[List[Int], MutUnsafeUntrackedOrigin])
     requires _allocated(p) and p._extent() >= 3 and _uninitialized(p, 0, 3)
     ensures _uninitialized(p, 1, 3):
     fill3(p)
@@ -245,7 +245,7 @@ struct Strs
         ensures self._len == old(self._len) - 1:
         # Untracked: `dest` and `src` alias.
         var data = self._storage.unsafe_ptr().unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var s = data.unsafe_offset(i).unsafe_take_pointee()
         # The elements above the gap move down over it.
@@ -262,7 +262,7 @@ struct Strs
         ensures self._len == old(self._len) + 1
         ensures len(self._storage) == old(len(self._storage)):
         var data = self._storage.unsafe_ptr().unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         # The elements from `i` move up, leaving a gap at `i`.
         unsafe_uninit_move_n[overlapping=True](
@@ -287,7 +287,6 @@ struct Strs
             ._unchecked_get(self._len)
             .unsafe_assume_init()
         )
-
 
     def bad_remove_leaves_gap(mut self, i: Int) -> String
         requires 0 <= i < self._len:

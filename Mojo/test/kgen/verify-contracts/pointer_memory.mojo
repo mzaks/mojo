@@ -26,9 +26,9 @@ struct R2(ImplicitlyCopyable, Movable):
 
 
 struct View(ImplicitlyCopyable, Movable):
-    var data: Pointer[Int, MutUntrackedOrigin]
+    var data: Pointer[Int, MutUnsafeUntrackedOrigin]
 
-    def __init__(out self, data: Pointer[Int, MutUntrackedOrigin])
+    def __init__(out self, data: Pointer[Int, MutUnsafeUntrackedOrigin])
         ensures self.data._extent() == data._extent():
         self.data = data
 
@@ -36,7 +36,7 @@ struct View(ImplicitlyCopyable, Movable):
         self.data[] = 99999
 
 
-def writes(p: Pointer[Int, MutUntrackedOrigin]) requires p._extent() >= 2:
+def writes(p: Pointer[Int, MutUnsafeUntrackedOrigin]) requires p._extent() >= 2:
     p[] = 99999
 
 
@@ -44,7 +44,8 @@ def bumps(mut x: Int):
     x = 99999
 
 
-def reads(p: Pointer[Int, MutUntrackedOrigin]) -> Int requires p._extent() >= 2:
+def reads(p: Pointer[Int, MutUnsafeUntrackedOrigin]) -> Int
+    requires p._extent() >= 2:
     return p[]
 
 
@@ -53,16 +54,16 @@ trait Poker:
         ...
 
 
-def address_of(ref x: Int) -> Pointer[Int, MutUntrackedOrigin]:
+def address_of(ref x: Int) -> Pointer[Int, MutUnsafeUntrackedOrigin]:
     return (
         Pointer(to=x)
         .unsafe_mut_cast[True]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
 
 
 struct Holder(Movable):
-    var p: Pointer[Int, MutUntrackedOrigin]
+    var p: Pointer[Int, MutUnsafeUntrackedOrigin]
 
     def __init__(out self, mut x: Int):
         self.p = address_of(x)
@@ -73,14 +74,18 @@ def set_to(mut x: Int, v: Int):
 
 
 # --- must be PROVEN ---
-def ok_two_reads(p: Pointer[Int, MutUntrackedOrigin], xs: List[Int]) -> Int
+def ok_two_reads(
+    p: Pointer[Int, MutUnsafeUntrackedOrigin], xs: List[Int]
+) -> Int
     requires p._extent() >= 2:
     if 0 <= p[] and p[] < len(xs):
         return xs[p[]]
     return 0
 
 
-def ok_pure_call(p: Pointer[Int, MutUntrackedOrigin], xs: List[Int]) -> Int
+def ok_pure_call(
+    p: Pointer[Int, MutUnsafeUntrackedOrigin], xs: List[Int]
+) -> Int
     requires p._extent() >= 2:
     if 0 <= p[] and p[] < len(xs):
         var t = reads(p) + len(xs)
@@ -88,7 +93,7 @@ def ok_pure_call(p: Pointer[Int, MutUntrackedOrigin], xs: List[Int]) -> Int
     return 0
 
 
-def ok_written(p: Pointer[Int, MutUntrackedOrigin], xs: List[Int]) -> Int
+def ok_written(p: Pointer[Int, MutUnsafeUntrackedOrigin], xs: List[Int]) -> Int
     requires p._extent() >= 2:
     if len(xs) > 3:
         p[] = 3
@@ -96,7 +101,9 @@ def ok_written(p: Pointer[Int, MutUntrackedOrigin], xs: List[Int]) -> Int
     return 0
 
 
-def ok_other_field(p: Pointer[R2, MutUntrackedOrigin], xs: List[Int]) -> Int
+def ok_other_field(
+    p: Pointer[R2, MutUnsafeUntrackedOrigin], xs: List[Int]
+) -> Int
     requires p._extent() >= 2:
     if 0 <= p[].hi and p[].hi < len(xs):
         p[].lo = 7
@@ -104,7 +111,9 @@ def ok_other_field(p: Pointer[R2, MutUntrackedOrigin], xs: List[Int]) -> Int
     return 0
 
 
-def ok_other_element(p: Pointer[Int, MutUntrackedOrigin], xs: List[Int]) -> Int
+def ok_other_element(
+    p: Pointer[Int, MutUnsafeUntrackedOrigin], xs: List[Int]
+) -> Int
     requires p._extent() >= 2:
     if 0 <= p[unsafe_offset=0] and p[unsafe_offset=0] < len(xs):
         p[unsafe_offset=1] = 99999
@@ -112,7 +121,9 @@ def ok_other_element(p: Pointer[Int, MutUntrackedOrigin], xs: List[Int]) -> Int
     return 0
 
 
-def ok_loop_reads(p: Pointer[Int, MutUntrackedOrigin], xs: List[Int]) -> Int
+def ok_loop_reads(
+    p: Pointer[Int, MutUnsafeUntrackedOrigin], xs: List[Int]
+) -> Int
     requires p._extent() >= 2:
     var t = 0
     if 0 <= p[] and p[] < len(xs):
@@ -121,7 +132,7 @@ def ok_loop_reads(p: Pointer[Int, MutUntrackedOrigin], xs: List[Int]) -> Int
     return t
 
 
-def ok_counter(p: Pointer[Int, MutUntrackedOrigin], xs: List[Int]) -> Int
+def ok_counter(p: Pointer[Int, MutUnsafeUntrackedOrigin], xs: List[Int]) -> Int
     requires p._extent() >= 2:
     var t = 0
     var i = 0
@@ -132,7 +143,9 @@ def ok_counter(p: Pointer[Int, MutUntrackedOrigin], xs: List[Int]) -> Int
     return t
 
 
-def ok_local_call(p: Pointer[Int, MutUntrackedOrigin], xs: List[Int]) -> Int
+def ok_local_call(
+    p: Pointer[Int, MutUnsafeUntrackedOrigin], xs: List[Int]
+) -> Int
     requires p._extent() >= 2:
     var x = 0
     if 0 <= p[] and p[] < len(xs):
@@ -142,7 +155,7 @@ def ok_local_call(p: Pointer[Int, MutUntrackedOrigin], xs: List[Int]) -> Int
 
 
 def ok_join_written(
-    p: Pointer[Int, MutUntrackedOrigin], xs: List[Int], c: Bool
+    p: Pointer[Int, MutUnsafeUntrackedOrigin], xs: List[Int], c: Bool
 ) -> Int
     requires p._extent() >= 2:
     if len(xs) > 5:
@@ -155,7 +168,7 @@ def ok_join_written(
 
 
 def ok_join_untouched(
-    p: Pointer[Int, MutUntrackedOrigin], xs: List[Int], c: Bool
+    p: Pointer[Int, MutUnsafeUntrackedOrigin], xs: List[Int], c: Bool
 ) -> Int
     requires p._extent() >= 2:
     if 0 <= p[] and p[] < len(xs):
@@ -167,7 +180,7 @@ def ok_join_untouched(
 
 # --- must stay UNPROVEN ---
 def bad_join_one_arm(
-    p: Pointer[Int, MutUntrackedOrigin], xs: List[Int], c: Bool, a: Int
+    p: Pointer[Int, MutUnsafeUntrackedOrigin], xs: List[Int], c: Bool, a: Int
 ) -> Int
     requires p._extent() >= 2:
     if 0 <= p[] and p[] < len(xs):
@@ -178,8 +191,8 @@ def bad_join_one_arm(
 
 
 def bad_join_other_pointer(
-    p: Pointer[Int, MutUntrackedOrigin],
-    q: Pointer[Int, MutUntrackedOrigin],
+    p: Pointer[Int, MutUnsafeUntrackedOrigin],
+    q: Pointer[Int, MutUnsafeUntrackedOrigin],
     xs: List[Int],
     c: Bool,
 ) -> Int
@@ -192,7 +205,7 @@ def bad_join_other_pointer(
 
 
 def bad_join_call(
-    p: Pointer[Int, MutUntrackedOrigin], xs: List[Int], c: Bool
+    p: Pointer[Int, MutUnsafeUntrackedOrigin], xs: List[Int], c: Bool
 ) -> Int
     requires p._extent() >= 2:
     if 0 <= p[] and p[] < len(xs):
@@ -205,8 +218,8 @@ def bad_join_call(
 
 
 def bad_other_pointer(
-    p: Pointer[Int, MutUntrackedOrigin],
-    q: Pointer[Int, MutUntrackedOrigin],
+    p: Pointer[Int, MutUnsafeUntrackedOrigin],
+    q: Pointer[Int, MutUnsafeUntrackedOrigin],
     xs: List[Int],
 ) -> Int
     requires p._extent() >= 2 and q._extent() >= 2:
@@ -217,8 +230,8 @@ def bad_other_pointer(
 
 
 def bad_other_type(
-    p: Pointer[Int, MutUntrackedOrigin],
-    q: Pointer[R2, MutUntrackedOrigin],
+    p: Pointer[Int, MutUnsafeUntrackedOrigin],
+    q: Pointer[R2, MutUnsafeUntrackedOrigin],
     xs: List[Int],
 ) -> Int
     requires p._extent() >= 2 and q._extent() >= 2:
@@ -228,7 +241,9 @@ def bad_other_type(
     return 0
 
 
-def bad_callee_writes(p: Pointer[Int, MutUntrackedOrigin], xs: List[Int]) -> Int
+def bad_callee_writes(
+    p: Pointer[Int, MutUnsafeUntrackedOrigin], xs: List[Int]
+) -> Int
     requires p._extent() >= 2:
     if 0 <= p[] and p[] < len(xs):
         writes(p)
@@ -236,7 +251,9 @@ def bad_callee_writes(p: Pointer[Int, MutUntrackedOrigin], xs: List[Int]) -> Int
     return 0
 
 
-def bad_mut_argument(p: Pointer[Int, MutUntrackedOrigin], xs: List[Int]) -> Int
+def bad_mut_argument(
+    p: Pointer[Int, MutUnsafeUntrackedOrigin], xs: List[Int]
+) -> Int
     requires p._extent() >= 2:
     if 0 <= p[] and p[] < len(xs):
         bumps(p[])
@@ -244,7 +261,9 @@ def bad_mut_argument(p: Pointer[Int, MutUntrackedOrigin], xs: List[Int]) -> Int
     return 0
 
 
-def bad_through_view(p: Pointer[Int, MutUntrackedOrigin], xs: List[Int]) -> Int
+def bad_through_view(
+    p: Pointer[Int, MutUnsafeUntrackedOrigin], xs: List[Int]
+) -> Int
     requires p._extent() >= 2:
     var v = View(p)
     if 0 <= p[] and p[] < len(xs):
@@ -255,7 +274,7 @@ def bad_through_view(p: Pointer[Int, MutUntrackedOrigin], xs: List[Int]) -> Int
 
 def bad_generic[
     T: Poker
-](p: Pointer[Int, MutUntrackedOrigin], xs: List[Int], t: T) -> Int
+](p: Pointer[Int, MutUnsafeUntrackedOrigin], xs: List[Int], t: T) -> Int
     requires p._extent() >= 2:
     if 0 <= p[] and p[] < len(xs):
         t.poke()
@@ -264,7 +283,7 @@ def bad_generic[
 
 
 def bad_loop_writes(
-    p: Pointer[Int, MutUntrackedOrigin], xs: List[Int], n: Int
+    p: Pointer[Int, MutUnsafeUntrackedOrigin], xs: List[Int], n: Int
 ) -> Int
     requires p._extent() >= 2:
     if 0 <= p[] and p[] < len(xs):
@@ -275,8 +294,8 @@ def bad_loop_writes(
 
 
 def bad_in_loop(
-    p: Pointer[Int, MutUntrackedOrigin],
-    q: Pointer[Int, MutUntrackedOrigin],
+    p: Pointer[Int, MutUnsafeUntrackedOrigin],
+    q: Pointer[Int, MutUnsafeUntrackedOrigin],
     xs: List[Int],
 ) -> Int
     requires p._extent() >= 2 and q._extent() >= 2:
@@ -289,8 +308,8 @@ def bad_in_loop(
 
 
 def bad_pointer_changed(
-    p: Pointer[Int, MutUntrackedOrigin],
-    r: Pointer[Int, MutUntrackedOrigin],
+    p: Pointer[Int, MutUnsafeUntrackedOrigin],
+    r: Pointer[Int, MutUnsafeUntrackedOrigin],
     xs: List[Int],
 ) -> Int
     requires p._extent() >= 2 and r._extent() >= 2:
@@ -302,7 +321,7 @@ def bad_pointer_changed(
 
 
 def bad_index_changed(
-    p: Pointer[Int, MutUntrackedOrigin], xs: List[Int], k: Int
+    p: Pointer[Int, MutUnsafeUntrackedOrigin], xs: List[Int], k: Int
 ) -> Int
     requires p._extent() >= 2:
     var i = k
@@ -313,7 +332,7 @@ def bad_index_changed(
 
 
 def bad_unknown_index(
-    p: Pointer[Int, MutUntrackedOrigin], xs: List[Int], k: Int
+    p: Pointer[Int, MutUnsafeUntrackedOrigin], xs: List[Int], k: Int
 ) -> Int
     requires p._extent() >= 2:
     if 0 <= p[unsafe_offset=0] and p[unsafe_offset=0] < len(xs):
@@ -323,7 +342,7 @@ def bad_unknown_index(
 
 
 def bad_branch(
-    p: Pointer[Int, MutUntrackedOrigin], xs: List[Int], c: Bool
+    p: Pointer[Int, MutUnsafeUntrackedOrigin], xs: List[Int], c: Bool
 ) -> Int
     requires p._extent() >= 2:
     if 0 <= p[] and p[] < len(xs):
@@ -334,7 +353,7 @@ def bad_branch(
 
 
 def bad_mut_alias(
-    mut x: Int, p: Pointer[Int, MutUntrackedOrigin], xs: List[Int]
+    mut x: Int, p: Pointer[Int, MutUnsafeUntrackedOrigin], xs: List[Int]
 ) -> Int
     requires p._extent() >= 2:
     if 0 <= p[] and p[] < len(xs):
@@ -362,7 +381,7 @@ def bad_list_storage(mut ys: List[Int], xs: List[Int]) -> Int:
 
 
 def bad_field_rewritten(
-    p: Pointer[R2, MutUntrackedOrigin], xs: List[Int], a: Int
+    p: Pointer[R2, MutUnsafeUntrackedOrigin], xs: List[Int], a: Int
 ) -> Int
     requires p._extent() >= 2:
     if 0 <= p[].hi and p[].hi < len(xs):
@@ -372,7 +391,7 @@ def bad_field_rewritten(
 
 
 def bad_whole_rewritten(
-    p: Pointer[R2, MutUntrackedOrigin], xs: List[Int], r: R2
+    p: Pointer[R2, MutUnsafeUntrackedOrigin], xs: List[Int], r: R2
 ) -> Int
     requires p._extent() >= 2:
     if 0 <= p[].hi and p[].hi < len(xs):
@@ -382,8 +401,8 @@ def bad_whole_rewritten(
 
 
 def bad_overlap(
-    p: Pointer[R2, MutUntrackedOrigin],
-    q: Pointer[R2, MutUntrackedOrigin],
+    p: Pointer[R2, MutUnsafeUntrackedOrigin],
+    q: Pointer[R2, MutUnsafeUntrackedOrigin],
     xs: List[Int],
 ) -> Int
     requires p._extent() >= 2 and q._extent() >= 2:
@@ -393,7 +412,9 @@ def bad_overlap(
     return 0
 
 
-def bad_method_writes(p: Pointer[Int, MutUntrackedOrigin], xs: List[Int]) -> Int
+def bad_method_writes(
+    p: Pointer[Int, MutUnsafeUntrackedOrigin], xs: List[Int]
+) -> Int
     requires p._extent() >= 2:
     if 0 <= p[] and p[] < len(xs):
         p.unsafe_write(99999)

@@ -103,40 +103,38 @@ def MGP_DTypeType : MGP_Type<"DType", "dtype"> {
 }
 
 //===----------------------------------------------------------------------===//
-// ListType
+// WeightsRegistryType
 //===----------------------------------------------------------------------===//
 
-def MGP_List : MGP_Type<"List", "list",
+def MGP_WeightsRegistryType : MGP_Type<"WeightsRegistry", "weights_registry",
   [DeclareTypeInterfaceMethods<MEF_AnyTypeInterface>]> {
-  let summary = "Type of immutable list container.";
+  let summary = "The registry a model reads its external weights from";
   let description = [{
-    This type represents an immutable list of elements.
-  }];
-
-  let parameters = (ins "Type":$elementType);
-  let assemblyFormat = "`<` $elementType `>`";
-}
-
-//===----------------------------------------------------------------------===//
-// Opaque
-//===----------------------------------------------------------------------===//
-
-def MGP_OpaqueType : MGP_Type<"Opaque", "opaque",
-  [DeclareTypeInterfaceMethods<MEF_AnyTypeInterface>]> {
-  let summary = "Opaque MGP type";
-  let description = [{
-    Can represent anything; backed by an AnyAsyncValue.
+    The implicit argument of a model's `init` and `execute` entry points that
+    `mgp.buffer.constant.external` looks weights up in.
 
     Example:
     ```mlir
-    !mgp.opaque
-    !mgp.opaque<{foo = "bar"}>
+    !mgp.weights_registry
     ```
   }];
+}
 
-  let parameters = (ins "StringAttr": $symbol,
-                        OptionalParameter<"std::optional<DictionaryAttr>">:$metadata);
-  let assemblyFormat = "`<` $symbol (`,` $metadata^)? `>`";
+//===----------------------------------------------------------------------===//
+// StringType
+//===----------------------------------------------------------------------===//
+
+def MGP_StringType : MGP_Type<"String", "string",
+  [DeclareTypeInterfaceMethods<MEF_AnyTypeInterface>]> {
+  let summary = "A Mojo string";
+  let description = [{
+    A string that `mgp.string.create` builds, for example a weight name.
+
+    Example:
+    ```mlir
+    !mgp.string
+    ```
+  }];
 }
 
 //===----------------------------------------------------------------------===//
@@ -519,6 +517,12 @@ def MGP_DeviceTensorType : MGP_DeviceType<"DeviceTensor", "tensor", [
     mechanisms such as `!mgp.stable_addr` slots. A tensor may be both `mut` and
     `stable`.
 
+    The `shapeOnly` marker says nothing reads the tensor's storage, only its
+    shape: a device graph that takes such a value as an input records it in
+    place instead of copying it into a stable location. Only
+    `mgp.device_graph.add_input` produces one, so it marks the value a region
+    records against, not the tensor in the rest of the graph.
+
     `!mgp.tensor`s are represented by (subclasses of)
     `MLRT::AsyncValueRef<Tensor>` in the host C++ runtime, and the underlying
     buffer may also be passed as a raw `void*`. Some devices, such as CUDA, may
@@ -538,6 +542,8 @@ def MGP_DeviceTensorType : MGP_DeviceType<"DeviceTensor", "tensor", [
     !mgp.tensor<4x16xf32, <"gpu", 0>, stable>
     // A mutable, stable tensor on GPU 0.
     !mgp.tensor<4x16xf32, <"gpu", 0>, mut, stable>
+    // A tensor a device graph records for its shape alone.
+    !mgp.tensor<4x16xf32, <"gpu", 0>, shapeOnly>
     ```
   }];
 
@@ -545,14 +551,15 @@ def MGP_DeviceTensorType : MGP_DeviceType<"DeviceTensor", "tensor", [
     MGP_OptDeviceRefParam:$device,
     "M::MGP::TensorSpecType":$tensorSpec,
     DefaultValuedParameter<"bool", "false">:$mut,
-    DefaultValuedParameter<"bool", "false">:$stable
+    DefaultValuedParameter<"bool", "false">:$stable,
+    DefaultValuedParameter<"bool", "false">:$shapeOnly
   );
 
-  // The device, mut, and stable tail share one custom directive: the optional
-  // groups would otherwise start with `,`, which the generated parser cannot
-  // disambiguate.
+  // The device, mut, stable, and shapeOnly tail shares one custom directive:
+  // the optional groups would otherwise start with `,`, which the generated
+  // parser cannot disambiguate.
   let assemblyFormat = [{
-    `<` custom<TensorSpec>($tensorSpec) `` custom<DeviceTensorTail>($device, $mut, $stable) `>`
+    `<` custom<TensorSpec>($tensorSpec) `` custom<DeviceTensorTail>($device, $mut, $stable, $shapeOnly) `>`
   }];
 
   let builders = [

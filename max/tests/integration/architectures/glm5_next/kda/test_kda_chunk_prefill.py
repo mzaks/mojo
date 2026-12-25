@@ -793,7 +793,9 @@ def _load_core(session: InferenceSession, routed: bool) -> Model:
                 for value in graph.inputs
             ]
             out = kda.kda_core(
-                qkv=F.concat([i[0], i[1], i[2]], axis=-1),
+                q=i[0],
+                k=i[1],
+                v=i[2],
                 q_conv=i[3],
                 k_conv=i[4],
                 v_conv=i[5],
@@ -801,7 +803,7 @@ def _load_core(session: InferenceSession, routed: bool) -> Model:
                 conv_rows=i[7],
                 raw_gate=i[8],
                 beta_logits=i[9],
-                output_gate=i[10],
+                norm_gate=F.sigmoid(i[10]),
                 a_log=i[11],
                 dt_bias=i[12],
                 norm_weight=i[13],

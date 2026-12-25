@@ -47,7 +47,7 @@ Partial-buffer layout (partition-last / contiguous):
 
 from std.collections import OptionalReg
 from max.gpu import WARP_SIZE, block_idx, lane_id, thread_idx
-from max.gpu.host import DeviceContext
+from max.gpu.host import DeviceContext, GridBlockLaunchConfig
 from std.math import ceildiv, exp
 from std.sys import llvm_intrinsic
 from std.utils.numerics import get_accum_type
@@ -60,7 +60,7 @@ from layout.layout import (
 
 from nn.attention.mha_mask import MHAMask
 from nn.attention.mha_operand import MHAOperand
-from nn.attention.gpu.nvidia.common import ImmutTileTensor1D
+from nn.attention.mha_utils import ImmutTileTensor1D
 
 comptime BN = 16  # KV keys per producer tile step
 comptime NEG_INF = Float32(-3.0e38)
@@ -165,15 +165,15 @@ def naive_fa_decode_apple_core[
     l_partial: TileTensor[
         p_type, p_layout, MutAnyOrigin, Engine=LPartialEngine
     ],
-    q: TileTensor[q_type, q_layout, ImmutAnyOrigin, Engine=QEngine],
+    q: TileTensor[q_type, q_layout, ImmAnyOrigin, Engine=QEngine],
     k: k_t,
     v: v_t,
     mask_functor: mask_t,
     valid_length: TileTensor[
-        .uint32, valid_length_layout, ImmutAnyOrigin, Engine=VLEngine
+        .uint32, valid_length_layout, ImmAnyOrigin, Engine=VLEngine
     ],
-    sink_weights: OptionalReg[
-        TileTensor[q_type, sink_layout, ImmutAnyOrigin, Engine=SinkEngine]
+    sink_weights: Optional[
+        TileTensor[q_type, sink_layout, ImmAnyOrigin, Engine=SinkEngine]
     ],
     scale: Float32,
     batch_size: Int32,
@@ -357,10 +357,14 @@ def naive_fa_decode_apple_core[
     # fa_prefill.mojo and amd-attention-sink-as-init-state.
     comptime if sink:
         if split_id == 0:
-            # Per-head sink weight from the nullable `OptionalReg[TileTensor]`
+            # Per-head sink weight from the nullable `Optional[TileTensor]`
             # (NOT a dangling pointer -- KB `unsafepointer-is-non-nullable`).
             # The deref is comptime-gated on `sink`, so None is never reached.
-            m = sink_weights.value().load[width=1]((head_id,)).cast[.float32]()
+            m = (
+                sink_weights.unsafe_value()
+                .load[width=1]((head_id,))
+                .cast[.float32]()
+            )
             l = Float32(1.0)
 
     for kv0 in range(start, end, BN):
@@ -463,17 +467,17 @@ def naive_fa_decode_apple_stitch[
         output_type, output_layout, MutAnyOrigin, Engine=OutEngine
     ],
     o_partial: TileTensor[
-        p_type, p_layout, ImmutAnyOrigin, Engine=OPartialEngine
+        p_type, p_layout, ImmAnyOrigin, Engine=OPartialEngine
     ],
     m_partial: TileTensor[
-        p_type, p_layout, ImmutAnyOrigin, Engine=MPartialEngine
+        p_type, p_layout, ImmAnyOrigin, Engine=MPartialEngine
     ],
     l_partial: TileTensor[
-        p_type, p_layout, ImmutAnyOrigin, Engine=LPartialEngine
+        p_type, p_layout, ImmAnyOrigin, Engine=LPartialEngine
     ],
     k: k_t,
     valid_length: TileTensor[
-        .uint32, valid_length_layout, ImmutAnyOrigin, Engine=VLEngine
+        .uint32, valid_length_layout, ImmAnyOrigin, Engine=VLEngine
     ],
     max_prompt_len: Int32,
     # Full key count for the dense decode path; mirrors the producer so the
@@ -575,11 +579,11 @@ def naive_fa_decode_apple[
     _use_valid_length: Bool = False,
     _is_cache_length_accurate: Bool = False,
 ](
-    q: TileTensor[mut=False, address_space=.GENERIC, ...],
+    q: TileTensor[mut=False, address_space=.generic, ...],
     k: k_t,
     v: v_t,
     mask_functor: mask_t,
-    output: TileTensor[mut=True, output_type, address_space=.GENERIC, ...],
+    output: TileTensor[mut=True, output_type, address_space=.generic, ...],
     valid_length: ImmutTileTensor1D[.uint32],
     scale: Float32,
     batch_size: Int,
@@ -589,7 +593,7 @@ def naive_fa_decode_apple[
     depth: Int,
     group: Int,
     ctx: DeviceContext,
-    sink_weights: OptionalReg[ImmutTileTensor1D[q.dtype]] = None,
+    sink_weights: Optional[ImmutTileTensor1D[q.dtype]] = None,
 ) raises:
     """Host launcher for the Apple split-K decode attention pair (decode-only).
 
@@ -746,8 +750,10 @@ def naive_fa_decode_apple[
                     Int32(depth),
                     Int32(group),
                     Int32(num_partitions),
-                    grid_dim=(num_partitions, batch_size, num_heads),
-                    block_dim=WARP_SIZE,
+                    execution_config=GridBlockLaunchConfig(
+                        grid_dim=(num_partitions, batch_size, num_heads),
+                        block_dim=WARP_SIZE,
+                    ),
                 )
 
     comptime stitch_kernel = naive_fa_decode_apple_stitch[
@@ -782,8 +788,10 @@ def naive_fa_decode_apple[
         Int32(num_heads),
         Int32(depth),
         Int32(num_partitions),
-        grid_dim=(num_heads, batch_size),
-        block_dim=depth,
+        execution_config=GridBlockLaunchConfig(
+            grid_dim=(num_heads, batch_size),
+            block_dim=depth,
+        ),
     )
 
     # Keep the partial buffers alive until both kernels have been enqueued.

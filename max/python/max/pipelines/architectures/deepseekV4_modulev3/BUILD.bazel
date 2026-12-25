@@ -10,7 +10,10 @@ filegroup(
 modular_py_library(
     name = "deepseekV4_modulev3",
     srcs = glob(["**/*.py"]),
-    data = [":recipe_configs"],
+    data = [
+        "formatspec.json",
+        ":recipe_configs",
+    ],
     deps = [
         requirement("numpy"),
         requirement("transformers"),
@@ -32,4 +35,9 @@ modular_py_library(
         "//max/python/max/pipelines/speculative",
         "//max/python/max/support",
     ],
+)
+
+exports_files(
+    ["formatspec.json"],
+    visibility = ["//formatspec:__subpackages__"],
 )

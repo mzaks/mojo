@@ -61,6 +61,20 @@ DeviceGraphBuilder::finalizeRecordingStream(
   return std::optional<DeviceGraphNode>(std::nullopt);
 }
 
+SMPartition::~SMPartition() = default;
+
+bool DeviceGraphBuilder::supportsSMPartitions() const { return false; }
+
+ErrorOr<SMPartitionSplit> DeviceGraphBuilder::splitSMs(uint32_t /*smCount*/) {
+  return Error("SM partitions are not supported on this backend");
+}
+
+ErrorOrSuccess DeviceGraphBuilder::setPartition(SMPartitionRef partition) {
+  if (partition)
+    return Error("SM partitions are not supported on this backend");
+  return success();
+}
+
 ErrorOr<DeviceBufferRef> DeviceGraphBuilder::createBuffer(size_t numBytes,
                                                           bool isHost) {
   if (!memoryPool)
@@ -218,20 +232,16 @@ RecordingDeviceContext::createHostBuffer(size_t byteSize) {
 
 ErrorOr<DeviceFunctionRef> RecordingDeviceContext::loadFunction(
     StringRef moduleName, StringRef functionName, StringRef code,
-    int32_t maxDynamicSharedBytes, StringRef debugLevel,
-    int32_t optimizationLevel) {
+    StringRef debugLevel, int32_t optimizationLevel) {
   return builder_->context().loadFunction(moduleName, functionName, code,
-                                          maxDynamicSharedBytes, debugLevel,
-                                          optimizationLevel);
+                                          debugLevel, optimizationLevel);
 }
 
 ErrorOr<DeviceFunctionRef> RecordingDeviceContext::loadFunctionWithDebugName(
     StringRef moduleName, StringRef functionName, StringRef code,
-    int32_t maxDynamicSharedBytes, StringRef debugLevel,
-    int32_t optimizationLevel, StringRef debugName) {
+    StringRef debugLevel, int32_t optimizationLevel, StringRef debugName) {
   return builder_->context().loadFunctionWithDebugName(
-      moduleName, functionName, code, maxDynamicSharedBytes, debugLevel,
-      optimizationLevel, debugName);
+      moduleName, functionName, code, debugLevel, optimizationLevel, debugName);
 }
 
 namespace {
@@ -269,7 +279,8 @@ ErrorOrSuccess RecordingDeviceContext::memAlloc(void **ptr, size_t byteSize,
 }
 
 ErrorOrSuccess RecordingDeviceContext::memWrap(void **devPtr, void *hostPtr,
-                                               size_t byteSize) {
+                                               size_t byteSize,
+                                               HostRegisterFlags flags) {
   // Registering would succeed; it is the unregister that has no event to be
   // ordered against here, so the handle's one guarantee would not hold.
   return Error("wrapHostMemory cannot be used during device graph recording: "

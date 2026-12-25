@@ -304,7 +304,7 @@ def kernel_load_K_fp8[
     comptime _K_SLOT_ROWS = _KV_BLOCK * _NUM_BLOCK_COLS_K
     comptime smem_layout_k = row_major[_K_SLOT_ROWS, _K_SUB_COLS]()
 
-    var k_smem = tt_stack_allocation[.float8_e4m3fn, address_space=.SHARED](
+    var k_smem = tt_stack_allocation[.float8_e4m3fn, address_space=.shared](
         smem_layout_k
     )
 
@@ -315,12 +315,12 @@ def kernel_load_K_fp8[
     comptime _total = _K_SLOT_ROWS * _K_SUB_COLS
     var i = tid
     while i < _total:
-        k_smem._storage[i] = src_swz_ptr[i]
+        k_smem._storage.unsafe_offset(i)[] = src_swz_ptr.unsafe_offset(i)[]
         i += 64
     barrier()
 
     # Allocate register tile and call load_K.
-    var k_reg = tt_stack_allocation[.float8_e4m3fn, address_space=.LOCAL](
+    var k_reg = tt_stack_allocation[.float8_e4m3fn, address_space=.local](
         _Op.K_LAYOUT
     )
     _Op.load_K(k_reg, k_smem)
@@ -339,7 +339,7 @@ def kernel_load_K_fp8[
             var frag = k_reg_v[rr, rc, 0]
             comptime for f in range(_F):
                 var idx = lid * _total_per_lane + (rr * _W + rc) * _F + f
-                dump_ptr[idx] = rebind[Float8_e4m3fn](frag[f])
+                dump_ptr.unsafe_offset(idx)[] = rebind[Float8_e4m3fn](frag[f])
 
 
 def test_load_K_fp8[
@@ -523,7 +523,7 @@ def kernel_load_V_fp8[
     comptime _V_SLOT_ROWS = _KV_BLOCK * _NUM_BLOCK_COLS_V
     comptime smem_layout_v = row_major[_V_SLOT_ROWS, _V_SUB_COLS]()
 
-    var v_smem = tt_stack_allocation[.float8_e4m3fn, address_space=.SHARED](
+    var v_smem = tt_stack_allocation[.float8_e4m3fn, address_space=.shared](
         smem_layout_v
     )
 
@@ -532,12 +532,12 @@ def kernel_load_V_fp8[
     comptime _total = _V_SLOT_ROWS * _V_SUB_COLS
     var i = tid
     while i < _total:
-        v_smem._storage[i] = src_ptr[i]
+        v_smem._storage.unsafe_offset(i)[] = src_ptr.unsafe_offset(i)[]
         i += 64
     barrier()
 
     # Allocate register tile and call load_V.
-    var v_reg = tt_stack_allocation[.float8_e4m3fn, address_space=.LOCAL](
+    var v_reg = tt_stack_allocation[.float8_e4m3fn, address_space=.local](
         _Op.V_LAYOUT
     )
     _Op.load_V(v_reg, v_smem)
@@ -555,7 +555,7 @@ def kernel_load_V_fp8[
             var frag = v_reg_v[rr, rc, 0]
             comptime for f in range(_F):
                 var idx = lid * _total_per_lane + (rr * _W + rc) * _F + f
-                dump_ptr[idx] = rebind[Float8_e4m3fn](frag[f])
+                dump_ptr.unsafe_offset(idx)[] = rebind[Float8_e4m3fn](frag[f])
 
 
 def test_load_V_fp8[

@@ -148,6 +148,24 @@ bool KGEN::isParameterizedType(Type type) {
       [&] { return isParameterizedTypeUncached(type); });
 }
 
+static bool isParameterizedAttrUncached(Attribute attr) {
+  SmallVector<ParamDeclRefAttr> paramDecls;
+  bool hasCtxEvalExpr = false;
+  size_t requiredSignatureDepth = 0;
+  collectParameterReferences(attr, paramDecls, hasCtxEvalExpr,
+                             requiredSignatureDepth);
+  return !paramDecls.empty() || hasCtxEvalExpr || requiredSignatureDepth != 0;
+}
+
+bool KGEN::isParameterizedAttr(Attribute attr) {
+  if (ParameterAttr::isSimpleConstant(attr))
+    return false;
+  return CompilerCaches::getOrCompute(
+      attr.getContext(), &CompilerCaches::parameterized,
+      attr.getAsOpaquePointer(),
+      [&] { return isParameterizedAttrUncached(attr); });
+}
+
 //===----------------------------------------------------------------------===//
 // ParameterEvaluationContext
 //===----------------------------------------------------------------------===//
@@ -186,7 +204,7 @@ FailureOr<TypedAttr> ParameterEvaluationContext::evaluateContextSpecific(
 }
 
 void ParameterEvaluationContext::emitMaterializationError(
-    const Twine & /*message*/) {
+    const Twine & /*message*/, MaterializationErrorKind /*kind*/) {
   // Base class does nothing - derived classes can override to emit diagnostics.
   // This is only meaningful in materialization contexts where the expression
   // will persist and be used. In non-materialization contexts (e.g.,
@@ -196,6 +214,29 @@ void ParameterEvaluationContext::emitMaterializationError(
 
 bool ParameterEvaluationContext::isMaterializationContext() const {
   return false;
+}
+
+/// Read the default from the IR declaration. A null result means no default;
+/// failure means the index did not name a field.
+FailureOr<TypedAttr> ParameterEvaluationContext::resolveStructFieldDefault(
+    ResolvedStructHandle resolved, size_t index) {
+  auto result = resolved.decl.getFieldDefault(index);
+  if (failed(result))
+    emitMaterializationError("struct field index " + Twine(index) +
+                             " is out of bounds");
+  return result;
+}
+
+/// The IR is already resolved in the base context. Inspect it directly so
+/// this query cannot dispatch to the parser's lazy initializer resolution.
+FailureOr<bool>
+ParameterEvaluationContext::hasStructFieldDefault(ResolvedStructHandle resolved,
+                                                  size_t index) {
+  auto result =
+      ParameterEvaluationContext::resolveStructFieldDefault(resolved, index);
+  if (failed(result))
+    return failure();
+  return static_cast<bool>(*result);
 }
 
 Operation *ParameterEvaluationContext::resolveConformanceForStruct(
@@ -339,7 +380,10 @@ SymTabEvaluationContext::inlineApply(ParamOperatorAttr apply) {
       // If generator takes input, we need to further evaluate the inlined
       // expression with the parameter binding provided by the apply.
       inlinedExpr = cast<GeneratorAttr>(inlinedExpr)
-                        .getSpecializedGenerator(paramBinding, this)
+                        .getSpecializedGenerator(
+                            ParamsBindingArrayAttr::get(
+                                inlinedExpr.getContext(), paramBinding),
+                            this)
                         .getInstantiatedValue();
     }
 
@@ -551,16 +595,29 @@ Attribute ParameterEvaluator::doReplace(Attribute attr, size_t depth) {
       result = replaceImpl(op.getOperands()[1], depth);
     if (!result)
       return nullptr;
+  } else if (auto chain = dyn_cast<PropositionChainAttr>(attr)) {
+    // Like `cond`, stop at a deciding operand and leave the rest unevaluated.
+    SmallVector<TypedAttr> operands;
+    for (TypedAttr operand : chain.getOperands()) {
+      auto newOperand = cast_if_present<TypedAttr>(replaceImpl(operand, depth));
+      if (!newOperand)
+        return nullptr;
+      if (PropositionChainAttr::isDecidingConstant(chain.getKind(), newOperand))
+        return newOperand;
+      operands.push_back(newOperand);
+    }
+    result = PropositionChainAttr::get(chain.getKind(), operands);
   } else if (auto bindParams = dyn_cast<BindParamsAttr>(attr)) {
     bool changed = false;
     // BindParamsAttr must always be re-created using an Evaluation Context.
-    SmallVector<TypedAttr> newParamValues;
-    for (TypedAttr param : bindParams.getParamValues()) {
+    SmallVector<TypedAttr> newBoundValues;
+    ParamsBindingArrayAttr params = bindParams.getParams();
+    for (TypedAttr param : params.getBoundValues()) {
       auto newParam = replaceImpl(param, depth);
       if (!newParam)
         return nullptr;
       changed |= newParam != param;
-      newParamValues.push_back(cast<TypedAttr>(newParam));
+      newBoundValues.push_back(cast<TypedAttr>(newParam));
     }
 
     Attribute newGenerator = replaceImpl(bindParams.getGenerator(), depth);
@@ -576,7 +633,9 @@ Attribute ParameterEvaluator::doReplace(Attribute attr, size_t depth) {
     if (changed) {
       TypedAttr result = BindParamsAttr::get(
           bindParams.getContext(), cast<TypedAttr>(newGenerator),
-          newParamValues, bindParams.getDischarged(), getEvaluationContext());
+          ParamsBindingArrayAttr::get(bindParams.getContext(),
+                                      params.getBoundMask(), newBoundValues),
+          bindParams.getDischarged(), newType, getEvaluationContext());
       if (!result)
         return nullptr;
       assert(isEqualCanon(result.getType(), newType) &&
@@ -669,9 +728,11 @@ Type ParameterEvaluator::doReplace(Type type, size_t depth) {
   result = tryConcretizeDeferredType(result, evaluationContext);
 
   // If an evaluatable type persists, try to simplify it with additional
-  // context.
+  // context. A type with an escaping parameter reference is still abstract, so
+  // do not evaluate it until that parameter is bound.
   if (evaluationContext) {
-    if (auto evalType = dyn_cast<ContextuallyEvaluatedTypeInterface>(result)) {
+    auto evalType = dyn_cast<ContextuallyEvaluatedTypeInterface>(result);
+    if (evalType && !EscapingReferenceFinder::check(result)) {
       FailureOr<Type> foldedType =
           evalType.evaluateWithContext(*evaluationContext);
       if (succeeded(foldedType))
@@ -702,7 +763,7 @@ void ParameterEvaluator::dump() const {
 
 std::optional<PartiallySpecializedInputParams>
 PartiallySpecializedInputParams::from(
-    ArrayRef<Type> paramTypes, ArrayRef<TypedAttr> paramBindings,
+    ArrayRef<Type> paramTypes, ParamsBindingArrayAttr paramBindings,
     ParameterEvaluationContext *evaluationContext,
     function_ref<InFlightDiagnostic()> emitErrorFn,
     const llvm::BitVector &dischargedBodyConstraints) {
@@ -731,9 +792,9 @@ PartiallySpecializedInputParams::from(
     return evaluator.getReboundType(type);
   };
 
-  for (auto [paramNo, valueX, type] :
-       llvm::enumerate(paramBindings, paramTypes)) {
-    auto value = valueX;
+  const TypedAttr *nextBoundValue = paramBindings.getBoundValues().begin();
+  for (auto [paramNo, isBound, type] :
+       llvm::enumerate(paramBindings.getBoundMask().asArrayRef(), paramTypes)) {
     // Bound parameters are allowed to refine the type of subsequent
     // parameters, e.g. in `<ty: type, fn: () -> !kgen.param<ty>>`, the
     // expected type of the second parameter will be refined when the first
@@ -741,8 +802,7 @@ PartiallySpecializedInputParams::from(
     auto remappedDeclType = remapType(type);
 
     // Even if we're skipping a binding site, we still need to remap the decl.
-    // TODO: Disallow UnboundAttr for skipping bindings.
-    if (::isa<UnboundAttr>(value)) {
+    if (!isBound) {
       // An unbound parameter stays a parameter of the specialized generator:
       // bind it to that generator's own variable at its new index.
       //
@@ -753,6 +813,7 @@ PartiallySpecializedInputParams::from(
       unboundParamTypes.push_back(remappedDeclType);
       evaluator.appendIndexBinding(value);
     } else {
+      TypedAttr value = *nextBoundValue++;
       // The value comes from the caller, one scope out, and may refer to
       // outer-context indexed parameters. Increase depth by one when pushing
       // into the current scope.

@@ -35,6 +35,7 @@
 #include "Support/Compiler/DiagnosticHandler.h"
 #include "Support/Compiler/Error.h"
 #include "Support/Compiler/ErrorTree.h"
+#include "Support/Compiler/Threading.h"
 #include "Support/DebugInfoDialect/IR/DebugInfoOps.h"
 #include "mlir/AsmParser/AsmParser.h"
 #include "mlir/Dialect/Index/IR/IndexDialect.h"
@@ -72,33 +73,7 @@ PImplNode::PImplNode(PParamNode *parent)
   return mutex;
 }
 
-void PImplNode::setToError(ErrorTree &&err) {
-  if (error) {
-#ifndef MODULAR_PRODUCTION
-    std::lock_guard<std::mutex> guard(getGlobalMutex());
-    llvm::errs() << "INTERNAL ELABORATOR ERROR PROCESSING: ";
-    if (parent && parent->gen)
-      llvm::errs() << parent->getMangledName().strref();
-    else if (inst)
-      llvm::errs() << inst.getName();
-    else
-      llvm::errs() << "[ROOT NODE]";
-    llvm::errs() << "\n";
-    ErrorLimit errorLimit{this->getEvaluator().getErrorLimit(), 0};
-
-    emitLimitedError(
-        [&] {
-          return std::move(*error).emit(
-              [](Location loc) { return mlir::emitError(loc); }, "HERE",
-              this->getEvaluator().getElabErrorIncludePrelude());
-        },
-        errorLimit);
-#endif // MODULAR_PRODUCTION
-    llvm_unreachable("impl node already has an error");
-  }
-  hasError.store(true);
-  error = std::move(err);
-}
+void PImplNode::setToError(ErrorTree &&err) { setFirstError(std::move(err)); }
 
 void PParamNode::emplace() {
   if (done.exchange(DoneState::DONE) == DoneState::NOT_DONE)
@@ -138,10 +113,10 @@ void ParametricExpansionGraph::didCompleteTask() {
 void ParametricExpansionGraph::didAddTask() { ++numOutstandingResources; }
 
 ErrorTreeOr<PImplNode *> PParamNode::getFirstConcreteNode() {
-  if (!impl.error)
-    return &impl;
-  return ErrorTree(gen.getLoc(), "function instantiation failed 2",
-                   impl.error->copy());
+  if (auto err = impl.copyError())
+    return ErrorTree(gen.getLoc(), "function instantiation failed 2",
+                     std::move(*err));
+  return &impl;
 }
 
 ErrorTreeOr<FuncOp> PParamNode::getFirstConcreteFunc() {
@@ -154,10 +129,10 @@ ErrorTreeOr<FuncOp> PParamNode::getFirstConcreteFunc() {
 }
 
 ErrorTreeOrSuccess PParamNode::collectErrorsOrSuccess() {
-  if (!impl.error)
-    return success();
-  return ErrorTree(gen.getLoc(), "function instantiation failed 1",
-                   impl.error->copy());
+  if (auto err = impl.copyError())
+    return ErrorTree(gen.getLoc(), "function instantiation failed 1",
+                     std::move(*err));
+  return success();
 }
 
 #define HANDLE_EVALUATOR_CONC(VAR, INODE, LOC, EXPR)                           \
@@ -462,12 +437,17 @@ ParametricElaborator::getConcreteFunction(PImplNode *parent, Location loc,
   // If this doesn't reference anything in the existing module, then it must
   // refer to a concrete function in the new module.
   if (!gen) {
-    return concreteNodes.read([name](auto &insts) {
+    FuncOp func = concreteNodes.read([name](auto &insts) {
       auto iter = insts.find(name);
       if (iter == insts.end())
         return FuncOp();
       return cast<FuncOp>(iter->second->inst);
     });
+    if (!func) {
+      return ErrorTree(loc, "no concrete function for symbol '@" +
+                                name.getValue().str() + "'");
+    }
+    return func;
   }
 
   auto vals =
@@ -889,7 +869,7 @@ concretizeLocsInScope(iterator_range<Block::iterator> scope, PImplNode *inode) {
     });
   }
   inode->blocker.reset();
-  return success(!inode->error);
+  return success(!inode->recordedError());
 }
 
 /// Concretizes the locations of all operations within scope bound by the
@@ -1457,7 +1437,7 @@ void ParametricElaborator::completeImplNodeProcessing(PImplNode *inode) {
   // NOTE: This is one of the two spots where an ImplNode may be accessed in
   // parallel. Synchronize the error state check using an atomic. Any data race
   // here is benign but this makes TSAN happy.
-  bool hasError = inode->hasError.load();
+  bool hasError = inode->recordedError();
   if ((!hasError && (--inode->numDependencies != 0)) ||
       inode->done.exchange(true)) {
     signalWorklist();
@@ -1492,14 +1472,14 @@ void ParametricElaborator::completeImplNodeProcessing(PImplNode *inode) {
     // Check intra-SCC edges that were removed to break the cycle. Any callee
     // that errored during the first pass needs to propagate its error here.
     for (auto [loc, genNode] : inode->sccRemovedDeps) {
-      if (inode->error)
+      if (inode->recordedError())
         break;
       if (failed(collectConcreteImplementations(loc, inode, genNode)))
         break;
     }
     inode->sccRemovedDeps.clear();
 
-    if (!inode->error)
+    if (!inode->recordedError())
       finalizeInstance(inode);
   }
 
@@ -1545,7 +1525,8 @@ LogicalResult ParametricElaborator::processImplNode(PImplNode *inode) {
     ElaborationState result = processScope(inode, item);
     if (result.isError()) {
       // Interrupt indicates a fatal error.
-      assert(inode->error && "node processing interrupted but no error set");
+      assert(inode->recordedError() &&
+             "node processing interrupted but no error set");
       return success();
     }
     if (result.shouldSkipFrame()) {
@@ -1562,12 +1543,12 @@ LogicalResult ParametricElaborator::processImplNode(PImplNode *inode) {
     assert(inode->stack.size() == size && "new frame with no skip");
     assert(item.ops.empty() && "advance did not exhaust worklist");
     if (item.onComplete && failed(item.onComplete(inode))) {
-      assert(inode->error && "callback failed but no error set");
+      assert(inode->recordedError() && "callback failed but no error set");
       return success();
     }
     inode->stack.pop_back();
   }
-  assert(!inode->error && "unexpected error");
+  assert(!inode->recordedError() && "unexpected error");
   return success();
 }
 
@@ -2017,7 +1998,7 @@ ParametricElaborator::bundleCompileOffloadOp(CompileOffloadOp op,
     auto pair = iter->second.insert(
         {symbol.getInstantiatedFuncSymbol(),
          OffloadInfo::KernelInfo{
-             name, offloadInfo.numKernels, {}, sourceName}});
+             name, offloadInfo.numKernels, {}, sourceName, {}}});
 
     if (pair.second)
       offloadInfo.numKernels += 1;
@@ -2472,14 +2453,15 @@ bool ParametricElaborator::diagnoseAndBreakRecursion(
 // ParametricElaborator::run
 //===----------------------------------------------------------------------===//
 
-static WalkResult rewriteCompileOffloadOp(
+/// Replaces `op` with its offload compilation result, or returns an error if
+/// `compiledOffload` has no result for it. Several threads call this at once,
+/// so it only reads `compiledOffload`.
+static std::optional<ErrorTree> rewriteCompileOffloadOp(
     CompileOffloadOp op, Location loc,
-    DenseMap<TargetInfoAttr,
-             llvm::DenseMap<std::string,
-                            DenseMap<uint64_t, OffloadCompilationResult>>>
-        &compiledOffload,
-    bool &failed, ErrorLimit &errorLimit, bool errorIncludePrelude) {
-  // Plug offload compilation results as strings back to the elaborated IR.
+    const DenseMap<TargetInfoAttr,
+                   llvm::DenseMap<std::string,
+                                  DenseMap<uint64_t, OffloadCompilationResult>>>
+        &compiledOffload) {
   auto kernelId = cast<IntegerAttr>(op.getKernelIDAttr()).getInt();
   EmitAs emissionKind = cast<EmitAsAttr>(op.getEmissionKindAttr()).getValue();
   TargetInfoAttr target =
@@ -2487,67 +2469,24 @@ static WalkResult rewriteCompileOffloadOp(
   std::string groupKey = makeOffloadGroupKey(op);
 
   auto targetIter = compiledOffload.find(target);
-  if (targetIter == compiledOffload.end()) {
-    ErrorTree compileOffloadError(loc, "compile offload result missing target");
-
-    emitLimitedError(
-        [&] {
-          return std::move(compileOffloadError)
-              .emit([](Location loc) { return mlir::emitError(loc); },
-                    "Compile offload failed.", errorIncludePrelude);
-        },
-        errorLimit);
-    failed = true;
-    return WalkResult::interrupt();
-  }
+  if (targetIter == compiledOffload.end())
+    return ErrorTree(loc, "compile offload result missing target");
 
   auto iter0 = targetIter->second.find(groupKey);
-  if (iter0 == targetIter->second.end()) {
-    ErrorTree compileOffloadError(
-        loc,
-        "compile offload result missing emissionOptions \"" + groupKey + "\"");
-    emitLimitedError(
-        [&] {
-          return std::move(compileOffloadError)
-              .emit([](Location loc) { return mlir::emitError(loc); },
-                    "Compile offload failed.", errorIncludePrelude);
-        },
-        errorLimit);
-    failed = true;
-    return WalkResult::interrupt();
-  }
+  if (iter0 == targetIter->second.end())
+    return ErrorTree(loc, "compile offload result missing emissionOptions \"" +
+                              groupKey + "\"");
 
   auto iter = iter0->second.find(kernelId);
-  if (iter == iter0->second.end()) {
-    ErrorTree compileOffloadError(loc,
-                                  "compile offload result missing kernelId " +
-                                      std::to_string(kernelId));
-    emitLimitedError(
-        [&] {
-          return std::move(compileOffloadError)
-              .emit([](Location loc) { return mlir::emitError(loc); },
-                    "Compile offload failed.", errorIncludePrelude);
-        },
-        errorLimit);
-    failed = true;
-    return WalkResult::interrupt();
-  }
+  if (iter == iter0->second.end())
+    return ErrorTree(loc, "compile offload result missing kernelId " +
+                              std::to_string(kernelId));
 
-  ImplicitLocOpBuilder b(op.getLoc(), OpBuilder(op));
-  StringAttr content = iter->second.contents[emissionKind];
-  StringAttr moduleName = iter->second.moduleNames[emissionKind];
-  auto structType = StructType::get(op->getContext(),
-                                    {content.getType(), moduleName.getType()});
-
-  SmallVector<Value> values;
-  values.push_back(ParamConstantOp::create(b, content));
-  values.push_back(ParamConstantOp::create(b, moduleName));
-  auto newOp = StructCreateOp::create(b, op->getLoc(), structType, values);
-
-  op->replaceUsesOfWith(op.getResult(), newOp);
-  op.replaceAllUsesWith(newOp.getResult());
-  op.erase();
-  return WalkResult::advance();
+  if (auto error = materializeOffloadResult(
+          op, iter->second.contents.lookup(emissionKind),
+          iter->second.moduleNames.lookup(emissionKind)))
+    return error.takeError();
+  return std::nullopt;
 }
 
 LogicalResult ParametricElaborator::run(
@@ -2740,7 +2679,7 @@ LogicalResult ParametricElaborator::run(
     VerboseCompilerTimeTraceScope traceScope(
         "processGen", [name = node.gen.getName()] { return name.str(); });
     // Erase all erroneous instances.
-    if (node.impl.error) {
+    if (node.impl.recordedError()) {
       node.impl.inst.erase();
       continue;
     }
@@ -2769,23 +2708,48 @@ LogicalResult ParametricElaborator::run(
   theModule.getBody()->erase();
   theModule.getBodyRegion().push_back(newBlock);
 
-  renameFunctions(theModule, target.isGPU(), failed);
+  renameFunctions(theModule, sanitizesSymbolNames(target), failed);
 
-  theModule.walk([&](Operation *op) {
-    if (auto offloadOp = dyn_cast<CompileOffloadOp>(op)) {
-      // Plug offload compilation results as strings back to the elaborated IR.
-      rewriteCompileOffloadOp(offloadOp, theModule.getLoc(), compiledOffload,
-                              failed, errorLimit,
-                              options.elaborationErrorIncludePrelude);
-    } else if (auto isCompileTime =
-                   dyn_cast<IsRunInComptimeInterpreterOp>(op)) {
-      // Rewrite IsCompileTimeOp to cpuDevice value as always false.
-      OpBuilder b(op);
-      isCompileTime->replaceAllUsesWith(ParamConstantOp::create(
-          b, op->getLoc(), SIMDAttr::getScalarBool(b.getContext(), false)));
-      op->erase();
+  // Rewrite each top-level op in parallel. Emit the errors afterward, in module
+  // order, so the error limit keeps the same errors at every thread count.
+  SmallVector<Operation *, 0> topLevelOps;
+  for (Operation &op : theModule.getOps())
+    topLevelOps.push_back(&op);
+  SmallVector<SmallVector<ErrorTree>, 0> rewriteErrors = parallelMap(
+      theModule->getContext(), topLevelOps, [&](Operation *topLevelOp) {
+        SmallVector<ErrorTree> errors;
+        topLevelOp->walk([&](Operation *op) {
+          if (auto offloadOp = dyn_cast<CompileOffloadOp>(op)) {
+            // Plug offload compilation results as strings back to the
+            // elaborated IR.
+            if (std::optional<ErrorTree> error = rewriteCompileOffloadOp(
+                    offloadOp, theModule.getLoc(), compiledOffload))
+              errors.push_back(std::move(*error));
+          } else if (auto isCompileTime =
+                         dyn_cast<IsRunInComptimeInterpreterOp>(op)) {
+            // Rewrite IsCompileTimeOp to cpuDevice value as always false.
+            OpBuilder b(op);
+            isCompileTime->replaceAllUsesWith(ParamConstantOp::create(
+                b, op->getLoc(),
+                SIMDAttr::getScalarBool(b.getContext(), false)));
+            op->erase();
+          }
+        });
+        return errors;
+      });
+  for (SmallVector<ErrorTree> &errors : rewriteErrors) {
+    for (ErrorTree &error : errors) {
+      emitLimitedError(
+          [&] {
+            return std::move(error).emit(
+                [](Location loc) { return mlir::emitError(loc); },
+                "Compile offload failed.",
+                options.elaborationErrorIncludePrelude);
+          },
+          errorLimit);
+      failed = true;
     }
-  });
+  }
 
   if (config.printStats) {
     reportElaborationStats(target.isGPU(), options,

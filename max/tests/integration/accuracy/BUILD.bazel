@@ -398,27 +398,6 @@ modular_py_library(
 )
 
 modular_py_binary(
-    name = "dataset_eval_matrix",
-    srcs = ["dataset_eval_matrix.py"],
-    imports = ["."],
-    deps = [
-        ":pipeline_matrix",
-        requirement("click"),
-    ],
-)
-
-modular_py_test(
-    name = "test_dataset_eval_matrix",
-    size = "small",
-    srcs = ["test_dataset_eval_matrix.py"],
-    imports = ["."],
-    deps = [
-        ":dataset_eval_matrix",
-        requirement("click"),
-    ],
-)
-
-modular_py_binary(
     name = "llm_fuzz_matrix",
     srcs = ["llm_fuzz_matrix.py"],
     imports = ["."],
@@ -469,7 +448,10 @@ modular_py_test(
     size = "small",
     srcs = glob(["llm_fuzz/test_*.py"]),
     imports = ["llm_fuzz"],
-    deps = [":llm_fuzz"],
+    deps = [
+        ":llm_fuzz",
+        requirement("jsonschema"),
+    ],
 )
 
 modular_py_binary(

@@ -19,7 +19,7 @@ from std.collections.string.string_span import _get_kgen_string
 from std.compile import compile_info
 from std.sys import llvm_intrinsic
 from std.sys.info import CompilationTarget
-from std.testing import TestSuite, assert_false, assert_true
+from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
 from std._gpu.host.info import TargetAcceleratorCollection
 
@@ -37,12 +37,11 @@ from max._plugin import (
 )
 from max._plugin._trait import DefaultMaxPluginHooks
 from max._plugin.cuda import CudaMaxPlugin, CudaMaxPluginHooks
-from max._plugin.cuda.targets import CudaTargets
+from max._plugin.cuda.targets import A100, CudaTargets
 from max._plugin.hip import HipMaxPlugin, HipMaxPluginHooks
-from max._plugin.hip.targets import HipTargets
+from max._plugin.hip.targets import HipTargets, MI300X
 from max._plugin.metal import MetalMaxPlugin, MetalMaxPluginHooks
-from max._plugin.metal.targets import MetalTargets
-from max.gpu.host import get_gpu_target
+from max._plugin.metal.targets import MetalM4, MetalTargets
 from max.gpu.sync import barrier
 from max.gpu.sync.sync import _BarrierPluginHookFnType
 
@@ -58,12 +57,12 @@ struct PayloadMaxPlugin(MaxPlugin):
     """A MAX plugin that reaches a target only through its payload."""
 
     comptime name: __mlir_type.`!kgen.string` = _get_kgen_string["payload"]()
-    comptime HookFor = PayloadMaxPluginHooks[_]
+    comptime HookFor[target: CompilationTarget] = PayloadMaxPluginHooks
 
 
-struct PayloadMaxPluginHooks[target: CompilationTarget](MaxPluginHooks):
-    comptime _raw_mlir_target = Self.target._mlir_value
+struct PayloadMaxPluginHooks(MaxPluginHooks):
     comptime warp_size = 32
+    comptime ExecutionConfigType = DefaultMaxPluginHooks.ExecutionConfigType
     comptime barrier_fn: OptionalReg[_BarrierPluginHookFnType] = _marker_barrier
 
 
@@ -71,11 +70,11 @@ struct PayloadStdPlugin(StdPlugin):
     """A stdlib plugin whose name no MAX registry lists."""
 
     comptime name: __mlir_type.`!kgen.string` = _get_kgen_string["vendor"]()
-    comptime HookFor = PayloadStdPluginHooks[_]
+    comptime HookFor[target: CompilationTarget] = PayloadStdPluginHooks
 
 
-struct PayloadStdPluginHooks[target: CompilationTarget](PluginHooks):
-    comptime device_kind = TargetDeviceKind.gpu
+struct PayloadStdPluginHooks(PluginHooks):
+    comptime device_kind = TargetDeviceKind.gpu()
 
 
 # Named only by its triple, as `--target-triple` builds it: no
@@ -98,7 +97,7 @@ comptime _payload_target = CompilationTarget[
     _mlir_value=__mlir_attr[
         `#kgen.target<triple = "nvptx64-nvidia-cuda", `,
         `opaque_plugin = `,
-        TypeList.of[PayloadMaxPlugin]().values,
+        TypeList.Of[PayloadMaxPlugin]().values,
         `, `,
         `arch = "sm_80", `,
         `features = "+ptx81", `,
@@ -115,7 +114,7 @@ comptime _vendor_target = CompilationTarget[
     _mlir_value=__mlir_attr[
         `#kgen.target<triple = "nvptx64-nvidia-cuda", `,
         `opaque_plugin = `,
-        TypeList.of[PayloadStdPlugin, PayloadMaxPlugin]().values,
+        TypeList.Of[PayloadStdPlugin, PayloadMaxPlugin]().values,
         `, `,
         `arch = "sm_80", `,
         `features = "+ptx81", `,
@@ -131,7 +130,7 @@ comptime _vendor_target = CompilationTarget[
 comptime _default_payload_target = CompilationTarget[
     _mlir_value=__mlir_attr[
         `#kgen.target<triple = "nvptx64-nvidia-cuda", opaque_plugin = `,
-        TypeList.of[DefaultMaxPlugin]().values,
+        TypeList.Of[DefaultMaxPlugin]().values,
         `, arch = "sm_80"> : !kgen.target`,
     ]
 ]()
@@ -143,7 +142,7 @@ comptime _std_only_target = CompilationTarget[
     _mlir_value=__mlir_attr[
         `#kgen.target<triple = "nvptx64-nvidia-cuda", `,
         `opaque_plugin = `,
-        TypeList.of[PayloadStdPlugin]().values,
+        TypeList.Of[PayloadStdPlugin]().values,
         `, `,
         `arch = "sm_80", `,
         `features = "+ptx81", `,
@@ -161,27 +160,19 @@ def _compile_barrier_kernel[target: CompilationTarget]() raises -> String:
     def kernel():
         barrier()
 
-    return String(compile_info[kernel, emission_kind="llvm", target=target]())
+    return String(compile_info[kernel, emission_kind=.llvm, target=target]())
 
 
 def test_payload_names_the_plugin() raises:
-    comptime assert (
-        MaxPluginForTarget[_payload_target]
-        == PayloadMaxPluginHooks[_payload_target]
-    )
+    comptime assert MaxPluginForTarget[_payload_target] == PayloadMaxPluginHooks
     var llvm = _compile_barrier_kernel[_payload_target]()
     assert_true("@llvm.nvvm.membar.gl()" in llvm, llvm)
     assert_false("@llvm.nvvm.barrier" in llvm, llvm)
 
 
 def test_payload_plugins_need_no_registry_entry() raises:
-    comptime assert (
-        _vendor_target.stdlib_plugin == PayloadStdPluginHooks[_vendor_target]
-    )
-    comptime assert (
-        MaxPluginForTarget[_vendor_target]
-        == PayloadMaxPluginHooks[_vendor_target]
-    )
+    comptime assert _vendor_target.stdlib_plugin == PayloadStdPluginHooks
+    comptime assert MaxPluginForTarget[_vendor_target] == PayloadMaxPluginHooks
     assert_true(
         "@llvm.nvvm.membar.gl()" in _compile_barrier_kernel[_vendor_target]()
     )
@@ -189,31 +180,30 @@ def test_payload_plugins_need_no_registry_entry() raises:
 
 def test_payload_default_wins_over_name_list() raises:
     comptime assert (
-        MaxPluginForTarget[_default_payload_target]
-        == DefaultMaxPluginHooks[_default_payload_target]
+        MaxPluginForTarget[_default_payload_target] == DefaultMaxPluginHooks
     )
 
 
 def test_builtin_targets_carry_their_plugin() raises:
-    comptime nvidia = get_gpu_target["sm_80"]()
-    comptime amd = get_gpu_target["mi300x"]()
-    comptime apple = get_gpu_target["apple-m4"]()
+    comptime nvidia = A100
+    comptime amd = MI300X
+    comptime apple = MetalM4
     # The plugin comes from the payload, not from a registry entry.
     comptime assert (
-        nvidia._first_conforming_plugin[MaxPlugin, default=DefaultMaxPlugin]
+        nvidia._FirstConformingPlugin[MaxPlugin, Default=DefaultMaxPlugin]
         == CudaMaxPlugin
     )
     comptime assert (
-        amd._first_conforming_plugin[MaxPlugin, default=DefaultMaxPlugin]
+        amd._FirstConformingPlugin[MaxPlugin, Default=DefaultMaxPlugin]
         == HipMaxPlugin
     )
     comptime assert (
-        apple._first_conforming_plugin[MaxPlugin, default=DefaultMaxPlugin]
+        apple._FirstConformingPlugin[MaxPlugin, Default=DefaultMaxPlugin]
         == MetalMaxPlugin
     )
     comptime assert MaxPluginForTarget[nvidia] == CudaMaxPluginHooks[nvidia]
     comptime assert MaxPluginForTarget[amd] == HipMaxPluginHooks[amd]
-    comptime assert MaxPluginForTarget[apple] == MetalMaxPluginHooks[apple]
+    comptime assert MaxPluginForTarget[apple] == MetalMaxPluginHooks
     var llvm = _compile_barrier_kernel[nvidia]()
     assert_true("@llvm.nvvm.barrier" in llvm, llvm)
     assert_false("@llvm.nvvm.membar.gl()" in llvm, llvm)
@@ -234,10 +224,24 @@ def test_builtin_warp_sizes_match_target_tables() raises:
     _assert_warp_sizes_match_table[MetalTargets]()
 
 
+def _assert_gpu_info_matches_table[C: TargetAcceleratorCollection]() raises:
+    comptime for idx in range(C.TARGETS.length):
+        comptime entry = C.TARGETS[idx]
+        # B100 shares its target with B200, whose info the target carries.
+        comptime if entry.gpu_info.name != "B100":
+            comptime target = CompilationTarget[_mlir_value=entry.mlir_target]()
+            assert_equal(target.gpu_info(), materialize[entry.gpu_info]())
+
+
+def test_builtin_targets_carry_their_gpu_info() raises:
+    _assert_gpu_info_matches_table[CudaTargets]()
+    _assert_gpu_info_matches_table[HipTargets]()
+    _assert_gpu_info_matches_table[MetalTargets]()
+
+
 def test_unlisted_stdlib_plugin_gets_default() raises:
     comptime assert (
-        MaxPluginForTarget[_std_only_target]
-        == DefaultMaxPluginHooks[_std_only_target]
+        MaxPluginForTarget[_std_only_target] == DefaultMaxPluginHooks
     )
 
 
@@ -257,7 +261,7 @@ def test_bare_triple_follows_vendor() raises:
         ]
     ]()
     comptime assert MaxPluginForTarget[amd] == HipMaxPluginHooks[amd]
-    comptime assert MaxPluginForTarget[apple] == MetalMaxPluginHooks[apple]
+    comptime assert MaxPluginForTarget[apple] == MetalMaxPluginHooks
 
 
 def main() raises:

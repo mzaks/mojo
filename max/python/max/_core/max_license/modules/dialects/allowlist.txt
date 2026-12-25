@@ -104,18 +104,16 @@ MOComposite_DistributedAllGatherGatedResidualRMSNormOp # CompositeDistributedAll
 MOComposite_DistributedAllGatherRMSNormOp            # CompositeDistributedAllgatherRmsNormOp
 MOComposite_DistributedAllGatherRMSNormQuantMXFP8Op  # CompositeDistributedAllgatherRmsNormQuantMxfp8Op
 MOComposite_DistributedAllGatherRMSNormQuantMXFP6Op  # CompositeDistributedAllgatherRmsNormQuantMxfp6Op
+MOComposite_DistributedAllReduceRMSNormExitConcatOp # CompositeDistributedAllreduceRmsNormExitConcatOp
 MOComposite_DistributedAllReduceRMSNormOp            # CompositeDistributedAllreduceRmsNormOp
 MOComposite_DistributedAllReducePostNormResidualRMSNormOp # CompositeDistributedAllreducePostNormResidualRmsNormOp
 MOComposite_DistributedReduceScatterRMSNormOp        # CompositeDistributedReduceScatterRmsNormOp
 MOComposite_FusedMatmulAddOp                         # CompositeMatmulAddOp; declares output params; graph.py reaches it structurally
 MOComposite_GroupedMatmulBlockScaledOp               # CompositeGroupedMatmulBlockScaledOp
 MOComposite_GroupedMatmulSwigluNvfp4Op               # CompositeGroupedMatmulSwigluNvfp4Op
-MOComposite_LayerNormRopeRaggedOp                    # CompositeLayerNormRopeRaggedOp; declares output params; graph.py reaches it structurally
 MOComposite_QuantizeDynamicScaledFP8Op               # CompositeQuantizeDynamicScaledFp8Op
-MOComposite_RMSNormResidualAddOp                     # CompositeRmsNormResidualAddOp; declares output params; graph.py reaches it structurally
-MOComposite_ReduceRMSNormFusedResidualAddOp          # CompositeRmsNormFusedResidualAddOp; declares output params; graph.py reaches it structurally
+MOComposite_ReduceLayerNormOp                        # CompositeReduceLayerNormOp
 MOComposite_ReduceRMSNormOp                          # CompositeReduceRmsNormOp
-MOComposite_ReduceRMSNormRoPEOp                      # CompositeRmsNormRopeOp; declares output params; graph.py reaches it structurally
 MOComposite_ReduceSoftmaxOp                          # CompositeReduceSoftmaxOp
 MOComposite_RopeRaggedOp                             # CompositeRopeRaggedOp
 MODialect                                            # required: module docstring for mo.cpp
@@ -123,8 +121,10 @@ MOShape_FromTensorOp                                 # ShapeFromTensorOp
 MOShape_ToTensorOp                                   # ShapeToTensorOp
 MOStatic_BroadcastToOp                               # StaticBroadcastToOp
 MOStatic_ReshapeOp                                   # StaticReshapeOp
+MOStatic_SliceOp                                     # StaticSliceOp
 MO_AbsOp                                             # AbsOp
 MO_AddOp                                             # AddOp
+MO_AllGatherConcatOp                                 # DistributedAllgatherConcatOp
 MO_AllGatherOp                                       # DistributedAllgatherOp
 MO_AllReduceSumOp                                    # DistributedAllreduceSumOp
 MO_AllToAllOp                                        # DistributedAllToAllOp
@@ -190,7 +190,6 @@ MO_GreaterOp                                         # GreaterOp
 MO_IndexToTensorOp                                   # IndexToTensorOp
 MO_IsInfOp                                           # IsInfOp
 MO_IsNaNOp                                           # IsNanOp
-MO_LayerNormOp                                       # ReduceLayerNormOp
 MO_LayoutAttr                                        # LayoutAttr
 MO_Log1pOp                                           # Log1pOp
 MO_LogOp                                             # LogOp
@@ -208,7 +207,6 @@ MO_NegativeOp                                        # NegativeOp
 MO_NonMaximumSuppressionOp                           # NonMaximumSuppressionOp
 MO_NotEqualOp                                        # NotEqualOp
 MO_NotOp                                             # NotOp
-MO_Opaque                                            # OpaqueType
 MO_OrOp                                              # OrOp
 MO_OutputOp                                          # OutputOp
 MO_PadConstantOp                                     # PadConstantOp
@@ -217,6 +215,8 @@ MO_PadRepeatOp                                       # PadRepeatOp
 MO_ParallelOp                                        # ParallelOp
 MO_ParamDeclaration                                  # ParamDeclarationInterface
 MO_PowOp                                             # PowOp
+MO_PureAllGatherOp                                   # DistributedPureAllgatherOp
+MO_PureAllReduceSumOp                                # DistributedPureAllreduceSumOp
 MO_RandomNormalOp                                    # RandomNormalOp
 MO_RandomUniformOp                                   # RandomUniformOp
 MO_RangeOp                                           # RangeOp
@@ -224,7 +224,6 @@ MO_RebindOp                                          # RebindOp
 MO_ReduceAddOp                                       # ReduceAddOp
 MO_ReduceGroupNormOp                                 # ReduceGroupNormOp
 MO_ReduceMaxOp                                       # ReduceMaxOp
-MO_ReduceMinAndMaxOp                                 # ReduceReduceMinAndMaxOp; declares output params; graph.py reaches it structurally
 MO_ReduceMinOp                                       # ReduceMinOp
 MO_ReduceMulOp                                       # ReduceMulOp
 MO_ReduceScatterSumOp                                # DistributedReducescatterSumOp

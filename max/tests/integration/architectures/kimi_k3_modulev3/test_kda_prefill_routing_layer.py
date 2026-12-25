@@ -23,6 +23,12 @@ conditional beside it; the op picks the recurrence at execute time.
 Virtual devices must be configured before the process opens its first one,
 so this is its own target: no test here may create a device outside the
 context manager.
+
+One more trace covers the other arm: a layer holding a speculative verify's
+binding, whose graph runs the fused verify op. There the gate's up projection
+is the op's own work, so the graph holds two matmuls per device instead of
+three -- that trace is what pins the fold, and a control that turns it off
+proves the assertion can fail.
 """
 
 from __future__ import annotations
@@ -38,11 +44,14 @@ from max.driver import (
     set_virtual_device_target_arch,
 )
 from max.dtype import DType
+from max.graph import ops
+from max.nn._graph_ops.state_space import verify_width_operand
 from max.pipelines.architectures.kimi_k3_modulev3.layers.kda_attention import (
+    KdaVerifyBinding,
     KimiK3KDAAttention,
     tensor_parallel_kda_attention,
 )
-from max.tensor import Tensor, default_device
+from max.tensor import Tensor, compilation, default_device
 from max.tensor.sharding import (
     BufferLayout,
     DeviceMesh,
@@ -58,6 +67,12 @@ HIDDEN = 64
 CONV_KERNEL = 4
 BATCH = 2
 SLOTS = 4
+VERIFY_WINDOW = 8
+"""The verify ring's length: one anchor row plus K3's seven drafts."""
+RING_ROWS = 2 * BATCH + 3
+"""Ring rows the trace binds: more than the batch, so no row is ambiguous."""
+RING_STRIDE = 3 * HEAD_DIM
+"""The ring record's `decay | key | update_factor` stride, unpadded."""
 
 
 @contextmanager
@@ -72,19 +87,12 @@ def _virtual_gfx950(n_devices: int) -> Iterator[None]:
         set_virtual_device_count(0)
 
 
-def _trace_layer(
-    n_devices: int, axis: str, shard_heads: bool, narrow_weight: bool = False
-) -> str:
+def _trace_layer(n_devices: int, axis: str, shard_heads: bool) -> str:
     """Traces the KDA layer over a mesh of ``n_devices`` virtual devices.
 
     ``shard_heads`` splits the 96 heads across a ``tp`` axis, as the model
     does under tensor parallelism; otherwise the layers run replicated on an
     ``ep`` axis, as the pure-EP deployment builds them.
-
-    A layer declares its fused q/k/v/g/beta weight wide enough for the gate's
-    rows, the width the checkpoint adapter fills (``fuse_qkvgb_for_tp``).
-    ``narrow_weight`` replaces it with the five-block weight a loader that
-    does not fuse the gate leaves behind, which keeps the gate's own GEMV.
     """
     with _virtual_gfx950(n_devices):
         mesh = DeviceMesh(
@@ -93,19 +101,13 @@ def _trace_layer(
             axis_names=(axis,),
         )
         with F.lazy(), default_device(mesh):
-            tp_size = n_devices if shard_heads else 1
             layer = KimiK3KDAAttention(
                 hidden_size=HIDDEN,
                 num_heads=HEADS,
                 head_dim=HEAD_DIM,
                 conv_kernel_size=CONV_KERNEL,
                 gate_lower_bound=-5.0,
-                tp_size=tp_size,
             )
-            if narrow_weight:
-                layer.qkvg_proj.weight = Tensor.zeros(
-                    [narrow_qkvg_rows(tp_size), HIDDEN], dtype=DType.bfloat16
-                )
             if shard_heads:
                 layer = tensor_parallel_kda_attention(layer, mesh)
             inner = HEADS * HEAD_DIM
@@ -133,14 +135,12 @@ def _trace_layer(
 
 
 def fused_qkvg_rows(tp_size: int) -> int:
-    """The row count of the fused q/k/v/g/beta weight, gate rows included."""
+    """The global row count of the fused input GEMM's weight.
+
+    Every rank's block holds its q/k/v/g/beta rows and the whole replicated
+    gate down projection.
+    """
     return 4 * HEADS * HEAD_DIM + HEADS + tp_size * HEAD_DIM
-
-
-def narrow_qkvg_rows(tp_size: int) -> int:
-    """The five checkpoint blocks only: q, k, v, g and beta."""
-    del tp_size  # the five blocks are TP-independent in the global weight
-    return 4 * HEADS * HEAD_DIM + HEADS
 
 
 def _assert_one_decode_per_device(mlir: str, n_devices: int) -> None:
@@ -197,33 +197,23 @@ def test_gate_down_row_rides_the_fused_input_gemm() -> None:
     """``f_a_proj`` is not a launch of its own.
 
     The gate's ``head_dim``-row down projection reads the same ``x`` as the
-    fused q/k/v/g/beta projection, so the checkpoint adapter appends its rows
-    to that weight once, at load time (``fuse_qkvgb_for_tp``), and one GEMM
-    produces both -- a whole decode launch per layer per step less. Pinned at
-    the production per-device shape: each rank's fused weight is its own
-    ``q_r | k_r | v_r | g_r | b_r`` block plus the WHOLE replicated gate row
-    (``f_a_proj`` is not head-sharded, because every rank's ``f_b_proj`` slice
-    needs all ``head_dim`` of it), the GEMM's output is correspondingly wider,
-    and the layer traces three matmuls per device -- this GEMM, ``f_b_proj``
-    and ``o_proj`` -- instead of four.
-
-    No weight concat appears in the graph: the stored weight already carries
-    the gate's rows, so no layer holds a second resident copy of its fused
-    weight.
+    q/k/v/g/beta projections, so the layer fuses its rows into their weight
+    and one GEMM produces both -- a whole decode launch per layer per step
+    less. Pinned at the production per-device shape: each rank's fused weight
+    is its own ``q_r | k_r | v_r | g_r | b_r`` block plus the WHOLE
+    replicated gate row (``f_a_proj`` is not head-sharded, because every
+    rank's ``f_b_proj`` slice needs all ``head_dim`` of it), the GEMM's output
+    is correspondingly wider, and the layer traces three matmuls per device
+    -- this GEMM, ``f_b_proj`` and ``o_proj`` -- instead of four.
     """
     n_devices = 8
     mlir = _trace_layer(n_devices, "tp", shard_heads=True)
     per_rank = fused_qkvg_rows(n_devices) // n_devices
     assert per_rank == (4 * HEADS * HEAD_DIM + HEADS) // n_devices + HEAD_DIM
-    # The stored per-device weight, gate rows included: no concat of it.
     assert f"!mo.tensor<[{per_rank}, {HIDDEN}], bf16, gpu:0>" in mlir, (
         "the per-device fused weight does not carry the gate's rows"
     )
-    assert (
-        f"!mo.tensor<[{HEAD_DIM}, {HIDDEN}], bf16, gpu:0>"
-        f" -> !mo.tensor<[{per_rank}, {HIDDEN}], bf16, gpu:0>"
-    ) not in mlir, "the graph still concatenates the gate into the weight"
-    # The one GEMM over the layer input, now `head_dim` columns wider.
+    # The one GEMM over the layer input, `head_dim` columns wider.
     assert f"!mo.tensor<[total_seq_len, {per_rank}], bf16, gpu:0>" in mlir, (
         "the fused input GEMM does not carry the gate's down projection"
     )
@@ -239,50 +229,6 @@ def test_gate_down_row_rides_the_fused_input_gemm() -> None:
     )
 
 
-def test_unfused_layer_keeps_its_own_gate_gemm() -> None:
-    """A layer loaded without the fused weight still projects the gate.
-
-    The integration tests build a layer directly, and a checkpoint whose gate
-    did not merge leaves ``f_a_proj`` on its own: that path must keep working,
-    one launch heavier, rather than reading rows the weight does not have.
-    """
-    n_devices = 8
-    mlir = _trace_layer(n_devices, "tp", shard_heads=True, narrow_weight=True)
-    per_rank = (4 * HEADS * HEAD_DIM + HEADS) // n_devices
-    assert f"!mo.tensor<[{per_rank}, {HIDDEN}], bf16, gpu:0>" in mlir, (
-        "the narrow fused weight is not the five checkpoint blocks"
-    )
-    n_matmul = mlir.count("rmo.matmul")
-    assert n_matmul == 4 * n_devices, (
-        f"each device must trace 4 matmuls (qkvg, f_a, f_b, o_proj),"
-        f" got {n_matmul} over {n_devices} devices"
-    )
-
-
-def test_declared_weight_width_matches_the_adapter() -> None:
-    """The declared ``qkvg_proj`` width is the adapter's, or the load fails.
-
-    ``check_fits`` rejects a checkpoint tensor whose shape differs from the
-    parameter it fills, so the layer has to declare the fused width the
-    adapter emits -- gate rows included, one replicated block per rank.
-    """
-    with _virtual_gfx950(1), F.lazy():
-        for tp_size in (1, 2, 8):
-            layer = KimiK3KDAAttention(
-                hidden_size=HIDDEN,
-                num_heads=HEADS,
-                head_dim=HEAD_DIM,
-                conv_kernel_size=CONV_KERNEL,
-                gate_lower_bound=-5.0,
-                tp_size=tp_size,
-            )
-            declared = int(layer.qkvg_proj.weight.shape[0])
-            assert declared == fused_qkvg_rows(tp_size), (
-                f"at tp={tp_size} the layer declares {declared} rows but the"
-                f" adapter emits {fused_qkvg_rows(tp_size)}"
-            )
-
-
 def test_ep_mesh_fuses_the_gate_down_row_replicated() -> None:
     """On the pure-EP mesh the whole layer is replicated, gate row included."""
     n_devices = 2
@@ -294,4 +240,182 @@ def test_ep_mesh_fuses_the_gate_down_row_replicated() -> None:
     n_matmul = mlir.count("rmo.matmul")
     assert n_matmul == 3 * n_devices, (
         f"each device must trace 3 matmuls, got {n_matmul} over {n_devices}"
+    )
+
+
+# ===----------------------------------------------------------------------=== #
+# The speculative-verify arm: the gate's up projection inside the fused op
+# ===----------------------------------------------------------------------=== #
+
+
+def _trace_verify_layer(dtype: DType, folds_gate_up: bool) -> str:
+    """Traces the layer's verify forward on one virtual gfx950 device.
+
+    The verify arm is the one a speculative decode step runs: the layer holds
+    a :class:`KdaVerifyBinding` for its ring, so ``forward`` takes
+    ``_fused_verify_forward`` rather than the plain decode chain. The op's own
+    eligibility conditions are met -- a 128-wide head, a 4-tap conv and the
+    ``-5.0`` safe gate on gfx950 -- which is what makes the fused arm
+    reachable at all.
+
+    The ring and the weights are declared *inputs* of the staged function
+    rather than tensors built inside it: the op takes the ring as a buffer,
+    which the tensor runtime realizes before the graph is finished, so a ring
+    built here would have to execute a device op on hardware that is not
+    attached. Weights ride the same way for the same reason, and neither
+    changes what is being read off the graph -- which ops it holds.
+
+    ``folds_gate_up`` false gives ``f_b_proj`` a dtype the fused input GEMM's
+    weight cannot share, so ``_folds_gate_up`` is false: the reachable
+    configuration in which the layer keeps the gate's own up-projection GEMM,
+    and the arm the assertions below must be able to reject.
+    """
+    inner = HEADS * HEAD_DIM
+    with _virtual_gfx950(1):
+        mesh = DeviceMesh(
+            devices=(Accelerator(0),), mesh_shape=(1,), axis_names=("ep",)
+        )
+        replicated = NamedMapping(mesh, (None,))
+        up_dtype = dtype
+        if not folds_gate_up:
+            up_dtype = (
+                DType.bfloat16 if dtype != DType.bfloat16 else DType.float32
+            )
+        # The layer's weights, by attribute, as the checkpoint stores them.
+        module_weights = {
+            "q_proj": TensorLayout(dtype, [inner, HIDDEN], replicated),
+            "k_proj": TensorLayout(dtype, [inner, HIDDEN], replicated),
+            "v_proj": TensorLayout(dtype, [inner, HIDDEN], replicated),
+            "g_proj": TensorLayout(dtype, [inner, HIDDEN], replicated),
+            "b_proj": TensorLayout(dtype, [HEADS, HIDDEN], replicated),
+            "f_a_proj": TensorLayout(dtype, [HEAD_DIM, HIDDEN], replicated),
+            "f_b_proj": TensorLayout(up_dtype, [inner, HEAD_DIM], replicated),
+            "o_proj": TensorLayout(dtype, [HIDDEN, inner], replicated),
+            "o_norm": TensorLayout(DType.float32, [HEAD_DIM], replicated),
+        }
+        conv = TensorLayout(DType.float32, [inner, 1, CONV_KERNEL], replicated)
+        tensors = {
+            "q_conv1d": conv,
+            "k_conv1d": conv,
+            "v_conv1d": conv,
+            "a_log": TensorLayout(DType.float32, [HEADS], replicated),
+            "dt_bias": TensorLayout(DType.float32, [inner], replicated),
+        }
+
+        def build_graph(
+            x: Tensor,
+            conv_pool: Tensor,
+            conv_row_id: Tensor,
+            state_pool: Tensor,
+            recurrent_row_id: Tensor,
+            input_row_offsets: Tensor,
+            ring_pool: Tensor,
+            ring_row_id: Tensor,
+            weights: dict[str, Tensor],
+            layer_tensors: dict[str, Tensor],
+        ) -> Tensor:
+            # The layer's own initializers draw from the graph's seed.
+            ops.random.set_seed(0)
+            layer = KimiK3KDAAttention(
+                hidden_size=HIDDEN,
+                num_heads=HEADS,
+                head_dim=HEAD_DIM,
+                conv_kernel_size=CONV_KERNEL,
+                gate_lower_bound=-5.0,
+            )
+            for name, weight in weights.items():
+                getattr(layer, name).weight = weight
+            for name, tensor in layer_tensors.items():
+                setattr(layer, name, tensor)
+            layer.verify_binding = KdaVerifyBinding(
+                verify_width=verify_width_operand(VERIFY_WINDOW - 1),
+                ring_pool=ring_pool,
+                ring_row_id=ring_row_id,
+                captures=[[]],
+            )
+            return layer(
+                x,
+                conv_pool,
+                conv_row_id,
+                state_pool,
+                recurrent_row_id,
+                input_row_offsets,
+            )
+
+        with default_device(mesh):
+            staged = compilation.stage(build_graph)(
+                TensorLayout(dtype, ["total_seq_len", HIDDEN], replicated),
+                BufferLayout(
+                    DType.float32,
+                    [SLOTS, 3 * inner, CONV_KERNEL - 1],
+                    replicated,
+                ),
+                TensorLayout(DType.uint32, [BATCH], replicated),
+                BufferLayout(
+                    DType.float32,
+                    [SLOTS, HEADS, HEAD_DIM, HEAD_DIM],
+                    replicated,
+                ),
+                TensorLayout(DType.uint32, [BATCH], replicated),
+                TensorLayout(DType.uint32, [BATCH + 1], replicated),
+                BufferLayout(
+                    DType.float32,
+                    [RING_ROWS, HEADS, VERIFY_WINDOW, RING_STRIDE],
+                    replicated,
+                ),
+                TensorLayout(DType.uint32, [BATCH], replicated),
+                module_weights,
+                tensors,
+            )
+        return str(staged)
+
+
+GATE_UP_OP = '"kda_verify_ring_conv_packed_gate_up"'
+"""The fused op that runs the gate's up projection itself."""
+
+PACKED_OP = '"kda_verify_ring_conv_packed"'
+"""The same fused chain without it; quotes keep it out of ``GATE_UP_OP``."""
+
+
+def test_verify_folds_the_gate_up_projection() -> None:
+    """A verify's graph runs the gate's up projection inside the fused op.
+
+    The raw gate is two projections: the fused input GEMM emits the down one
+    at the tail of the packed row, and the op reduces it against
+    ``f_b_proj``'s weight in the recurrence launch. So the graph holds that
+    one op and two matmuls per device -- the fused qkvg GEMM and ``o_proj`` --
+    where the unfolded chain holds the plain verify op and three: the up
+    projection's own GEMM comes back, and so does the copy that made its
+    non-contiguous input contiguous (a ``mogg_foreach`` pass at run time).
+    """
+    for dtype in (DType.bfloat16, DType.float32):
+        mlir = _trace_verify_layer(dtype, folds_gate_up=True)
+        n_gate_up = mlir.count(GATE_UP_OP)
+        assert n_gate_up == 1, (
+            f"the {dtype} verify graph must run"
+            " kda_verify_ring_conv_packed_gate_up once, got"
+            f" {n_gate_up}"
+        )
+        assert PACKED_OP not in mlir, (
+            "the folded verify must not trace the up-projection-free op too"
+        )
+        n_matmul = mlir.count("rmo.matmul")
+        assert n_matmul == 2, (
+            f"the {dtype} verify graph must trace 2 matmuls (the fused qkvg"
+            f" GEMM and o_proj), got {n_matmul}"
+        )
+
+
+def test_verify_keeps_the_up_projection_gemm_without_the_fold() -> None:
+    """RED control: with ``_folds_gate_up`` false the GEMM and the plain op
+    come back, so the assertions above can fail."""
+    mlir = _trace_verify_layer(DType.bfloat16, folds_gate_up=False)
+    assert GATE_UP_OP not in mlir
+    assert mlir.count(PACKED_OP) == 1, (
+        "the unfolded verify must trace kda_verify_ring_conv_packed"
+    )
+    n_matmul = mlir.count("rmo.matmul")
+    assert n_matmul == 3, (
+        "the unfolded verify must trace 3 matmuls (fused qkvg, f_b, o_proj),"
+        f" got {n_matmul}"
     )

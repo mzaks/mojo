@@ -23,9 +23,9 @@ from std.benchmark import (
     BenchMetric,
     ThroughputMeasure,
 )
-from layout import Coord, TileTensor, row_major
+from layout import Coord, TileTensor, coord_to_index_list, row_major
 from max.gpu.host import DeviceContext
-from std.memory import Layout as AllocLayout, dealloc
+from std.memory import alloc, Layout as AllocLayout, dealloc
 from internal_utils import (
     CacheBustingBuffer,
     get_defined_shape,
@@ -137,7 +137,7 @@ def run_reduce[
             )
 
         reduce_launch[reduce_dim=axis](
-            shape,
+            Coord(shape),
             StaticTuple[_, num_reductions](init),
             input_fn,
             output_fn,
@@ -170,7 +170,7 @@ def run_reduce[
     ctx.enqueue_copy(res_host, res_buffer)
 
     for i in range(out_size):
-        assert_equal(res_host[i], expected_vals[unsafe_offset=i])
+        assert_equal(res_host[i], expected_vals.unsafe_offset(i)[])
 
     _ = cb_in
     _ = res_device
@@ -199,7 +199,7 @@ def main() raises:
 
     var m = Bench()
     with DeviceContext() as ctx:
-        comptime dims = shape
+        comptime dims = coord_to_index_list(shape)
         run_reduce[dtype, cache_busting=cache_busting, axis=axis](
             m,
             dims,

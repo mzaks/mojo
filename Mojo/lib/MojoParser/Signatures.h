@@ -225,7 +225,7 @@ public:
 class TypeCheckedParamList {
 private:
   /// Private constructor - use the static create method instead.
-  TypeCheckedParamList(ASTDecl &declScope);
+  TypeCheckedParamList(ASTDecl &declScope, bool partial);
 
   /// Set when an implicit parameter can't be prepended to the list because of
   /// what its type depends on.
@@ -236,10 +236,15 @@ public:
   ASTDecl &declScope;
   SharedState &shared;
 
+  /// If set, a parameter without a type gets `!lit.unresolved` instead of
+  /// an error, so the type can be inferred from context later.
+  bool partial;
+
   /// Type check each of the parameters from 'parsedParams' into their
   /// decomposed representation. Returns nullopt if type checking fails.
   static std::optional<TypeCheckedParamList>
-  create(ParsedParamList &parsedParams, ASTDecl &declScope);
+  create(ParsedParamList &parsedParams, ASTDecl &declScope,
+         bool partial = false);
 
   /// Emit the trailing `where` clauses parsed into `emittedBodyConstraints`.
   /// This cannot be performed at `create` because the body constraints may
@@ -304,6 +309,14 @@ public:
 // ParsedArgumentList
 //===----------------------------------------------------------------------===//
 
+/// One source-level entry in an experimental `__accesses(...)` clause.
+struct ParsedOriginAccess {
+  enum Kind { None, Immutable, Mutable, NestedOrigins };
+  Kind kind;
+  ExprNode *originExpr;
+  SMLoc loc;
+};
+
 /// This is all the state built up when parsing a function signature.
 class ParsedArgumentList {
 public:
@@ -322,7 +335,14 @@ public:
   /// Distinguishes `abi("Mojo")` (no-op on the type, but explicit) from the
   /// absence of any abi annotation.
   bool hasExplicitABI = false;
+  /// The `abi(...)` operand. `TypeCheckedFnSignature` folds it to a
+  /// `CallingConvention`.
+  ExprNode *abiExpr = nullptr;
   ExprNode *thrownTypeExpr = nullptr;
+  /// The unchecked access promise for origins nested in argument values.
+  NestedOriginAccess nestedOriginAccess = NestedOriginAccess::Unrestricted;
+  /// Explicit origin accesses that replace an argument's default access set.
+  SmallVector<ParsedOriginAccess> refinedAccesses;
 
   /// The contract of a function declaration, for static verification (see
   /// Mojo/proposals/function-contracts.md): its `requires` clauses
@@ -346,10 +366,19 @@ public:
   void parseResultIfPresent(ParserBase &p,
                             std::optional<size_t> stmtIndent = std::nullopt);
 
+  /// Parses the experimental `__accesses(...)` clause and records its access
+  /// promise for later function type construction.
+  ParseResult parseAccessesIfPresent(ParserBase &p);
+
   /// Returns true when a function type should be interpreted as a closure
   /// trait rather than a thin function pointer or legacy capturing function.
   bool isParsingClosure = false;
   bool isClosureTrait() const { return isParsingClosure; }
+
+  /// The `self` convention named after the signature, if any.
+  std::optional<KGEN::ArgConvention> closureConvention;
+  /// Where `closureConvention` was spelled.
+  llvm::SMLoc closureConventionLoc;
 };
 
 /// This is all the state built up when parsing a capture signature.
@@ -383,7 +412,9 @@ public:
   TypeCheckedFnSignature(TypeCheckedParamList &paramList,
                          ParsedArgumentList &argList,
                          const ExprNode *originExpr, DefASTDecl *fnDecl,
-                         StringAttr baseName);
+                         StringAttr baseName, bool partial = false);
+
+  bool partial;
   TypeCheckedParamList &paramList;
   ParsedArgumentList &argList;
 
@@ -417,13 +448,14 @@ public:
   /// This is an optional origin set parameter, representing the origins of
   /// the function captures.
   TypedAttr captureOrigins;
-  /// Whether `@__unsafe_nested_origins_read_only` was specified:
-  /// nested origins are not considered in exclusivity checking.
-  /// TODO: Generalize this to mutation sets.
-  bool isNestedOriginsReadOnly = false;
+  /// The unchecked access promise for origins nested in argument values.
+  NestedOriginAccess nestedOriginAccess = NestedOriginAccess::Unrestricted;
+  TypedAttr nestedOriginAccessExpr;
   /// Whether the function has an explicitly declared return type containing an
   /// interior origin, so calls establish those interior origins.
   bool definesInteriorOrigins = false;
+  /// Resolved replacement access sets, grouped by their canonical root.
+  SmallVector<OriginAccessSetAttr> accessSets;
 
   /// This performs any special checks over the declaration based on its name
   /// and whether it is a method.  This happens after decorator processing
@@ -435,6 +467,10 @@ public:
   /// so the caller's downstream use of the name (mangling, the symbol and
   /// source-name attributes) always sees the canonical form.
   void verifyFunctionNameBinding(DefASTDecl &decl, StringAttr &name);
+
+  /// Folds `argList.abiExpr` to a `CallingConvention` and records it in
+  /// `argList.effects`.
+  void resolveABIExpr(IREmitter &typeEmitter);
 
   /// In a method with a self argument, check to make sure it has the correct
   /// type and invariants. "isSelfResult" is true for initializers that return
@@ -449,6 +485,9 @@ public:
   /// Form a LIT signature packaging up all the stuff we need to know about this
   /// type checked function.
   FnTypeGeneratorType getFnTypeGeneratorType() const;
+
+private:
+  void checkAccessesSpec();
 };
 
 } // namespace M::KGEN::LIT

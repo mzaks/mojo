@@ -16,7 +16,6 @@
 
 from std.algorithm import map, vectorize
 from std.collections.dict import Dict, DictEntry
-from std.hash import default_comp_time_hasher
 
 
 struct Linear(not Deinitable else "use destroy()", Movable):
@@ -84,9 +83,7 @@ def ok_deinit_each(xs: List[Int]) -> Int:
     return disposed[0]
 
 
-def ok_entry_direct(
-    var entry: DictEntry[String, Linear, default_comp_time_hasher]
-) -> Int:
+def ok_entry_direct(var entry: DictEntry[String, Linear]) -> Int:
     var disposed = List[Int]()
 
     def dispose(var key: String, var value: Linear) {mut}:
@@ -97,18 +94,14 @@ def ok_entry_direct(
     return disposed[0]
 
 
-def ok_closure_handed_by_closure(
-    var entry: DictEntry[String, Linear, default_comp_time_hasher]
-) -> Int:
+def ok_closure_handed_by_closure(var entry: DictEntry[String, Linear]) -> Int:
     var disposed = List[Int]()
 
     def dispose(var key: String, var value: Linear) {mut}:
         disposed.append(value.value)
         value^.destroy()
 
-    def dispose_entry(
-        var entry: DictEntry[String, Linear, default_comp_time_hasher]
-    ) {mut}:
+    def dispose_entry(var entry: DictEntry[String, Linear]) {mut}:
         entry^.deinit_with(dispose)  # `dispose` is a capture
 
     var o = Optional(entry^)
@@ -119,9 +112,7 @@ def ok_closure_handed_by_closure(
     return 0
 
 
-def ok_dict_teardown(
-    var d: Dict[String, Linear, default_comp_time_hasher]
-) -> Int:
+def ok_dict_teardown(var d: Dict[String, Linear]) -> Int:
     var disposed = List[Int]()
     disposed.append(1)
 
@@ -167,18 +158,14 @@ def bad_deinit_clears(xs: List[Int]) -> Int:
     return disposed[0]  # cleared by the closure
 
 
-def bad_displaced_may_be_none(
-    var d: Dict[String, Linear, default_comp_time_hasher]
-) -> Int:
+def bad_displaced_may_be_none(var d: Dict[String, Linear]) -> Int:
     var disposed = List[Int]()
 
     def dispose(var key: String, var value: Linear) {mut}:
         disposed.append(value.value)
         value^.destroy()
 
-    def dispose_entry(
-        var entry: DictEntry[String, Linear, default_comp_time_hasher]
-    ) {mut}:
+    def dispose_entry(var entry: DictEntry[String, Linear]) {mut}:
         entry^.deinit_with(dispose)
 
     var displaced = d.insert("k", Linear(1))

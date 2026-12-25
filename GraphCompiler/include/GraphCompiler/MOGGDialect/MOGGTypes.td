@@ -47,16 +47,16 @@ def MOGG_ProfileScopeRange : MOGG_Type<"ProfileScopeRange", "profile_scope_range
 def MOGG_Shape : MOGG_Type<"Shape", "shape"> {
   let summary = "A type mapping onto a shape";
   let description = [{
-    A runtime shape value.
+    A runtime shape value, a `Coord` in emit-mojo.
   }];
 }
 
-// TODO(GEX-2729): Reuse !mogg.shape once it carries a rank; it already
-// represents IndexList values in emit-mojo.
+// TODO(GEX-2729): Reuse !mogg.shape once it carries a rank and shape
+// functions return a `Coord`.
 def MOGG_ShapeFuncResult : MOGG_Type<"ShapeFuncResult", "shape_func_result"> {
   let summary = "A type representing the result of a shape function with known rank";
   let description = [{
-    Lowers to an IndexList of the given rank in emit-mojo.
+    Lowers to a `DynamicCoord[DType.int, rank]` in emit-mojo.
 
     Example:
     ```mlir
@@ -75,11 +75,18 @@ def MOGG_Context : MOGG_Type<"Context", "context"> {
   }];
 }
 
+def MOGG_LaunchConfig : MOGG_Type<"LaunchConfig", "launch_config"> {
+  let summary = "The configuration a kernel launches with.";
+  let description = [{
+    Says which part of the device a launch runs on, in the target's own terms.
+  }];
+}
+
 def MOGG_TaskHandle : MOGG_Type<"TaskHandle", "task_handle"> {
   let summary = "Handle to an asynchronously dispatched task";
   let description = [{
-    A Mojo task from `create_task`, emitted as a `(Task, Optional[Error])`
-    pair. Produced by `mogg.call.async`, consumed by `mogg.async.join`.
+    A Mojo task, emitted as a `(Fork, Optional[Error])` pair. Produced by
+    `mogg.call.async`, consumed by `mogg.async.join`.
   }];
 }
 
@@ -235,10 +242,11 @@ def MOGG_ScalarOfAnyRank : ConfinedType<
 //===----------------------------------------------------------------------===//
 
 def MOGG_Pointer : MOGG_Type<"Pointer", "pointer"> {
-  let summary = "An opaque pointer to a tensor's backing data.";
+  let summary = "The bytes backing a tensor.";
   let description = [{
-    Kernels take pointers plus dimensions rather than tensor objects; the body
-    reconstructs the tensor with `mogg.tensor.create`.
+    Kernels take a tensor's bytes plus dimensions rather than tensor objects;
+    the body reconstructs the tensor with `mogg.tensor.create`. Lowers to the
+    byte `TileTensor` `MutByteBuffer`.
   }];
 }
 
@@ -261,6 +269,14 @@ def MOGG_Buffer : MOGG_Type<"Buffer", "buffer",
     operand (e.g. a collective's signal buffers). Requires `mut = true` on the
     creating op. Reports as `Buffer`, so operand inference matches it to a
     `MutableInput` argument without inspecting the creating op.
+  }];
+}
+
+def MOGG_Workspace : MOGG_Type<"Workspace", "workspace"> {
+  let summary = "An opaque handle to a kernel's workspace buffer.";
+  let description = [{
+    Produced by `mogg.workspace.create`. It is the kernel's `Workspace`
+    argument, and binds none of the kernel's operands.
   }];
 }
 

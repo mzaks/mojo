@@ -231,7 +231,7 @@ def test[
 def test_depth_supported_by_gpu(info: GPUInfo) -> List[Int]:
     var depths: List = [64, 128, 512]
 
-    if info == materialize[H100.gpu_info]() or _is_sm10x_gpu(info):
+    if info == H100.gpu_info() or _is_sm10x_gpu(info):
         depths.append(80)
         depths.append(256)
 
@@ -539,6 +539,7 @@ def test_flash_attention_sink_kernel(ctx: DeviceContext[], seq_len: Int) raises:
     var sinks_device = immut_tile_tensor_1d(sinks_dev.unsafe_ptr(), num_heads)
 
     @inline(.always)
+    @__allow_legacy_any_origin_fields
     def launch(ctx: DeviceContext[]) raises {imm}:
         flash_attention[sink=True](
             out_device,
@@ -599,8 +600,8 @@ def main() raises:
                 test_decoding[batch_size, 1, Bool(split_k)](ctx)
 
                 comptime if (
-                    ctx.default_device_info == A100
-                    or ctx.default_device_info == H100
+                    ctx.default_device_info == A100.gpu_info()
+                    or ctx.default_device_info == H100.gpu_info()
                 ):
                     test_decoding_large_group[batch_size, 1](ctx)
 

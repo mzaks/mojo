@@ -34,7 +34,6 @@ order: `linear_id = x + y * dim_x + z * dim_x * dim_y`.
 from std.math import align_up, ceildiv
 from std.math.uutils import ufloordiv
 
-from std.memory import unsafe_stack_allocation
 from std.utils.static_tuple import StaticTuple
 
 from max.gpu import barrier, syncwarp
@@ -71,9 +70,11 @@ def _block_reduce_with_padding[
 ) -> StaticTuple[Scalar[dtype], num_reductions]:
     comptime smem_stride = n_warps + padding
     # Add padding to avoid bank conflicts
-    var shared_mem = unsafe_stack_allocation[
-        num_reductions * smem_stride, dtype, address_space=.SHARED
-    ]()
+    @__address_space(.shared)
+    var shared = Array[Scalar[dtype], num_reductions * smem_stride](
+        uninitialized=True
+    )
+    var shared_mem = shared.unsafe_ptr()
 
     var lid = lane_id()
 
@@ -96,9 +97,9 @@ def _block_reduce_with_padding[
     # Account for padding when storing to avoid bank conflicts.
     if lid == 0:
         comptime for i in range(num_reductions):
-            shared_mem[
-                unsafe_offset=i * smem_stride + compute_offset(wid)
-            ] = warp_results[i]
+            shared_mem.unsafe_offset(
+                i * smem_stride + compute_offset(wid)
+            )[] = warp_results[i]
 
     barrier()
 
@@ -111,9 +112,9 @@ def _block_reduce_with_padding[
             # Load values from the shared memory (ith lane will have ith
             # warp's value). Account for padding when loading.
             if lid < n_warps:
-                block_val = shared_mem[
-                    unsafe_offset=i * smem_stride + compute_offset(lid)
-                ]
+                block_val = shared_mem.unsafe_offset(
+                    i * smem_stride + compute_offset(lid)
+                )[]
 
             # Reduce across the first warp
             warp_results[i] = warp_reduce_fn[reduction_idx=i](block_val)
@@ -124,14 +125,14 @@ def _block_reduce_with_padding[
             # Store the final results back to shared memory for broadcast
             if lid == 0:
                 comptime for i in range(num_reductions):
-                    shared_mem[unsafe_offset=i] = warp_results[i]
+                    shared_mem.unsafe_offset(i)[] = warp_results[i]
 
     comptime if broadcast:
         # Synchronize and broadcast the results to all threads
         barrier()
         # All threads read the final results from shared memory
         comptime for i in range(num_reductions):
-            warp_results[i] = shared_mem[unsafe_offset=i]
+            warp_results[i] = shared_mem.unsafe_offset(i)[]
 
     # Without this, a warp that starts the caller's next combine can overwrite
     # the strip while a lagging warp still reads this one's results.
@@ -266,9 +267,7 @@ def _block_reduce[
     block_dim_y: Int = 1,
     block_dim_z: Int = 1,
     *,
-    warp_reduce_fn: def[dtype: DType, width: SIMDLength](
-        SIMD[dtype, width]
-    ) thin -> Scalar[dtype],
+    warp_reduce_fn: def[dtype: DType](SIMD[dtype, _]) thin -> Scalar[dtype],
     broadcast: Bool = False,
 ](val: Scalar[dtype], *, initial_val: Scalar[dtype]) -> Scalar[dtype]:
     """Performs a single block-level reduction operation.
@@ -439,7 +438,7 @@ def max[
 
     return _block_reduce[
         block_size, warp_reduce_fn=warp.max, broadcast=broadcast
-    ](val.reduce_max(), initial_val=Scalar[dtype].MIN_FINITE)
+    ](val.reduce_max(), initial_val=Scalar[dtype].min_finite)
 
 
 @inline(.always)
@@ -484,7 +483,7 @@ def max[
         block_dim_z,
         warp_reduce_fn=warp.max,
         broadcast=broadcast,
-    ](val.reduce_max(), initial_val=Scalar[dtype].MIN_FINITE)
+    ](val.reduce_max(), initial_val=Scalar[dtype].min_finite)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -525,7 +524,7 @@ def min[
 
     return _block_reduce[
         block_size, warp_reduce_fn=warp.min, broadcast=broadcast
-    ](val.reduce_min(), initial_val=Scalar[dtype].MAX_FINITE)
+    ](val.reduce_min(), initial_val=Scalar[dtype].max_finite)
 
 
 @inline(.always)
@@ -569,7 +568,7 @@ def min[
         block_dim_z,
         warp_reduce_fn=warp.min,
         broadcast=broadcast,
-    ](val.reduce_min(), initial_val=Scalar[dtype].MAX_FINITE)
+    ](val.reduce_min(), initial_val=Scalar[dtype].max_finite)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -612,9 +611,9 @@ def broadcast[
         return warp.broadcast(val)
 
     # Multi-warp block - use shared memory
-    var shared_mem = unsafe_stack_allocation[
-        width, dtype, address_space=.SHARED
-    ]()
+    @__address_space(.shared)
+    var shared = Array[Scalar[dtype], width](uninitialized=True)
+    var shared_mem = shared.unsafe_ptr()
 
     # Source thread writes its value to shared memory
     if thread_idx.x == Int(src_thread):
@@ -668,9 +667,9 @@ def broadcast[
     comptime if block_size == WARP_SIZE:
         return warp.broadcast(val)
 
-    var shared_mem = unsafe_stack_allocation[
-        width, dtype, address_space=.SHARED
-    ]()
+    @__address_space(.shared)
+    var shared = Array[Scalar[dtype], width](uninitialized=True)
+    var shared_mem = shared.unsafe_ptr()
 
     var linear_tid = (
         thread_idx.x
@@ -708,9 +707,11 @@ def _prefix_sum[
     # Allocate shared memory for inter-warp communication
     # We need one slot per warp to store warp-level scan results
     comptime n_warps = block_size // WARP_SIZE
-    var warp_mem = unsafe_stack_allocation[
-        align_up(n_warps, WARP_SIZE), dtype, address_space=.SHARED
-    ]()
+    @__address_space(.shared)
+    var warp_storage = Array[Scalar[dtype], align_up(n_warps, WARP_SIZE)](
+        uninitialized=True
+    )
+    var warp_mem = warp_storage.unsafe_ptr()
 
     var thread_result = warp.prefix_sum[exclusive=exclusive](val)
 
@@ -724,7 +725,7 @@ def _prefix_sum[
             # Adding them gives the inclusive sum of the warp.
             inclusive_warp_sum += val
 
-        warp_mem[unsafe_offset=wid] = inclusive_warp_sum
+        warp_mem.unsafe_offset(wid)[] = inclusive_warp_sum
 
     barrier()
 
@@ -732,15 +733,15 @@ def _prefix_sum[
     var lid = lane_id()
     if wid == 0:
         var previous_warps_prefix = warp.prefix_sum[exclusive=False](
-            warp_mem[unsafe_offset=lid]
+            warp_mem.unsafe_offset(lid)[]
         )
         if lid < n_warps:
-            warp_mem[unsafe_offset=lid] = previous_warps_prefix
+            warp_mem.unsafe_offset(lid)[] = previous_warps_prefix
     barrier()
 
     # Step 4: Add the prefix from previous warps
     if wid > 0:
-        thread_result += warp_mem[unsafe_offset=wid - 1]
+        thread_result += warp_mem.unsafe_offset(wid - 1)[]
 
     # Without this, a warp that starts the caller's next scan can overwrite
     # `warp_mem` while a lagging warp still reads this one's prefixes.

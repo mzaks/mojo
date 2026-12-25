@@ -102,13 +102,13 @@ struct Deque[ElementType: Movable](
     # Fields
     # ===-------------------------------------------------------------------===#
 
-    var _data: Pointer[Self.ElementType, MutUntrackedOrigin]
+    var _data: Pointer[Self.ElementType, MutUnsafeUntrackedOrigin]
     """The underlying storage for the deque."""
 
-    var _head: Int
+    var _head: Int = 0
     """The index of the head: points the first element of the deque."""
 
-    var _tail: Int
+    var _tail: Int = 0
     """The index of the tail: points behind the last element of the deque."""
 
     var _capacity: Int
@@ -197,8 +197,6 @@ struct Deque[ElementType: Movable](
         self._data = alloc(
             Layout[Self.ElementType](length=deque_capacity)
         ).unsafe_leak()
-        self._head = 0
-        self._tail = 0
         self._min_capacity = min_deque_capacity
         self._maxlen = max_deque_len
         self._shrink = shrink
@@ -220,22 +218,18 @@ struct Deque[ElementType: Movable](
         """
         var args_length = len(values)
 
-        var capacity: Int
-        if args_length < self.default_capacity:
-            capacity = self.default_capacity
-        else:
-            capacity = args_length
-
         # Initialize storage directly (rather than delegating to the
         # keyword constructor, which requires `Deinitable`) so the
         # variadic constructor works for any `Movable` element type.
-        var deque_capacity = next_power_of_two(capacity)
+        # Reserve one extra slot: a full buffer would leave `_tail == _head`,
+        # which reads as an empty deque.
+        var deque_capacity = next_power_of_two(
+            max(args_length + 1, Self.default_capacity)
+        )
         self._capacity = deque_capacity
         self._data = alloc(
             Layout[Self.ElementType](length=deque_capacity)
         ).unsafe_leak()
-        self._head = 0
-        self._tail = 0
         self._min_capacity = Self.default_capacity
         self._maxlen = -1
         self._shrink = True
@@ -264,11 +258,10 @@ struct Deque[ElementType: Movable](
         # `Deinitable`. `copy`'s capacities are already powers of two,
         # so no renormalization is needed.
         self._capacity = copy._capacity
+        self._head = 0
         self._data = alloc(
             Layout[Self.ElementType](length=copy._capacity)
         ).unsafe_leak()
-        self._head = 0
-        self._tail = 0
         self._min_capacity = copy._min_capacity
         self._maxlen = copy._maxlen
         self._shrink = copy._shrink
@@ -316,9 +309,9 @@ struct Deque[ElementType: Movable](
         for i in range(len(self)):
             var offset = self._physical_index(self._head + i)
             deinit_func(
-                __get_address_as_owned_value(
-                    (self._data.unsafe_offset(offset))._get_kgen_pointer()
-                )
+                __unsafe_assume_referent_lifetime[
+                    __mlir_attr.`#lit.referent_lifetime_mode<take_ownership>`
+                ]((self._data.unsafe_offset(offset))._mlir_value)
             )
         self^._unsafe_assume_destroyed_and_deallocate()
 
@@ -327,30 +320,30 @@ struct Deque[ElementType: Movable](
     # ===-------------------------------------------------------------------===#
 
     def __add__(
-        self, other: Self
+        self, rhs: Self
     ) -> Self where conforms_to(Self.ElementType, Copyable & Deinitable):
         """Concatenates self with other and returns the result as a new deque.
 
         Args:
-            other: Deque whose elements will be appended to the elements of self.
+            rhs: Deque whose elements will be appended to the elements of self.
 
         Returns:
             The newly created deque with the properties of `self`.
         """
         var new = self.copy()
-        for element in other:
+        for element in rhs:
             new.append(element.copy())
         return new^
 
     def __iadd__(
-        mut self, other: Self
+        mut self, rhs: Self
     ) where conforms_to(Self.ElementType, Copyable & Deinitable):
         """Appends the elements of other deque into self.
 
         Args:
-            other: Deque whose elements will be appended to self.
+            rhs: Deque whose elements will be appended to self.
         """
-        for element in other:
+        for element in rhs:
             self.append(element.copy())
 
     def __mul__(
@@ -435,7 +428,7 @@ struct Deque[ElementType: Movable](
     def __contains__(
         self, value: Self.ElementType
     ) -> Bool where conforms_to(Self.ElementType, Equatable):
-        """Verify if a given value is present in the deque.
+        """Verifies if a given value is present in the deque.
 
         Args:
             value: The value to find.
@@ -488,7 +481,7 @@ struct Deque[ElementType: Movable](
         origin_of(self),
         False,
     ] where conforms_to(Self.ElementType, Copyable & Deinitable):
-        """Iterate backwards over the deque, returning the references.
+        """Iterates backwards over the deque, returning the references.
 
         Returns:
             A reversed iterator of the references to the deque elements.
@@ -520,7 +513,6 @@ struct Deque[ElementType: Movable](
         """
         return (self._tail - self._head) & (self._capacity - 1)
 
-    @__unsafe_nested_origins_read_only
     @inline(.always)
     @__checked_preconditions
     def __getitem__(
@@ -545,7 +537,6 @@ struct Deque[ElementType: Movable](
         ), "negative indexing is not supported, use e.g. `x[len(x) - 1]`"
         return self._unchecked_get(idx)
 
-    @__unsafe_nested_origins_read_only
     @inline(.always)
     @__checked_preconditions
     def __getitem__(
@@ -567,7 +558,6 @@ struct Deque[ElementType: Movable](
         """
         return self._unchecked_get(idx)
 
-    @__unsafe_nested_origins_read_only
     @inline(.always)
     def _unchecked_get(
         ref self, idx: Int
@@ -626,9 +616,8 @@ struct Deque[ElementType: Movable](
 
     # A full bounded deque evicts from the other end.
     @__unsafe_nested_origins_read_only
-    def append(
-        mut self, var value: Self.ElementType
-    ) where conforms_to(Self.ElementType, Deinitable)
+    def append(mut self, var value: Self.ElementType, /)
+        where conforms_to(Self.ElementType, Deinitable)
         ensures self._maxlen == old(self._maxlen) and len(self) == (
             old(len(self)) if old(self._maxlen) > 0
             and old(len(self)) == old(self._maxlen) else old(len(self)) + 1
@@ -655,9 +644,8 @@ struct Deque[ElementType: Movable](
 
     # A full bounded deque evicts from the other end.
     @__unsafe_nested_origins_read_only
-    def appendleft(
-        mut self, var value: Self.ElementType
-    ) where conforms_to(Self.ElementType, Deinitable)
+    def appendleft(mut self, var value: Self.ElementType, /)
+        where conforms_to(Self.ElementType, Deinitable)
         ensures self._maxlen == old(self._maxlen) and len(self) == (
             old(len(self)) if old(self._maxlen) > 0
             and old(len(self)) == old(self._maxlen) else old(len(self)) + 1
@@ -705,7 +693,7 @@ struct Deque[ElementType: Movable](
         self._tail = 0
 
     def count(
-        self, value: Self.ElementType
+        self, value: Self.ElementType, /
     ) -> Int where conforms_to(Self.ElementType, Equatable):
         """Counts the number of occurrences of a `value` in the deque.
 
@@ -754,9 +742,8 @@ struct Deque[ElementType: Movable](
             self._tail = self._physical_index(self._tail + 1)
 
     # A bounded deque keeps only the last `maxlen` elements.
-    def extendleft(
-        mut self, var values: List[Self.ElementType]
-    ) where conforms_to(Self.ElementType, Deinitable)
+    def extendleft(mut self, var values: List[Self.ElementType])
+        where conforms_to(Self.ElementType, Deinitable)
         ensures self._maxlen == old(self._maxlen) and (
             self._maxlen > 0 or len(self) == old(len(self)) + old(len(values))
         ):
@@ -924,7 +911,7 @@ struct Deque[ElementType: Movable](
     def peek(
         self,
     ) raises -> Self.ElementType where conforms_to(Self.ElementType, Copyable):
-        """Inspect the last (rightmost) element of the deque without removing it.
+        """Inspects the last (rightmost) element of the deque without removing it.
 
         Returns:
             The last (rightmost) element of the deque.
@@ -942,7 +929,7 @@ struct Deque[ElementType: Movable](
     def peekleft(
         self,
     ) raises -> Self.ElementType where conforms_to(Self.ElementType, Copyable):
-        """Inspect the first (leftmost) element of the deque without removing it.
+        """Inspects the first (leftmost) element of the deque without removing it.
 
         Returns:
             The first (leftmost) element of the deque.
@@ -1230,7 +1217,7 @@ struct _DequeIter[
             var idx = self.index
             self.index += 1
             var offset = self.src[]._physical_index(self.src[]._head + idx)
-            return self.src[]._data[unsafe_offset=offset]
+            return self.src[]._data.unsafe_offset(offset)[]
         else:
             if self.index <= 0:
                 raise StopIteration()
@@ -1238,7 +1225,7 @@ struct _DequeIter[
             var offset = self.src[]._physical_index(
                 self.src[]._head + self.index
             )
-            return self.src[]._data[unsafe_offset=offset]
+            return self.src[]._data.unsafe_offset(offset)[]
 
     @inline(.always)
     def bounds(self) -> Tuple[Int, Optional[Int]]:

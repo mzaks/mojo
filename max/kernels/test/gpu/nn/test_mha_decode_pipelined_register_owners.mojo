@@ -12,8 +12,6 @@
 # ===----------------------------------------------------------------------=== #
 
 """Checks the shared-KV pipelined decoding kernel against host attention."""
-
-from std.collections import OptionalReg
 from std.math import exp
 from std.sys import size_of
 from std.testing import assert_almost_equal, assert_equal
@@ -30,7 +28,7 @@ from nn.attention.mha_operand import TileTensorMHAOperand, MHAOperand
 def _decode_pipelined_kernel[
     dtype: DType, keys: Int, k_t: MHAOperand, v_t: MHAOperand
 ](
-    q: ImmPointer[Scalar[dtype], ImmutAnyOrigin],
+    q: ImmPointer[Scalar[dtype], ImmAnyOrigin],
     k: k_t,
     v: v_t,
     output: MutPointer[Scalar[dtype], MutAnyOrigin],
@@ -60,7 +58,7 @@ def _decode_pipelined_kernel[
         Float32(0.125),
         keys,
         1,
-        OptionalReg[ImmutTileTensor1D[dtype]](),
+        Optional[ImmutTileTensor1D[dtype]](),
         NullMask(),
         0,
     )
@@ -72,8 +70,8 @@ def _check_decode_pipelined[dtype: DType, keys: Int](ctx: DeviceContext) raises:
     comptime query_rows = 16
     comptime query_size = query_rows * depth
     comptime key_size = keys * depth
-    comptime guard = 32
-    comptime output_size = query_size + 2 * guard
+    comptime guard_value = 32
+    comptime output_size = query_size + 2 * guard_value
     comptime scale = Float32(0.125)
     comptime accum_type = get_accum_type[dtype]()
     # Q, the 4-stage K/V ring and P tiles plus the Float32 reduction scratch.
@@ -137,7 +135,9 @@ def _check_decode_pipelined[dtype: DType, keys: Int](ctx: DeviceContext) raises:
         q.unsafe_ptr().as_unsafe_any_origin(),
         k,
         v,
-        out_buffer.unsafe_ptr().unsafe_offset(guard).as_unsafe_any_origin(),
+        out_buffer.unsafe_ptr()
+        .unsafe_offset(guard_value)
+        .as_unsafe_any_origin(),
         exp_sum_buffer.unsafe_ptr().as_unsafe_any_origin(),
         qk_max_buffer.unsafe_ptr().as_unsafe_any_origin(),
         grid_dim=(1, 1, 1),
@@ -172,14 +172,14 @@ def _check_decode_pipelined[dtype: DType, keys: Int](ctx: DeviceContext) raises:
             for key in range(keys):
                 expected += scores[key] * Float64(v_host[key * depth + col])
             assert_almost_equal(
-                Float64(out_host[guard + head * depth + col]),
+                Float64(out_host[guard_value + head * depth + col]),
                 expected / denominator,
                 atol=2e-3,
                 rtol=1e-2,
             )
-    for i in range(guard):
+    for i in range(guard_value):
         assert_equal(out_host[i], Scalar[dtype](42))
-    for i in range(guard + heads * depth, output_size):
+    for i in range(guard_value + heads * depth, output_size):
         assert_equal(out_host[i], Scalar[dtype](42))
 
 

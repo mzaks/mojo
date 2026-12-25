@@ -2,17 +2,17 @@
 
 module attributes {M.target_info = #M.target<triple="", arch="", features="", data_layout="", simd_bit_width=128>} {
   // CHECK-LABEL: @external_call
-  kgen.func @external_call(%a: !kgen.simd<1, ui32>, %b: !kgen.pointer<i32>) -> !kgen.simd<4, f64> {
+  kgen.func @external_call(%a: !kgen.simd<1, ui32>, %b: !kgen.pointer<scalar<si32>>) -> !kgen.simd<4, f64> {
     // CHECK: llvm.call @foo
     %0 = pop.external_call @foo(%a) : (!kgen.simd<1, ui32>) -> !kgen.simd<4, f64> <
       funcAttrs = ["noinline", "noreturn"],
       memory = #llvm.memory_effects<other = read, argMem = read, inaccessibleMem = read, errnoMem = none, targetMem0 = none, targetMem1 = none>
     >
     // CHECK: llvm.call @bar
-    %1 = pop.external_call @bar(%b) : (!kgen.pointer<i32>) -> i32 <argAttrs = [{llvm.noalias}], resAttrs = {llvm.signext}>
+    %1 = pop.external_call @bar(%b) : (!kgen.pointer<scalar<si32>>) -> !kgen.scalar<si32> <argAttrs = [{llvm.noalias}], resAttrs = {llvm.signext}>
 
     // CHECK: llvm.call @bar
-    %2 = pop.external_call @bar(%b) : (!kgen.pointer<i32>) -> i32 <argAttrs = [{llvm.noalias}], resAttrs = {llvm.signext}>
+    %2 = pop.external_call @bar(%b) : (!kgen.pointer<scalar<si32>>) -> !kgen.scalar<si32> <argAttrs = [{llvm.noalias}], resAttrs = {llvm.signext}>
     hlcf.return %0 : !kgen.simd<4, f64>
   }
   // CHECK: llvm.func @foo(i32) -> vector<4xf64>
@@ -62,6 +62,34 @@ module attributes {M.target_info = #M.target<triple="", arch="", features="", da
 
 // -----
 
+// The alignment is a minimum: a global is at least as aligned as its element
+// type in memory, with or without an explicit alignment.
+module attributes {M.target_info = #M.target<triple="", arch="", features="", data_layout="", simd_bit_width=128>} {
+  // CHECK-LABEL: kgen.func @global_alloc_struct_natural_alignment
+  kgen.func @global_alloc_struct_natural_alignment() -> !kgen.pointer<struct<(array<8, scalar<f32>>)>, 3> {
+    %0 = pop.global_alloc "my_struct" 1 x !kgen.struct<(array<8, scalar<f32>>)> address_space 3
+    hlcf.return %0 : !kgen.pointer<struct<(array<8, scalar<f32>>)>, 3>
+  }
+
+  // CHECK-LABEL: kgen.func @global_alloc_struct_low_alignment
+  kgen.func @global_alloc_struct_low_alignment() -> !kgen.pointer<struct<(array<8, scalar<f32>>)>, 3> {
+    %0 = pop.global_alloc "my_low" 1 x !kgen.struct<(array<8, scalar<f32>>)> address_space 3 align 1
+    hlcf.return %0 : !kgen.pointer<struct<(array<8, scalar<f32>>)>, 3>
+  }
+
+  // CHECK-LABEL: kgen.func @global_alloc_struct_high_alignment
+  kgen.func @global_alloc_struct_high_alignment() -> !kgen.pointer<struct<(array<8, scalar<f32>>)>, 3> {
+    %0 = pop.global_alloc "my_high" 1 x !kgen.struct<(array<8, scalar<f32>>)> address_space 3 align 16
+    hlcf.return %0 : !kgen.pointer<struct<(array<8, scalar<f32>>)>, 3>
+  }
+
+  // CHECK-DAG: llvm.mlir.global internal @my_struct() {addr_space = 3 : i32, alignment = 4 : i64}
+  // CHECK-DAG: llvm.mlir.global internal @my_low() {addr_space = 3 : i32, alignment = 4 : i64}
+  // CHECK-DAG: llvm.mlir.global internal @my_high() {addr_space = 3 : i32, alignment = 16 : i64}
+}
+
+// -----
+
 module attributes {M.target_info = #M.target<triple="", arch="", features="", data_layout="", simd_bit_width=128>} {
   // CHECK-LABEL: @global_alloc_initialized
   kgen.func @global_alloc_initialized() -> !kgen.pointer<scalar<si32>> {
@@ -76,6 +104,23 @@ module attributes {M.target_info = #M.target<triple="", arch="", features="", da
   // CHECK-NEXT: %1 = llvm.mlir.undef : !llvm.array<1 x i32>
   // CHECK-NEXT: %2 = llvm.insertvalue %0, %1[0] : !llvm.array<1 x i32>
   // CHECK-NEXT: llvm.return %2 : !llvm.array<1 x i32>
+}
+
+// -----
+
+// A bool global holds its memory type, `i8`.
+module attributes {M.target_info = #M.target<triple="", arch="", features="", data_layout="", simd_bit_width=128>} {
+  kgen.func @global_alloc_bool() -> !kgen.pointer<scalar<bool>> {
+    %0 = pop.global_alloc "bool_init" 1 x !kgen.scalar<bool> = <true>
+    hlcf.return %0 : !kgen.pointer<scalar<bool>>
+  }
+
+  // CHECK: llvm.mlir.global internal @bool_init() {{.*}} : !llvm.array<1 x i8> {
+  // CHECK-NEXT: %0 = llvm.mlir.constant(true) : i1
+  // CHECK-NEXT: %1 = llvm.zext %0 : i1 to i8
+  // CHECK-NEXT: %2 = llvm.mlir.undef : !llvm.array<1 x i8>
+  // CHECK-NEXT: %3 = llvm.insertvalue %1, %2[0] : !llvm.array<1 x i8>
+  // CHECK-NEXT: llvm.return %3 : !llvm.array<1 x i8>
 }
 
 // -----
@@ -96,6 +141,14 @@ module attributes {M.target_info = #M.target<triple="", arch="", features="", da
 
     // CHECK: llvm.mlir.addressof @global_constant_1
     %3 = pop.global_constant: simd<2, si32> = <<2, 5>> align 64
+
+    // An index has the KGEN alignment 8, but the LLVM alignment 4.
+    // CHECK: llvm.mlir.addressof @global_constant_2
+    %4 = pop.global_constant: index = <5>
+
+    // The alignment attribute is a minimum.
+    // CHECK: llvm.mlir.addressof @global_constant_3
+    %5 = pop.global_constant: index = <6> align 2
     hlcf.return
   }
 
@@ -107,6 +160,10 @@ module attributes {M.target_info = #M.target<triple="", arch="", features="", da
 
   // CHECK: llvm.mlir.global internal constant @global_constant_1() {addr_space = 0 : i32, alignment = 64 : i64} : vector<2xi32>
   // CHECK-NEXT: %{{.*}} = llvm.mlir.constant(#M.dense_array<2, 5> : vector<2xi32>) : vector<2xi32>
+
+  // CHECK: llvm.mlir.global internal constant @global_constant_2() {addr_space = 0 : i32, alignment = 8 : i64} : i64 {
+
+  // CHECK: llvm.mlir.global internal constant @global_constant_3() {addr_space = 0 : i32, alignment = 8 : i64} : i64 {
 }
 
 // -----

@@ -15,6 +15,7 @@
 #include "MLRT/Driver/DeviceContext/DeviceContext.h"
 
 #include "gtest/gtest.h"
+#include <string>
 
 using namespace M;
 
@@ -109,4 +110,63 @@ TEST(SafeTensor, HeaderTooLarge) {
   ASSERT_TRUE(safeTensorOr.isError()) << safeTensorOr.getError();
   ASSERT_STREQ(safeTensorOr.getError(),
                "header length is greater than the max header size");
+}
+
+TEST(SafeTensor, TensorInfoNotAnObject) {
+  auto device = makeCPU();
+  auto buffer = getDeserializedBuffer("\x10\x00\x00\x00\x00\x00\x00\x00"
+                                      "{\"test\":5}      ",
+                                      device);
+
+  auto safeTensorOr = SafeTensor::get(device, buffer);
+  ASSERT_TRUE(safeTensorOr.isError()) << safeTensorOr.getError();
+  ASSERT_STREQ(safeTensorOr.getError(),
+               "tensor info is not a JSON object: test");
+}
+
+TEST(SafeTensor, TensorOffsetsOutsideDataRegion) {
+  auto device = makeCPU();
+  auto buffer = getDeserializedBuffer(
+      "<\x00\x00\x00\x00\x00\x00\x00"
+      "{\"test\":{\"dtype\":\"I32\",\"shape\":[2,2],\"data_offsets\":[0,18]}}"
+      "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+      device);
+
+  auto safeTensorOr = SafeTensor::get(device, buffer);
+  ASSERT_TRUE(safeTensorOr.isError()) << safeTensorOr.getError();
+  ASSERT_STREQ(safeTensorOr.getError(),
+               "tensor 'test' has data_offsets outside the data region");
+}
+
+TEST(SafeTensor, ReadsF6AndC64Headers) {
+  // Neither is a type MAX executes yet, but a checkpoint that declares one
+  // must load: a loader compares header spellings against a contract.
+  auto device = makeCPU();
+  const std::string header =
+      "{\"f6\":{\"dtype\":\"F6_E2M3\",\"shape\":[8],"
+      "\"data_offsets\":[0,6]},\"c64\":{\"dtype\":\"C64\","
+      "\"shape\":[1],\"data_offsets\":[6,14]}}";
+  std::string blob(8, '\0');
+  for (size_t i = 0; i < 8; ++i)
+    blob[i] = static_cast<char>((header.size() >> (8 * i)) & 0xff);
+  blob += header;
+  blob.append(14, '\0');
+
+  auto bufferOr = device->enqueueCreateBuffer(blob.size());
+  ASSERT_FALSE(bufferOr.isError());
+  ASSERT_FALSE((*bufferOr)->copyFrom(blob.data()));
+  ASSERT_FALSE(device->synchronize());
+
+  auto safeTensorOr = SafeTensor::get(device, *bufferOr);
+  ASSERT_FALSE(safeTensorOr.isError());
+
+  auto f6 = safeTensorOr->getTensorInfo("f6");
+  ASSERT_FALSE(f6.isError());
+  EXPECT_EQ(f6->dtype, DType::f6e2m3fn);
+  EXPECT_EQ(f6->getSizeInBytes(), 6u);
+
+  auto c64 = safeTensorOr->getTensorInfo("c64");
+  ASSERT_FALSE(c64.isError());
+  EXPECT_EQ(c64->dtype, DType::complex_f32);
+  EXPECT_EQ(c64->getSizeInBytes(), 8u);
 }

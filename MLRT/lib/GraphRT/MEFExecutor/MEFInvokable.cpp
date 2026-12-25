@@ -24,11 +24,12 @@
 #include "MLRT/GraphRT/MEF/MEFReader.h"
 #include "MLRT/GraphRT/MEFExecutor/PrimitiveDescriptor.h"
 #include "Support/AssertStream.h"
-#include "Support/max_license/Tracy/Tracy.h"
+#include "Support/max_license/Profiling/ProfileRange.h"
 #include "llvm/Support/TrailingObjects.h"
 #include <cassert>
 
 using namespace M;
+using namespace M::MLRT;
 
 #define DEBUG_TYPE "mef"
 
@@ -155,8 +156,10 @@ AsyncValue *RegisterInfo::setRegister(AsyncValue *newValue) {
 void RegisterInfo::setArgumentRegister(AsyncValue *newValue) {
   // If this result is unused, save some atomic operations by not storing the
   // value in the register.
-  if (userCount != 0)
+  if (userCount != 0) {
+    assert(!getValue() && "argument register set after a user demanded it");
     value = newValue;
+  }
 }
 
 //===----------------------------------------------------------------------===//
@@ -302,6 +305,8 @@ private:
                             ArrayRef<uint32_t> users,
                             uint32_t totalUserRefCount,
                             SmallVectorImpl<uint32_t> &primitiveIDWorklist);
+  void scheduleUsers(AsyncValue *registerVal, ArrayRef<uint32_t> users,
+                     SmallVectorImpl<uint32_t> &primitiveIDWorklist);
 
 private:
   /// Make sure the MEF file doesn't get deallocated while we're
@@ -376,7 +381,7 @@ static ErrorOrSuccess decodePrimitiveTables(
   }
 
   // Align to where the invokable body is.
-  if (decoder.bodyReader.alignTo(MEF::kPrimitiveEntryAlignment))
+  if (decoder.bodyReader.alignTo(MLRT::MEF::kPrimitiveEntryAlignment))
     return std::move(*decoder.mefFormatError);
 
   body = ArrayRef((const uint32_t *)decoder.bodyReader.data(),
@@ -418,7 +423,7 @@ void MEFExecutor::execute(const MEFInvokableImpl &invokable,
                           MutableArrayRef<AnyAsyncValueRef> arguments,
                           MutableArrayRef<AnyAsyncValueRef> results,
                           ArrayRef<unsigned> resultRegIndex) {
-  TRACY_ZONE_SCOPED_NC("MEFExecutor::execute", TRACY_COLOR_RED);
+  M_PROFILE_SPAN("MEFExecutor::execute", M_PROFILE_COLOR_RED);
   // Now that the executor is all set up and ready to go, kick off the ready
   // primitives.
 
@@ -535,21 +540,33 @@ void MEFExecutor::processArgumentsPseudo(
 
   MutableArrayRef<RegisterInfo> registers = getRegisterInfoTable();
 
-  // Process each argument in turn, capturing its value into the register file,
-  // and (if the value is ready) adding all the users of it to the worklist for
-  // processing.
+  // Fill every argument register and take every user reference before
+  // scheduling any user: waiting on an unready argument can start a nonstrict
+  // primitive on another thread before this method returns.
   for (size_t i = 0, e = arguments.size(); i != e; ++i) {
+    RegisterInfo &reg = registers[i];
+    if (reg.userCount == 0)
+      continue;
     AsyncValue *argPtr = arguments[i].getPointer();
-    registers[i].setArgumentRegister(argPtr);
+    reg.setArgumentRegister(argPtr);
+    // Take one reference for each user. `arguments[i]` keeps its own until the
+    // users are scheduled, because a user that starts early can drop all of
+    // the others.
+    RCRef<AsyncValue>::lowLevelAddRef(argPtr, reg.userCount);
+  }
 
+  // Add the users of each ready argument to the worklist, and wait on each
+  // unready one.
+  for (size_t i = 0, e = arguments.size(); i != e; ++i) {
     // Get the array of primitive ID's that use this result.
     uint32_t numResultUsers = decoder.perResultUsersCount[i];
     auto users = decoder.getEncodedElements(numResultUsers);
 
-    // Process users of this result, adding them to the worklist as needed. This
-    // consumes the argument pointer's +1 value.
-    processUsedByRecords(std::move(arguments[i]), argPtr, users,
-                         registers[i].userCount, primitiveIDWorklist);
+    assert(users.size() <= registers[i].userCount &&
+           "userCount is primitive users + mef.output");
+    if (!users.empty())
+      scheduleUsers(arguments[i].getPointer(), users, primitiveIDWorklist);
+    arguments[i].reset();
   }
 }
 
@@ -558,8 +575,8 @@ void MEFExecutor::processArgumentsPseudo(
 /// from the end of the vector to the start - worklist style.
 void MEFExecutor::decrementOperandsNotReadyCounts(
     SmallVectorImpl<uint32_t> &primitiveIDWorklist) {
-  TRACY_ZONE_SCOPED_NC("MEFExecutor::decrementOperandsNotReadyCounts",
-                       TRACY_COLOR_RED);
+  M_PROFILE_SPAN("MEFExecutor::decrementOperandsNotReadyCounts",
+                 M_PROFILE_COLOR_RED);
 
   RunnablePrimitiveDescriptorBuilder frame(cpuDevice, mefFile->attributes,
                                            *this);
@@ -582,11 +599,11 @@ void MEFExecutor::decrementOperandsNotReadyCounts(
 
     // Decode the primitive record.
     static_assert(
-        MEF::kPrimitiveEntryAlignment % sizeof(uint32_t) == 0,
+        MLRT::MEF::kPrimitiveEntryAlignment % sizeof(uint32_t) == 0,
         "size of uint32_t must evenly divide kPrimitiveEntryAlignment");
     PrimitiveDecoder decoder(
         &funcBody[primitives[primitiveID].offset *
-                  (MEF::kPrimitiveEntryAlignment / sizeof(uint32_t))]);
+                  (MLRT::MEF::kPrimitiveEntryAlignment / sizeof(uint32_t))]);
 
     // Find the implementation of this primitive.
     auto invokableImpl = mefFile->primitives[decoder.opcode];
@@ -699,7 +716,8 @@ void MEFExecutor::processUsedByRecords(
     AnyAsyncValueRef result, AsyncValue *registerVal, ArrayRef<uint32_t> users,
     uint32_t totalUserRefCount,
     SmallVectorImpl<uint32_t> &primitiveIDWorklist) {
-  TRACY_ZONE_SCOPED_NC("MEFExecutor::processUsedByRecords", TRACY_COLOR_RED);
+  M_PROFILE_TRACY_ZONE("MEFExecutor::processUsedByRecords",
+                       M_PROFILE_COLOR_RED);
 
   assert(users.size() <= totalUserRefCount &&
          "totalUserRefCount is primitive users + mef.output");
@@ -742,6 +760,15 @@ void MEFExecutor::processUsedByRecords(
     // below by using registerVal instead of resultPtr.
   }
 
+  scheduleUsers(registerVal, users, primitiveIDWorklist);
+}
+
+/// Add the users of a register to the worklist if its value is ready, or run
+/// them when it becomes ready. The caller has already taken the references
+/// those users drop.
+void MEFExecutor::scheduleUsers(
+    AsyncValue *registerVal, ArrayRef<uint32_t> users,
+    SmallVectorImpl<uint32_t> &primitiveIDWorklist) {
   // If the result is ready (typical case), then we can be efficient and avoid
   // "andThen" logic.
   if (registerVal->isReady()) {
@@ -809,7 +836,7 @@ MEFInvokableImpl::decode(const EncodedLocation &loc) const {
 void MEFInvokableImpl::invoke(MutableArrayRef<AnyAsyncValueRef> arguments,
                               MutableArrayRef<AnyAsyncValueRef> results,
                               CPUDevice &cpuDevice) const {
-  TRACY_ZONE_SCOPED_NC("MEFInvokableImpl::invoke", TRACY_COLOR_RED);
+  M_PROFILE_SPAN("MEFInvokableImpl::invoke", M_PROFILE_COLOR_RED);
 
   ASSERT_STREAM(arguments.size() == getNumArgs(),
                 << "incorrect number of argument to an invokable. "
@@ -906,10 +933,11 @@ ErrorOrSuccess MEFInvokableImpl::walkPrimitives(
       owner->attributes, const_cast<MEFInvokableImpl &>(*this));
   for (auto offset : primitiveOffsets) {
     static_assert(
-        MEF::kPrimitiveEntryAlignment % sizeof(uint32_t) == 0,
+        MLRT::MEF::kPrimitiveEntryAlignment % sizeof(uint32_t) == 0,
         "size of uint32_t must evenly divide kPrimitiveEntryAlignment");
     PrimitiveDecoder primDecoder(
-        &funcBody[offset * (MEF::kPrimitiveEntryAlignment / sizeof(uint32_t))]);
+        &funcBody[offset *
+                  (MLRT::MEF::kPrimitiveEntryAlignment / sizeof(uint32_t))]);
 
     // Pull out the primitive name.
     StringRef primitiveName;

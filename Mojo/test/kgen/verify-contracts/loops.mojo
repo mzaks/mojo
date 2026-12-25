@@ -224,7 +224,7 @@ def ok_unrolled(xs: List[Int]) -> Int:
     return sum
 
 
-def ok_scaled_counter(p: Pointer[Int, MutUntrackedOrigin], n: Int) -> Int
+def ok_scaled_counter(p: Pointer[Int, MutUnsafeUntrackedOrigin], n: Int) -> Int
     requires 0 <= n < 1000 and p._extent() >= n * 4:
     var t = 0
     var off = 0
@@ -420,7 +420,7 @@ def bad_closure_counter(xs: List[Int]) -> Int:
     return sum
 
 
-def bad_scaled_counter(p: Pointer[Int, MutUntrackedOrigin], n: Int) -> Int
+def bad_scaled_counter(p: Pointer[Int, MutUnsafeUntrackedOrigin], n: Int) -> Int
     requires 0 <= n < 1000 and p._extent() >= n * 4:
     var t = 0
     var off = 0

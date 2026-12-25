@@ -77,7 +77,6 @@ from max.nn.common_layers.quant_tensor import (
 )
 from max.nn.ep_config import EPConfig
 from max.nn.kernels.quant import preshuffle_blockwise_fp8_b
-from max.nn.legacy.comm.ep import EPBatchManager
 from max.nn.legacy.moe.moe_fp8 import MoEQuantized
 from max.nn.quant_config import (
     InputScaleSpec,
@@ -130,19 +129,22 @@ def test_mega_ffn_amd_single_node_only(n_nodes: int, fused: bool) -> None:
     accelerator_api() != "hip", reason="the AMD MoE FFN is gfx950-only"
 )
 @pytest.mark.parametrize(
-    "regime, i",
+    "regime, i, tokens_per_expert",
     [
-        ("mega", I),
-        ("prefill_mega", I),
-        ("prefill_gemm", I),
-        ("chain", I),
+        ("mega", I, (16, 0, 21, 9)),
+        ("prefill_mega", I, (16, 0, 21, 9)),
+        ("prefill_gemm", I, (16, 0, 21, 9)),
+        ("chain", I, (16, 0, 21, 9)),
         # below the prefill kernels' K floor (512): the op takes the chain
-        ("prefill_mega", 256),
+        ("prefill_mega", 256, (16, 0, 21, 9)),
+        # a decode step: fewer rows in total than one 32-row scale slot
+        ("mega", I, (1, 0, 2, 1)),
     ],
 )
-def test_mega_ffn_amd_matches_chain(regime: str, i: int) -> None:
+def test_mega_ffn_amd_matches_chain(
+    regime: str, i: int, tokens_per_expert: tuple[int, ...]
+) -> None:
     n1 = 2 * i
-    tokens_per_expert = [16, 0, 21, 9]
     n_experts = len(tokens_per_expert)
     total = sum(tokens_per_expert)
     max_tok = max(tokens_per_expert)
@@ -370,9 +372,7 @@ def test_blockwise_mega_ffn_amd_gate(
     moe = SimpleNamespace(
         hidden_dim=hidden,
         moe_dim=BW_I,
-        ep_batch_manager=SimpleNamespace(
-            config=SimpleNamespace(n_nodes=n_nodes)
-        ),
+        ep_config=SimpleNamespace(n_nodes=n_nodes),
         quant_config=SimpleNamespace(
             format=fmt,
             weight_scale=SimpleNamespace(block_size=block),
@@ -961,7 +961,7 @@ def test_blockwise_mega_ffn_layer_reads_checkpoint_experts(
             num_experts_per_token=top_k,
             moe_dim=i,
             quant_config=quant_config,
-            ep_batch_manager=EPBatchManager(ep_config),
+            ep_config=ep_config,
             swiglu_limit=swiglu_limit,
         )
     assert moe._blockwise_mega_ffn_amd_eligible()
@@ -999,7 +999,7 @@ def test_blockwise_mega_ffn_layer_reads_checkpoint_experts(
     def compile_layer() -> tuple[str, CompiledCallable[..., Tensor]]:
         staged, registry = module.stage(*input_types, weights=checkpoint)
         mlir = str(staged.graph)
-        return mlir, CompiledCallable(staged, registry, session=session)
+        return mlir, staged.compile(registry, session=session)
 
     mega_mlir, mega = compile_layer()
     assert '"moe.grouped.ffn.blockwise.fp8.amd"' in mega_mlir

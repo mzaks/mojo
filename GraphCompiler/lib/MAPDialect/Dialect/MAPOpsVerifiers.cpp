@@ -60,16 +60,6 @@ CallOpaqueOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
   return mlir::success();
 }
 
-LogicalResult CallOpaqueOp::verify() {
-  // `$outputs` is `AnyType`; a by-value `!mo.opaque` belongs in
-  // `$opaqueResult`.
-  for (Value output : getOutputs())
-    if (isa<MO::OpaqueType>(output.getType()))
-      return emitOpError("an opaque is returned through its result, not passed "
-                         "as a destination in 'outputs'");
-  return mlir::success();
-}
-
 //===----------------------------------------------------------------------===//
 // map.call.elementwise
 //===----------------------------------------------------------------------===//
@@ -89,34 +79,23 @@ CallElementwiseOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
 
 LogicalResult IterOpaqueOp::verify() {
   // The block-arg accessors and the epilogue fusers (result `i` <-> output
-  // block arg `i`) rely on [DPS results..., by-value opaque?, chain?]; any
-  // other order would silently misalign them.
-  bool seenByValue = false;
-  for (Value result : getResults()) {
-    Type ty = result.getType();
-    if (isa<MO::OpaqueType>(ty) || isa<MO::ChainType>(ty)) {
-      seenByValue = true;
-      continue;
-    }
-    if (seenByValue)
-      return emitOpError("destination-passing results must precede a by-value "
-                         "opaque result and the output chain");
-  }
+  // block arg `i`) rely on [DPS results..., chain?]; any other order would
+  // silently misalign them.
+  ResultRange results = getResults();
+  for (auto [i, result] : llvm::enumerate(results))
+    if (isa<MO::ChainType>(result.getType()) && i + 1 != results.size())
+      return emitOpError("only the last result may be a chain");
 
-  // A by-value result needs a `map.yield` of something other than a DPS
-  // output block arg (yielding only those is legal but redundant).
-  if (getOpaqueResult()) {
-    auto yieldOp = dyn_cast<YieldOp>(getBody().front().back());
-    Block::BlockArgListType outputArgs = getOutputBlockArgs();
-    bool yieldsByValue =
-        yieldOp && llvm::any_of(yieldOp.getOperands(), [&](Value operand) {
-          return !llvm::is_contained(outputArgs, operand);
-        });
-    if (!yieldsByValue)
-      return emitOpError("has a by-value result but its body does not "
-                         "map.yield a value for it");
-  }
+  return mlir::success();
+}
 
+LogicalResult IterEpilogueOp::verify() {
+  // An opaque kernel writes each output it declares through that output's
+  // epilogue, so an epilogue writes only that one output.
+  unsigned numStores = 0;
+  getBody().walk([&](StoreOp) { ++numStores; });
+  if (numStores != 1)
+    return emitOpError("must store exactly once, found ") << numStores;
   return mlir::success();
 }
 
@@ -214,26 +193,25 @@ static bool isPerRowShape(MOSH::ShapeAttr shape, MOSH::ShapeAttr full,
   return true;
 }
 
-// A store in a map phase writes a per-element tensor; one outside the phases
-// writes a per-row tensor at the row index. Folds check their own bodies.
+// A store in a phase that stores elements writes a per-element tensor; one
+// outside the phases writes a per-row tensor at the row index. Folds check
+// their own bodies.
 static LogicalResult verifyRowwiseStores(RowwiseOpInterface rowwise) {
   Operation *op = rowwise.getOperation();
   MOSH::ShapeAttr shape = rowwise.getShape();
   int64_t axis = rowwise.getAxis();
   BlockArgument row = rowwise.getRowArg();
   WalkResult result = op->getRegion(0).walk([&](StoreOp store) {
-    Operation *phase = store->getParentOp();
-    while (phase != op && !isa<RowwisePhaseOpInterface>(phase))
-      phase = phase->getParentOp();
-    if (isa<IterReduceOp>(phase))
+    auto phase = store->getParentOfType<RowwisePhaseOpInterface>();
+    if (phase && !phase->hasTrait<StoresElements>())
       return WalkResult::advance();
     MOSH::ShapeAttr target =
         MO::castFromTensorLike(store.getTensor().getType()).getShape();
-    if (isa<IterMapOp>(phase)) {
+    if (phase) {
       if (target == shape)
         return WalkResult::advance();
-      store.emitOpError() << "in a map phase must write a tensor of the "
-                             "rowwise shape";
+      store.emitOpError() << "in a map phase or a cache must write a tensor "
+                             "of the rowwise shape";
       return WalkResult::interrupt();
     }
     if (target == shape) {
@@ -445,15 +423,87 @@ LogicalResult IterTileLoadOp::verify() {
   return mlir::success();
 }
 
+// A phase that writes every element stores only at its own index.
+static LogicalResult verifyElementStores(RowwisePhaseOpInterface phase) {
+  WalkResult stores =
+      phase->getRegion(0).walk<WalkOrder::PreOrder>([&](StoreOp store) {
+        return store.getIndex() == phase.getIndexArg()
+                   ? WalkResult::advance()
+                   : WalkResult::interrupt();
+      });
+  if (stores.wasInterrupted())
+    return phase->emitOpError() << "must store at its own index";
+  return mlir::success();
+}
+
 LogicalResult IterMapOp::verify() {
   if (failed(verifyPhaseIndex(*this)))
     return mlir::failure();
-  WalkResult stores = getBody().walk([&](StoreOp store) {
-    return store.getIndex() == getIndexArg() ? WalkResult::advance()
-                                             : WalkResult::interrupt();
+  return verifyElementStores(*this);
+}
+
+//===----------------------------------------------------------------------===//
+// map.iter.cache
+//===----------------------------------------------------------------------===//
+
+LogicalResult IterCacheOp::verify() {
+  if (failed(verifyPhaseIndex(*this)))
+    return mlir::failure();
+  Block &body = getBody().front();
+  auto yield = body.empty() ? YieldOp() : llvm::dyn_cast<YieldOp>(body.back());
+  if (!yield || yield.getNumOperands() != 1 ||
+      yield.getOperand(0).getType() != getType())
+    return emitOpError() << "body must yield one value of the result type";
+  if (!isScalarType(getType()))
+    return emitOpError() << "must cache a scalar, got " << getType();
+  if (failed(verifyElementStores(*this)))
+    return mlir::failure();
+  // The Row API caches only in a body that folds the tile (one launch phase
+  // per such fold) and writes every element.
+  auto tileFold = [](Operation &op) {
+    auto fold = dyn_cast<IterReduceOp>(op);
+    return fold && !cast<RowwisePhaseOpInterface>(*fold).getReadCache();
+  };
+  Block *row = getOperation()->getBlock();
+  if (!llvm::any_of(
+          llvm::make_range(row->begin(), getOperation()->getIterator()),
+          tileFold))
+    return emitOpError() << "must follow a fold of the tile";
+  if (!llvm::any_of(llvm::make_range(std::next(getOperation()->getIterator()),
+                                     row->end()),
+                    llvm::IsaPred<IterMapOp>))
+    return emitOpError() << "must be followed by a map phase";
+  return mlir::success();
+}
+
+//===----------------------------------------------------------------------===//
+// map.iter.cache.load
+//===----------------------------------------------------------------------===//
+
+LogicalResult IterCacheLoadOp::verify() {
+  auto cache = getCache().getDefiningOp<IterCacheOp>();
+  if (!cache)
+    return emitOpError() << "reads a value that isn't a map.iter.cache";
+  auto phase = getOperation()->getParentOfType<RowwisePhaseOpInterface>();
+  if (!phase || isa<IterCacheOp>(*phase))
+    return emitOpError() << "must be in a fold or a map phase";
+  if (getIndex() != phase.getIndexArg())
+    return emitOpError() << "must read at its phase's index";
+  if (getOffset() != 0 && !cache.getShared())
+    return emitOpError() << "reads another element of a cache that isn't "
+                            "shared";
+  // The phase's closure gets either the tile or one cache as its argument.
+  WalkResult other = phase->walk<WalkOrder::PreOrder>([&](Operation *op) {
+    if (isa<IterTileLoadOp>(op))
+      return WalkResult::interrupt();
+    if (auto load = dyn_cast<IterCacheLoadOp>(op);
+        load && load.getCache() != getCache())
+      return WalkResult::interrupt();
+    return WalkResult::advance();
   });
-  if (stores.wasInterrupted())
-    return emitOpError() << "must store at its own index";
+  if (other.wasInterrupted())
+    return emitOpError() << "must be the only source of its phase: it reads "
+                            "the tile or another cache too";
   return mlir::success();
 }
 
@@ -495,20 +545,26 @@ static LogicalResult verifySliceBoundsOperandsAreRank1(
   return mlir::success();
 }
 
-LogicalResult SliceIndexOp::verify() {
-  MAP::ViewSignatureAttr signature = getSpec().getSignature();
-  auto indexTy = llvm::cast<IndexType>(getIndex().getType());
+template <typename SliceIndexOpT>
+static LogicalResult verifySliceIndexRanks(SliceIndexOpT op) {
+  MAP::ViewSignatureAttr signature = op.getSpec().getSignature();
+  auto indexTy = llvm::cast<MAP::IndexType>(op.getIndex().getType());
   if (indexTy.getRank() != signature.getOut().getRank())
-    return emitOpError() << "index rank " << indexTy.getRank()
-                         << " does not match spec's out-shape rank "
-                         << signature.getOut().getRank();
+    return op.emitOpError() << "index rank " << indexTy.getRank()
+                            << " does not match spec's out-shape rank "
+                            << signature.getOut().getRank();
 
-  auto resultTy = llvm::cast<IndexType>(getResult().getType());
+  auto resultTy = llvm::cast<MAP::IndexType>(op.getResult().getType());
   if (resultTy.getRank() != signature.getIn().getRank())
-    return emitOpError() << "result rank " << resultTy.getRank()
-                         << " does not match spec's in-shape rank "
-                         << signature.getIn().getRank();
+    return op.emitOpError() << "result rank " << resultTy.getRank()
+                            << " does not match spec's in-shape rank "
+                            << signature.getIn().getRank();
+  return mlir::success();
+}
 
+LogicalResult SliceIndexOp::verify() {
+  if (failed(verifySliceIndexRanks(*this)))
+    return mlir::failure();
   return verifySliceBoundsOperandsAreRank1(getOperation(),
                                            {std::pair{"starts", getStarts()},
                                             {"stops", getStops()},
@@ -516,14 +572,26 @@ LogicalResult SliceIndexOp::verify() {
 }
 
 //===----------------------------------------------------------------------===//
+// map.index.static.slice
+//===----------------------------------------------------------------------===//
+
+LogicalResult StaticSliceIndexOp::verify() {
+  if (failed(verifySliceIndexRanks(*this)))
+    return mlir::failure();
+  if (!getSpec().hasStaticStartsAndSteps())
+    return emitOpError() << "spec must hold every start and step";
+  return mlir::success();
+}
+
+//===----------------------------------------------------------------------===//
 // map.index.slice.select
 //===----------------------------------------------------------------------===//
 
-// The shape `index` addresses, where that is known locally: at an epilogue's
-// own index, the tensor the kernel hands the epilogue; at a foreach's loop
+// The shape `index` addresses, where that is known locally: at a foreach's loop
 // index (the last argument, or the first once outlined), its loop shape; at a
 // select body's argument, that select's out-shape; at a concat select
-// region's argument, its input's shape. Null elsewhere.
+// region's argument, its input's shape; at a rowwise phase's index, the
+// rowwise shape. Null elsewhere.
 static MOSH::ShapeAttr getIndexedShape(Value index) {
   auto arg = llvm::dyn_cast<BlockArgument>(index);
   if (!arg)
@@ -539,12 +607,16 @@ static MOSH::ShapeAttr getIndexedShape(Value index) {
                                                         : MOSH::ShapeAttr();
   if (auto body = llvm::dyn_cast<IterElementwiseBodyOp>(owner))
     return arg.getArgNumber() == 0 ? body.getShape() : MOSH::ShapeAttr();
-  auto epilogue = llvm::dyn_cast<IterEpilogueOp>(owner);
-  if (!epilogue || arg.getArgNumber() != 1)
-    return {};
-  auto handedTy =
-      llvm::dyn_cast<M::MO::TensorType>(epilogue.getResult().getType());
-  return handedTy ? handedTy.getShape() : MOSH::ShapeAttr();
+  if (auto phase = llvm::dyn_cast<RowwisePhaseOpInterface>(owner)) {
+    if (arg != phase.getIndexArg())
+      return {};
+    Operation *rowwise = phase->getParentOp();
+    if (auto op = llvm::dyn_cast<IterRowwiseOp>(rowwise))
+      return op.getShape();
+    if (auto body = llvm::dyn_cast<IterRowwiseBodyOp>(rowwise))
+      return body.getShape();
+  }
+  return {};
 }
 
 LogicalResult
@@ -636,16 +708,30 @@ LogicalResult ConcatSelectOp::verify() {
     return emitOpError() << "index rank does not match spec's rank " << rank;
 
   // The select runs at the loaded vector's first index, so the index must run
-  // along the out-shape's innermost dim with the vector: a loop index or an
-  // enclosing select's argument, never one an index op computed.
-  auto arg = dyn_cast<BlockArgument>(getIndex());
+  // along the out-shape's innermost dim with the vector: a loop index, a
+  // rowwise phase's index or an enclosing select's argument, or one index ops
+  // compute from those that keeps its innermost dim innermost, as a reshape
+  // adding unit dims does.
+  Value root = getIndex();
+  while (auto transform = root.getDefiningOp<IndexTransformOpInterface>())
+    root = transform.getIndex();
+  auto arg = dyn_cast<BlockArgument>(root);
   MOSH::ShapeAttr indexed;
-  if (arg && isa<IterElementwiseOp, IterElementwiseBodyOp, SliceSelectOp,
-                 ConcatSelectOp>(arg.getOwner()->getParentOp()))
+  if (arg)
     indexed = getIndexedShape(arg);
+  if (indexed && root != getIndex()) {
+    int64_t rootRank = cast<IndexType>(root.getType()).getRank();
+    std::optional<SmallVector<int64_t>> dims =
+        IndexTransformOpInterface::traceLoopDims(getIndex(), root);
+    indexed =
+        dims && !dims->empty() && dims->back() == rootRank - 1
+            ? getIndex().getDefiningOp<IndexTransformOpInterface>().getInShape()
+            : MOSH::ShapeAttr();
+  }
   if (!indexed)
-    return emitOpError() << "index must be its foreach's loop index or an "
-                            "enclosing select's argument";
+    return emitOpError() << "index must be its foreach's loop index, a "
+                            "rowwise phase's index or an enclosing select's "
+                            "argument, or keep its innermost dim";
   if (indexed != spec.getResultShape())
     return emitOpError() << "spec's out-shape " << spec.getResultShape()
                          << " does not match the shape " << indexed
@@ -686,29 +772,47 @@ LogicalResult ConcatSelectOp::verify() {
 // map.index.slice.stride
 //===----------------------------------------------------------------------===//
 
-LogicalResult SliceStrideOp::verify() {
-  MAP::ViewSignatureAttr signature = getSpec().getSignature();
-  auto inputTy = M::MO::castFromTensorLike(getInput().getType());
+template <typename SliceStrideOpT>
+static LogicalResult verifySliceStrideTypes(SliceStrideOpT op) {
+  MAP::ViewSignatureAttr signature = op.getSpec().getSignature();
+  auto inputTy = M::MO::castFromTensorLike(op.getInput().getType());
   if (inputTy.getShape() != signature.getIn())
-    return emitOpError() << "input shape " << inputTy.getShape()
-                         << " does not match spec's in-shape "
-                         << signature.getIn();
+    return op.emitOpError()
+           << "input shape " << inputTy.getShape()
+           << " does not match spec's in-shape " << signature.getIn();
 
-  auto resultTy = llvm::cast<M::MO::TensorType>(getResult().getType());
+  auto resultTy = llvm::cast<M::MO::TensorType>(op.getResult().getType());
   if (resultTy.getShape() != signature.getOut())
-    return emitOpError() << "result shape " << resultTy.getShape()
-                         << " does not match spec's out-shape "
-                         << signature.getOut();
+    return op.emitOpError()
+           << "result shape " << resultTy.getShape()
+           << " does not match spec's out-shape " << signature.getOut();
 
   if (resultTy.getElementType() != inputTy.getElementType())
-    return emitOpError() << "result element type " << resultTy.getElementType()
-                         << " does not match input element type "
-                         << inputTy.getElementType();
+    return op.emitOpError()
+           << "result element type " << resultTy.getElementType()
+           << " does not match input element type " << inputTy.getElementType();
+  return mlir::success();
+}
 
+LogicalResult SliceStrideOp::verify() {
+  if (failed(verifySliceStrideTypes(*this)))
+    return mlir::failure();
   return verifySliceBoundsOperandsAreRank1(getOperation(),
                                            {std::pair{"starts", getStarts()},
                                             {"stops", getStops()},
                                             {"steps", getSteps()}});
+}
+
+//===----------------------------------------------------------------------===//
+// map.index.static.slice.stride
+//===----------------------------------------------------------------------===//
+
+LogicalResult StaticSliceStrideOp::verify() {
+  if (failed(verifySliceStrideTypes(*this)))
+    return mlir::failure();
+  if (!getSpec().hasStaticStartsAndSteps())
+    return emitOpError() << "spec must hold every start and step";
+  return mlir::success();
 }
 
 //===----------------------------------------------------------------------===//
@@ -805,6 +909,20 @@ LogicalResult ReshapeStrideOp::verify() {
 // map.index.transpose
 //===----------------------------------------------------------------------===//
 
+static LogicalResult verifyTransposePermutations(Operation *op,
+                                                 TransposeSpecAttr spec,
+                                                 Value permutations) {
+  bool isStatic =
+      llvm::none_of(spec.getPerm().asArrayRef(), ShapedType::isDynamic);
+  if (isStatic == static_cast<bool>(permutations))
+    return op->emitOpError("takes a permutations operand only when some "
+                           "entry of the spec's perm is dynamic");
+  if (!permutations)
+    return mlir::success();
+  return verifySliceBoundsOperandsAreRank1(
+      op, {std::pair{"permutations", permutations}});
+}
+
 LogicalResult TransposeIndexOp::verify() {
   MAP::ViewSignatureAttr signature = getSpec().getSignature();
   auto indexTy = llvm::cast<IndexType>(getIndex().getType());
@@ -819,8 +937,8 @@ LogicalResult TransposeIndexOp::verify() {
                          << " does not match spec's in-shape rank "
                          << signature.getIn().getRank();
 
-  return verifySliceBoundsOperandsAreRank1(
-      getOperation(), {std::pair{"permutations", getPermutations()}});
+  return verifyTransposePermutations(getOperation(), getSpec(),
+                                     getPermutations());
 }
 
 //===----------------------------------------------------------------------===//
@@ -846,6 +964,60 @@ LogicalResult TransposeStrideOp::verify() {
                          << " does not match input element type "
                          << inputTy.getElementType();
 
-  return verifySliceBoundsOperandsAreRank1(
-      getOperation(), {std::pair{"permutations", getPermutations()}});
+  return verifyTransposePermutations(getOperation(), getSpec(),
+                                     getPermutations());
+}
+
+//===----------------------------------------------------------------------===//
+// map.index.collapse.stride
+//===----------------------------------------------------------------------===//
+
+LogicalResult CollapseStrideOp::verify() {
+  MAP::ViewSignatureAttr signature = getSignature();
+  MOSH::ShapeAttr in = signature.getIn();
+  MOSH::ShapeAttr out = signature.getOut();
+  auto inputTy = M::MO::castFromTensorLike(getInput().getType());
+  auto resultTy = llvm::cast<M::MO::TensorType>(getResult().getType());
+  if (inputTy.getShape() != in)
+    return emitOpError() << "input shape " << inputTy.getShape()
+                         << " does not match the in-shape " << in;
+  if (resultTy.getShape() != out)
+    return emitOpError() << "result shape " << resultTy.getShape()
+                         << " does not match the out-shape " << out;
+  if (resultTy.getElementType() != inputTy.getElementType())
+    return emitOpError() << "result element type " << resultTy.getElementType()
+                         << " does not match input element type "
+                         << inputTy.getElementType();
+
+  ArrayRef<int64_t> groups = getGroups();
+  if (groups.size() != out.getRank())
+    return emitOpError() << "expected one group per out dim, got "
+                         << groups.size() << " for rank " << out.getRank();
+  SmallVector<int64_t> inDims = in.getIntDims();
+  SmallVector<int64_t> outDims = out.getIntDims();
+  size_t first = 0;
+  for (auto [g, size] : llvm::enumerate(groups)) {
+    if (size < 1)
+      return emitOpError() << "group " << g << " is empty";
+    if (first + size > inDims.size())
+      return emitOpError() << "groups cover more than the in-shape's "
+                           << inDims.size() << " dims";
+    // Symbolic extents can't be multiplied out here; static ones must match.
+    ArrayRef<int64_t> dims = ArrayRef(inDims).slice(first, size);
+    if (llvm::none_of(dims, ShapedType::isDynamic) &&
+        !ShapedType::isDynamic(outDims[g])) {
+      int64_t product = 1;
+      for (int64_t dim : dims)
+        product *= dim;
+      if (product != outDims[g])
+        return emitOpError()
+               << "out dim " << g << " is " << outDims[g]
+               << ", not the product " << product << " of its group";
+    }
+    first += size;
+  }
+  if (first != inDims.size())
+    return emitOpError() << "groups cover " << first << " of the in-shape's "
+                         << inDims.size() << " dims";
+  return success();
 }

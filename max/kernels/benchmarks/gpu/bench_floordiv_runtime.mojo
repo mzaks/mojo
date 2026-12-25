@@ -42,8 +42,8 @@ comptime ROUNDS = 5
 def floordiv_kernel[
     dtype: DType
 ](
-    dst: MutPointer[Scalar[dtype], MutUntrackedOrigin],
-    src: ImmPointer[Scalar[dtype], ImmUntrackedOrigin],
+    dst: MutPointer[Scalar[dtype], MutUnsafeUntrackedOrigin],
+    src: ImmPointer[Scalar[dtype], ImmUnsafeUntrackedOrigin],
     divisor: Scalar[dtype],
 ):
     var offset = global_idx.x * CHAINS
@@ -97,7 +97,7 @@ def main() raises:
         ctx.synchronize()
         seed(0xDEADBEEF)
         for i in range(count):
-            src_host[i] = random_ui64(0, UInt64.MAX).cast[dtype]()
+            src_host[i] = random_ui64(0, UInt64.max).cast[dtype]()
         var src = ctx.enqueue_create_buffer[dtype](count)
         var dst = ctx.enqueue_create_buffer[dtype](count)
         ctx.enqueue_copy(src, src_host)

@@ -23,6 +23,10 @@ query bit for bit on every rank.
 The store-only form, `mla_store_ragged_paged`, which prefill context
 parallelism runs over a whole gathered chunk, must leave each rank the same
 image.
+
+Runs on SM100 and on gfx950: nothing in the fused rope/rmsnorm/quantize kernel
+or in this store path is vendor specific (the NVFP4 E2M1 convert exists on
+both).
 """
 
 from std.collections import Set
@@ -33,14 +37,13 @@ from std.sys import size_of
 from max.gpu.host import DeviceBuffer, DeviceContext
 from kv_cache.context_parallel import ContextParallelLayout
 from kv_cache.types import KVCacheStaticParams, PagedKVCacheCollection
-from layout import Idx, RowMajorLayout, TileTensor, row_major
+from layout import Coord, Idx, RowMajorLayout, TileTensor, row_major
 from linalg.fp4_utils import NVFP4_SF_DTYPE, NVFP4_SF_VECTOR_SIZE
 from nn.attention.gpu.mla_graph import (
     mla_fused_rope_rmsnorm_quantization,
     mla_store_ragged_paged,
 )
 from std.testing import assert_equal
-from std.utils import IndexList
 
 comptime dtype = DType.bfloat16
 comptime freq_dtype = DType.float32
@@ -249,8 +252,8 @@ def launch[
     @inline(.always)
     def kv_input_fn[
         width: Int
-    ](coords: IndexList[2]) {var kv_tt} -> SIMD[DType.bfloat16, width]:
-        return kv_tt.load[width=width]((coords[0], coords[1]))
+    ](coords: Coord[Int, Int]) {var kv_tt} -> SIMD[DType.bfloat16, width]:
+        return kv_tt.load[width=width](coords)
 
     comptime if nvfp4:
         var coll = PagedKVCacheCollection[
@@ -293,7 +296,7 @@ def launch[
             cache_dtype,
             KVCacheStaticParams(num_heads=1, head_size=head_size, is_mla=True),
             page_size,
-            scales_origin=MutUntrackedOrigin,
+            scales_origin=MutUnsafeUntrackedOrigin,
         ](
             blocks_tt(values, batch.num_blocks, head_size),
             cache_lengths_tt,
@@ -352,8 +355,8 @@ def launch_store[
     @inline(.always)
     def kv_input_fn[
         width: Int
-    ](coords: IndexList[2]) {var kv_tt} -> SIMD[DType.bfloat16, width]:
-        return kv_tt.load[width=width]((coords[0], coords[1]))
+    ](coords: Coord[Int, Int]) {var kv_tt} -> SIMD[DType.bfloat16, width]:
+        return kv_tt.load[width=width](coords)
 
     comptime if nvfp4:
         var coll = PagedKVCacheCollection[
@@ -393,7 +396,7 @@ def launch_store[
             cache_dtype,
             KVCacheStaticParams(num_heads=1, head_size=head_size, is_mla=True),
             page_size,
-            scales_origin=MutUntrackedOrigin,
+            scales_origin=MutUnsafeUntrackedOrigin,
         ](
             blocks_tt(values, batch.num_blocks, head_size),
             cache_lengths_tt,
@@ -421,7 +424,7 @@ def poisoned[dt: DType](ctx: DeviceContext, n: Int) raises -> DeviceBuffer[dt]:
     ctx.synchronize()
     var bytes = host.unsafe_ptr().unsafe_bitcast[UInt8]()
     for i in range(n * size_of[Scalar[dt]]()):
-        bytes[i] = poison
+        bytes.unsafe_offset(i)[] = poison
     var dev = ctx.enqueue_create_buffer[dt](n)
     ctx.enqueue_copy(dev, host)
     ctx.synchronize()
@@ -437,7 +440,7 @@ def to_bytes[
     var bytes = host.unsafe_ptr().unsafe_bitcast[UInt8]()
     var out = List[UInt8](capacity=n * size_of[Scalar[dt]]())
     for i in range(n * size_of[Scalar[dt]]()):
-        out.append(bytes[i])
+        out.append(bytes.unsafe_offset(i)[])
     return out^
 
 

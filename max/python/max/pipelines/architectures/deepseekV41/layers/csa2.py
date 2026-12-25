@@ -35,10 +35,12 @@ joins the denominator only. Each record is both key and value.
 
 from __future__ import annotations
 
-from typing import NamedTuple
+from typing import NamedTuple, TypeVar
 
+from max._core.dialects import kgen
 from max.dtype import DType
 from max.graph import (
+    AlgebraicDim,
     BufferValue,
     DeviceRef,
     Dim,
@@ -49,6 +51,10 @@ from max.graph import (
 )
 from max.nn._graph_ops import _block_scaled_quantize_out_types
 from max.nn.kv_cache import PagedCacheValues
+from max.nn.kv_cache.input_types import (
+    _MIXED_STEP_SPLIT_DECODE_CAP,
+    MIXED_STEP_SPLIT_SIZE,
+)
 
 HEAD_DIM = 512
 """Channels of a query head, a latent and a dequantized record."""
@@ -66,9 +72,80 @@ WINDOW_ENTRIES = 128
 """The window slots a token's list names."""
 MAX_COMPRESSED = 512
 """The most compressed slots a token's list names."""
-PREFILL_ROWS = 1 << 18
-"""Distinct named slots a model's prefill workspace holds: a forward whose
-lists may name more runs the decode attention instead."""
+
+
+PREFILL_COMPRESSED_ROWS = 1 << 20
+"""The most distinct compressed slots a call's prefill workspace holds.
+
+A constant, so the workspace depends on the step's shape alone and the
+warmup at the widest chunk allocates the largest one. A step whose lists
+could name more runs the decode attention instead."""
+
+_Count = TypeVar("_Count", int, TensorValue)
+
+
+def _lesser(a: _Count, b: _Count) -> _Count:
+    if isinstance(a, int) and isinstance(b, int):
+        return min(a, b)
+    return ops.min(a, b)
+
+
+def compressed_slots_bound(
+    tokens: _Count,
+    batch: _Count,
+    longest: _Count,
+    cached: _Count,
+    ratio: int,
+) -> _Count:
+    """Returns the most distinct compressed slots a step's lists can name.
+
+    Each token names at most ``512``, and a request at most every group of
+    its context. The longest request's ``L`` tokens name at most
+    ``min(512 * L, G)`` and the other ``T - L`` tokens at most
+    ``min(512 * (T - L), (B - 1) * G)``, with ``G`` the groups of the
+    longest context. It never exceeds ``512 * T``.
+
+    Args:
+        tokens: The step's query tokens ``T``: an int or a host int64
+            scalar.
+        batch: Its requests ``B``, of the same kind as ``tokens``.
+        longest: The most query tokens a request brings, ``L``.
+        cached: The most tokens a request has cached.
+        ratio: The layer's compression ratio.
+    """
+    groups = (longest + cached + (ratio - 1)) // ratio
+    return _lesser(longest * MAX_COMPRESSED, groups) + _lesser(
+        (tokens - longest) * MAX_COMPRESSED, (batch - 1) * groups
+    )
+
+
+def call_workspace_rows(
+    tokens: Dim | int, batch: Dim | int, compressed: bool
+) -> Dim:
+    """Returns the distinct slots a call's prefill workspace holds.
+
+    ``T + 128 * B`` window slots (each request's tokens and the 127 before
+    them), plus, on a layer with a compressed cache, the lesser of ``512``
+    compressed slots a token and :data:`PREFILL_COMPRESSED_ROWS`. It depends
+    on the call's shape alone, never on the cache's size, so the warmups
+    that size the cache measure it.
+
+    Args:
+        tokens: The call's query tokens ``T``.
+        batch: Its requests ``B``.
+        compressed: Whether the layer selects compressed slots.
+    """
+    rows = Dim(tokens) + Dim(batch) * WINDOW_ENTRIES
+    if not compressed:
+        return rows
+    named = Dim(tokens) * MAX_COMPRESSED
+    if isinstance(named, StaticDim):
+        return rows + Dim(min(int(named), PREFILL_COMPRESSED_ROWS))
+    return rows + AlgebraicDim.apply(
+        kgen.POC.min, named, Dim(PREFILL_COMPRESSED_ROWS)
+    )
+
+
 ROPE_Q_HEADS = 64
 """Query heads of the MXFP8 attention that takes Q before its RoPE."""
 DECODE_SPLIT_ROWS = 296
@@ -100,6 +177,19 @@ def _host_f32(value: float) -> TensorValue:
 
 def _packed_stride() -> TensorValue:
     return ops.constant([-1], DType.int64, DeviceRef.CPU())
+
+
+def _window_offset(value: TensorValue | None) -> TensorValue:
+    """Host ``[1]`` int64 byte offset of a layer's window records.
+
+    An index list hoisted over a leaf's layers names the leaf's layer-0
+    slots, so every other layer of the leaf reads its own page of them at
+    this offset. ``None`` reads the leaf's first layer, as a per-layer list
+    does.
+    """
+    if value is not None:
+        return value
+    return ops.constant([0], DType.int64, DeviceRef.CPU())
 
 
 def records_per_page(cache: BufferValue) -> int:
@@ -559,6 +649,7 @@ def csa2_attention(
     split_rows: int = DECODE_SPLIT_ROWS,
     max_distinct_rows: Dim | int | None = None,
     window_entries: int = WINDOW_ENTRIES,
+    window_offset: TensorValue | None = None,
 ) -> TensorValue:
     """Returns ``[T, n_heads, 512]`` bf16 sparse attention outputs.
 
@@ -593,6 +684,10 @@ def csa2_attention(
             both are static.
         window_entries: The window slots leading each list, a multiple of
             64; only a window-only call may name more than 128.
+        window_offset: Host ``[1]`` int64 byte offset of this layer's
+            window records into the window leaf, for an index list
+            hoisted over the leaf's layers (it names their layer-0
+            slots); ``None`` reads the leaf's first layer.
 
     Raises:
         ValueError: If ``window_entries`` is not a multiple of 64 within the
@@ -615,6 +710,7 @@ def csa2_attention(
         split_rows=split_rows,
         max_distinct_rows=max_distinct_rows,
         window_entries=window_entries,
+        window_offset=window_offset,
     )[0]
 
 
@@ -634,6 +730,7 @@ def csa2_attention_mxfp8(
     split_rows: int = DECODE_SPLIT_ROWS,
     max_distinct_rows: Dim | int | None = None,
     window_entries: int = WINDOW_ENTRIES,
+    window_offset: TensorValue | None = None,
     rope_q: bool = False,
 ) -> tuple[TensorValue, TensorValue]:
     """Returns :func:`csa2_attention`'s output as MXFP8 projection input.
@@ -664,6 +761,7 @@ def csa2_attention_mxfp8(
         split_rows: As in :func:`csa2_attention`.
         max_distinct_rows: As in :func:`csa2_attention`.
         window_entries: As in :func:`csa2_attention`.
+        window_offset: As in :func:`csa2_attention`.
         rope_q: Whether ``q`` arrives before its RoPE. The attention then
             rotates each head's last 64 channels by ``freqs`` itself. Takes
             64 heads.
@@ -698,9 +796,58 @@ def csa2_attention_mxfp8(
         split_rows=split_rows,
         max_distinct_rows=max_distinct_rows,
         window_entries=window_entries,
+        window_offset=window_offset,
         rope_q=rope_q,
     )[:2]
     return data, scales
+
+
+def kept_rows_split_record(
+    record: TensorValue,
+    full_positions: TensorValue,
+    kept_positions: TensorValue,
+    longest: TensorValue,
+) -> TensorValue:
+    """Returns a decoder replay's mixed-step split record for its kept rows.
+
+    ``record`` cuts the full batch. The replay keeps a suffix of each
+    request's rows and keeps a decode row whole, so the decode view keeps
+    its tokens and only the prefill view shrinks: to the kept rows that are
+    not the decode view's, the longest of them ``longest`` tokens. A record
+    the ops refuse stays one they refuse.
+
+    Args:
+        record: Host ``uint32[7]`` split record of the full batch.
+        full_positions: ``[T]`` positions of the full batch's rows.
+        kept_positions: ``[T']`` positions of the kept rows.
+        longest: Host ``[1]``, the longest kept row's tokens.
+
+    Returns:
+        The host ``uint32[7]`` record of the kept rows.
+    """
+    host = DeviceRef.CPU()
+    u32 = DType.uint32
+    record = ops.cast(record, u32)
+    slot = [record[i : i + 1] for i in range(MIXED_STEP_SPLIT_SIZE)]
+    full = ops.cast(ops.shape_to_tensor([full_positions.shape[0]]), u32)
+    kept = ops.cast(ops.shape_to_tensor([kept_positions.shape[0]]), u32)
+    longest = ops.reshape(ops.cast(longest, u32), [1])
+    head_decodes = slot[2] <= ops.constant(
+        _MIXED_STEP_SPLIT_DECODE_CAP, u32, device=host
+    )
+    decode_tokens = ops.where(head_decodes, slot[1], full - slot[1])
+    return ops.concat(
+        [
+            slot[0],
+            ops.where(head_decodes, slot[1], kept - decode_tokens),
+            ops.where(head_decodes, slot[2], ops.min(slot[2], longest)),
+            slot[3],
+            ops.where(head_decodes, ops.min(slot[4], longest), slot[4]),
+            slot[5],
+            slot[6],
+        ],
+        axis=0,
+    )
 
 
 def _csa2_op(
@@ -719,6 +866,7 @@ def _csa2_op(
     split_rows: int,
     max_distinct_rows: Dim | int | None,
     window_entries: int,
+    window_offset: TensorValue | None = None,
     rope_q: bool = False,
 ) -> list[TensorValue]:
     """Builds a CSA2 attention op.
@@ -806,6 +954,7 @@ def _csa2_op(
             ops.cast(idx, DType.int32),
             ops.cast(sink, DType.float32),
             _host_f32(scale),
+            _window_offset(window_offset),
             *strides,
             *(
                 []

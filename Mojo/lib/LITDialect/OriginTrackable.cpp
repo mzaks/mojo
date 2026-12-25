@@ -19,7 +19,6 @@
 #include "Mojo/LITDialect/OriginTrackable.h"
 #include "Mojo/HLCFDialect/HLCFOps.h"
 #include "Mojo/KGENDialect/KGENOps.h"
-#include "Mojo/KGENDialect/ParameterEvaluator.h"
 #include "Mojo/LITDialect/LITOps.h"
 #include "Mojo/LITDialect/LITUtils.h"
 #include "Mojo/LITDialect/SpecialFunctions.h"
@@ -43,13 +42,400 @@ static void collectInteriorOriginsDefinedByType(
     SmallVectorImpl<InteriorOriginAttr> &interiorOriginsDefined) {
   for (TypedAttr origin : originFinder.findOriginsIn({userResultType})) {
     // Given a def of something with an "a.list["x"].second.field["y"].z"
-    // origin, we need to mark the "x" and "y" interior origins live.
-    origin.walk([&](Attribute nested) {
-      if (auto into = dyn_cast<InteriorOriginAttr>(nested)) {
-        interiorOriginsDefined.push_back(into);
-      } else if (auto subtree = dyn_cast<OriginSubtreeAttr>(nested))
-        interiorOriginsDefined.push_back(getInteriorForSubtreeOrigin(subtree));
+    // origin, this reports the "x" and "y" interior origins.
+    forEachInteriorOrigin(origin, [&](InteriorOriginAttr interior) {
+      interiorOriginsDefined.push_back(interior);
     });
+  }
+}
+
+bool LIT::typeMentionsInteriorOrigins(Type type,
+                                      CachedOriginFinder &originFinder) {
+  return llvm::any_of(originFinder.findOriginsIn({type}), [](TypedAttr origin) {
+    bool mentions = false;
+    forEachInteriorOrigin(origin, [&](InteriorOriginAttr) { mentions = true; });
+    return mentions;
+  });
+}
+
+// Strip sugar that does not affect whether two access paths overlap.
+static TypedAttr normalizeAccessOrigin(TypedAttr origin) {
+  auto result = OriginMutCastAttr::strip(getCanonicalAttr(origin));
+  assert((!sugarIsa<AnyOriginAttr, OriginUnionAttr, OriginSubtreeAttr,
+                    InteriorOriginAttr>(result) &&
+          "unsupported origin in an access specification"));
+  return result;
+}
+
+// Return whether `origin` is contained within `root`, accounting for
+// projections. `isSpecialized` allows post-substitution unions and AnyOrigin.
+static bool isOriginWithinImpl(TypedAttr origin, TypedAttr root,
+                               bool isSpecialized) {
+  if (isSpecialized) {
+    origin = OriginType::stripMutCastAndRebind(origin);
+    root = OriginType::stripMutCastAndRebind(root);
+    // Substitution can materialize an interior origin even though access
+    // specifications cannot spell one. Treat identical opaque origins as
+    // equal, but do not reason about containment through them.
+    if (origin == root)
+      return true;
+    if (auto unionAttr = sugarDynCast<OriginUnionAttr>(origin))
+      return llvm::all_of(unionAttr.getOperands(), [&](TypedAttr element) {
+        return isOriginWithinImpl(element, root, isSpecialized);
+      });
+    if (auto unionAttr = sugarDynCast<OriginUnionAttr>(root))
+      return llvm::any_of(unionAttr.getOperands(), [&](TypedAttr element) {
+        return isOriginWithinImpl(origin, element, isSpecialized);
+      });
+    if (sugarIsa<AnyOriginAttr, OriginSubtreeAttr, InteriorOriginAttr>(
+            origin) ||
+        sugarIsa<AnyOriginAttr, OriginSubtreeAttr, InteriorOriginAttr>(root))
+      return false;
+  } else {
+    origin = normalizeAccessOrigin(origin);
+    root = normalizeAccessOrigin(root);
+  }
+  if (origin == root)
+    return true;
+
+  // Walk from a projection toward its enclosing origin.
+  if (TypedAttr base = OriginType::getProjectionBase(origin))
+    return isOriginWithinImpl(base, root, isSpecialized);
+  return false;
+}
+
+bool LIT::isUnspecializedOriginWithin(TypedAttr origin, TypedAttr root) {
+  return isOriginWithinImpl(origin, root, /*isSpecialized=*/false);
+}
+
+// Return whether `origin` is contained in `root` after specialization.
+//
+// Source access specifications cannot name unions or AnyOrigin, but generic
+// substitution can produce them. A union is contained only when each element
+// is contained; a root union contains an origin when any element contains it.
+bool LIT::isSpecializedOriginWithin(TypedAttr origin, TypedAttr root) {
+  return isOriginWithinImpl(origin, root, /*isSpecialized=*/true);
+}
+
+ImplicitOriginRefAttr LIT::getImplicitAccessRoot(TypedAttr origin) {
+  origin = OriginType::stripMutCastAndRebind(origin);
+  while (TypedAttr base = OriginType::getProjectionBase(origin)) {
+    origin = base;
+    origin = OriginType::stripMutCastAndRebind(origin);
+  }
+  return dyn_cast<ImplicitOriginRefAttr>(origin);
+}
+
+/// Walk from the accessed storage to its root, keeping the projections in
+/// leaf-to-root order. Mutability belongs to the access, not the path: an
+/// immutable view of `x.field` still identifies the same storage.
+OriginPath::OriginPath(TypedAttr origin) {
+  while (true) {
+    origin = OriginType::stripMutCastAndRebind(getCanonicalAttr(origin));
+    if (auto field = dyn_cast<OriginFieldAttr>(origin)) {
+      projections.push_back({Projection::Field, field.getField()});
+      origin = field.getBase();
+    } else if (auto element = dyn_cast<OriginElementAttr>(origin)) {
+      projections.push_back(
+          {Projection::Element, getCanonicalAttr(element.getIndex())});
+      origin = element.getBase();
+    } else if (auto interior = dyn_cast<InteriorOriginAttr>(origin)) {
+      projections.push_back({Projection::Interior, interior.getUserName()});
+      origin = interior.getBase();
+    } else if (auto subtree = dyn_cast<OriginSubtreeAttr>(origin)) {
+      // A subtree covers every descendant of its base, not just the
+      // projections we have seen so far. For example, `x.field.subtree`
+      // overlaps any access under `x.field` but leaves `x.other` alone.
+      projections.clear();
+      origin = subtree.getBase();
+    } else {
+      root = origin;
+      return;
+    }
+  }
+}
+
+/// Compare paths under one root. The caller decides whether different roots
+/// can alias. Stop when either path ends: access to `x.field` also covers
+/// `x.field.member`, even though their paths have different lengths.
+bool OriginPath::mayOverlap(const OriginPath &other, Comparison comparison,
+                            TypedAttr *disjointIf) const {
+  if (root != other.root)
+    return false;
+
+  TypedAttr disjoint;
+  for (auto [a, b] : llvm::zip(llvm::reverse(projections),
+                               llvm::reverse(other.projections))) {
+    // Calls can distinguish `x["first"]` from `x["second"]`, but invalidation
+    // must account for the shared owner. Stop comparing at that boundary.
+    if (comparison == Comparison::Invalidation &&
+        (a.kind != b.kind || a.kind == Projection::Interior))
+      break;
+    if (a.kind != b.kind)
+      return false;
+    if (a.value == b.value)
+      continue;
+    if (a.kind != Projection::Element ||
+        (ParameterAttr::isSimpleConstant(a.value) &&
+         ParameterAttr::isSimpleConstant(b.value)))
+      return false;
+
+    // t[i][j] and t[k][l] are disjoint when i != k OR j != l.
+    if (disjointIf) {
+      TypedAttr unequal = ParamOperatorAttr::getNE(a.value, b.value);
+      disjoint = disjoint ? ParamOperatorAttr::get(POC::Or, disjoint, unequal)
+                          : unequal;
+    }
+  }
+  if (disjointIf)
+    *disjointIf = disjoint;
+  return true;
+}
+
+bool LIT::originsOverlap(
+    TypedAttr lhs, TypedAttr rhs,
+    llvm::function_ref<bool(TypedAttr, TypedAttr)> rootsMayOverlap) {
+  OriginPath a(lhs), b(rhs);
+  // When a projection has a union base, conservatively compare its members
+  // without the outer projection.
+  if (auto origins = dyn_cast<OriginUnionAttr>(a.getRoot()))
+    return llvm::any_of(origins.getOperands(), [&](TypedAttr member) {
+      return originsOverlap(member, rhs, rootsMayOverlap);
+    });
+  if (auto origins = dyn_cast<OriginUnionAttr>(b.getRoot()))
+    return llvm::any_of(origins.getOperands(), [&](TypedAttr member) {
+      return originsOverlap(lhs, member, rootsMayOverlap);
+    });
+
+  if (a.getRoot() != b.getRoot() || isa<AnyOriginAttr>(a.getRoot()))
+    return !rootsMayOverlap || rootsMayOverlap(a.getRoot(), b.getRoot());
+  return a.mayOverlap(b, OriginPath::Comparison::Invalidation);
+}
+
+//===----------------------------------------------------------------------===//
+// EffectiveCallAccesses
+//===----------------------------------------------------------------------===//
+
+namespace {
+struct OriginSubstitutor : IndexParameterReplacer<OriginSubstitutor> {
+  Type tryReplace(Type, size_t) { return {}; }
+  Attribute tryReplace(Attribute attr, size_t depth) {
+    if (auto ref = dyn_cast<ImplicitOriginRefAttr>(attr);
+        ref && ref.getDepth() == depth)
+      return values[ref.getIndex()];
+    return {};
+  }
+  ArrayRef<TypedAttr> values;
+};
+
+static bool typeContainsAccessRoot(Type type, TypedAttr root,
+                                   CachedOriginFinder &originFinder) {
+  for (TypedAttr origin : originFinder.findOriginsIn(type))
+    if (isSpecializedOriginWithin(root, origin) ||
+        isSpecializedOriginWithin(origin, root))
+      return true;
+  return false;
+}
+
+} // namespace
+
+EffectiveCallAccesses::EffectiveCallAccesses(Operation &call,
+                                             CachedOriginFinder &originFinder) {
+  FnTypeGeneratorType signature = getCalleeType(&call);
+  ValueRange arguments = getCalleeArguments(&call);
+  ArrayRef<TypedAttr> implicitOrigins = getCallImplicitOrigins(&call);
+  refinedArgumentStorage.resize(signature.getNumArguments());
+
+  OriginSubstitutor substitutor;
+  substitutor.values = implicitOrigins;
+
+  // Access metadata uses signature index references. Resolve them to the
+  // caller origins supplied by this call.
+  auto specializeOrigin = [&](TypedAttr origin) {
+    return cast<TypedAttr>(substitutor.replace(Attribute(origin)));
+  };
+
+  // Preserve both forms of every argument origin. The formal form identifies
+  // the callee contract even when several origins specialize to the same
+  // caller origin.
+  SmallVector<SmallVector<std::pair<TypedAttr, TypedAttr>>>
+      argumentOriginMappings(signature.getNumArguments());
+  for (auto [index, argumentType] : llvm::enumerate(signature.getArguments()))
+    for (TypedAttr formalOrigin : originFinder.findOriginsIn(argumentType)) {
+      auto origin = specializeOrigin(formalOrigin);
+      argumentOriginMappings[index].push_back({formalOrigin, origin});
+    }
+
+  auto accessSets = signature.getFnOriginMetadata().getAccessSets();
+  // Find the operand that carries an access root. Prefer the formal signature
+  // to distinguish parameters that alias only after specialization, then fall
+  // back to the actual type for roots specialized during generic binding.
+  auto findArgumentIndex = [&](OriginAccessSetAttr set, TypedAttr root) {
+    std::optional<size_t> argumentIndex;
+    // Prefer the formal signature because it preserves declaration identity
+    // when several arguments specialize to the same caller origin.
+    for (auto [index, argument] : llvm::enumerate(arguments)) {
+      if (typeContainsAccessRoot(signature.getArgument(index), root,
+                                 originFinder)) {
+        argumentIndex = index;
+        break;
+      }
+    }
+    // Generic binding may already have specialized an explicit root while the
+    // signature still carries its declaration form.
+    if (!argumentIndex) {
+      for (auto [index, argument] : llvm::enumerate(arguments)) {
+        if (typeContainsAccessRoot(argument.getType(), root, originFinder)) {
+          argumentIndex = index;
+          break;
+        }
+      }
+    }
+    return argumentIndex;
+  };
+
+  // Explicit sets replace the default accesses below their roots. Keep
+  // argument storage separate from origins embedded in the argument's value.
+  auto isOverridden = [&](TypedAttr formalOrigin, TypedAttr origin,
+                          size_t argumentIndex, bool isArgumentOrigin) {
+    auto formalImplicitRoot = getImplicitAccessRoot(formalOrigin);
+    return llvm::any_of(accessSets, [&](OriginAccessSetAttr set) {
+      auto setImplicitRoot = getImplicitAccessRoot(set.getRoot());
+      auto root = specializeOrigin(set.getRoot());
+      // Argument storage and origins embedded in its value are independent
+      // even when substitution aliases them.
+      if (setImplicitRoot) {
+        // A projection from an implicit origin can also denote an origin
+        // parameter on a parametric receiver, such as `Self.origin`. Only
+        // treat it as argument storage when it is actually reachable through
+        // a call argument.
+        if (auto rootArgumentIndex = findArgumentIndex(set, root))
+          return isArgumentOrigin && *rootArgumentIndex == argumentIndex;
+      }
+      if (isArgumentOrigin || formalImplicitRoot)
+        return false;
+      return isSpecializedOriginWithin(formalOrigin, root) ||
+             isSpecializedOriginWithin(origin, root);
+    });
+  };
+
+  // Add one default access unless an explicit set replaces it. Flatten unions
+  // so each effective access has one origin for downstream analysis.
+  auto addAccess = [&](TypedAttr formalOrigin, TypedAttr origin,
+                       size_t argumentIndex, Value value,
+                       bool isArgumentOrigin) {
+    if (auto unionAttr = sugarDynCast<OriginUnionAttr>(origin)) {
+      for (TypedAttr element : unionAttr.getOperands())
+        if (!isOverridden(formalOrigin, element, argumentIndex,
+                          isArgumentOrigin))
+          accesses.push_back(
+              {formalOrigin, element, isArgumentOrigin, argumentIndex, value});
+      return;
+    }
+    if (!isOverridden(formalOrigin, origin, argumentIndex, isArgumentOrigin))
+      accesses.push_back(
+          {formalOrigin, origin, isArgumentOrigin, argumentIndex, value});
+  };
+
+  NestedOriginAccess nestedOriginAccess =
+      signature.getFnOriginMetadata().getNestedOriginAccess();
+  // Derive the default storage and embedded-origin accesses for one operand
+  // from its convention and value type.
+  auto addValueAccesses = [&](Value value, size_t argumentIndex,
+                              ArgConvention convention) {
+    auto refType = dyn_cast<RefType>(value.getType());
+    // Recover the formal origin that produced a specialized caller origin so
+    // explicit sets can still identify it after aliasing.
+    auto getFormalOrigin = [&](TypedAttr origin) {
+      auto mapping = llvm::find_if(
+          argumentOriginMappings[argumentIndex], [&](const auto &entry) {
+            return isSpecializedOriginWithin(origin, entry.second) &&
+                   isSpecializedOriginWithin(entry.second, origin);
+          });
+      return mapping == argumentOriginMappings[argumentIndex].end()
+                 ? origin
+                 : mapping->first;
+    };
+
+    if (convention == ArgConvention::ByRefResult ||
+        convention == ArgConvention::ByRefError) {
+      assert(refType && "result argument must have reference type");
+      addAccess(refType.getOrigin(), refType.getOrigin(), argumentIndex, value,
+                /*isArgumentOrigin=*/true);
+      return;
+    }
+
+    // The argument's storage and origins embedded in its value are orthogonal.
+    // Model the storage directly before stripping its ABI reference wrapper.
+    if (refType && hasAddress(convention)) {
+      TypedAttr origin = refType.getOrigin();
+      TypedAttr formalOrigin = getFormalOrigin(origin);
+      if (convention == ArgConvention::Ref ||
+          convention == ArgConvention::ImmMem ||
+          convention == ArgConvention::PackImmMem ||
+          convention == ArgConvention::PackMut)
+        origin = OriginMutCastAttr::get(origin, false);
+      addAccess(formalOrigin, origin, argumentIndex, value,
+                /*isArgumentOrigin=*/true);
+    }
+
+    Type nestedType = refType && hasAddress(convention)
+                          ? refType.getElementType()
+                          : value.getType();
+    for (TypedAttr origin : originFinder.findOriginsIn(nestedType)) {
+      if (nestedOriginAccess == NestedOriginAccess::ReadNone)
+        continue;
+      TypedAttr formalOrigin = getFormalOrigin(origin);
+      if ((isa<RefPackType>(value.getType()) &&
+           convention != ArgConvention::Mut) ||
+          nestedOriginAccess == NestedOriginAccess::ReadOnly)
+        origin = OriginMutCastAttr::get(origin, false);
+      addAccess(formalOrigin, origin, argumentIndex, value,
+                /*isArgumentOrigin=*/false);
+    }
+  };
+
+  // Collect defaults from fixed arguments and each decoded variadic element.
+  // The variadic container itself is immutable storage owned by the call.
+  for (auto [argumentIndex, argument] : llvm::enumerate(arguments)) {
+    ArgConvention convention = signature.getArgConvention(argumentIndex);
+    if (!signature.isPack(argumentIndex) &&
+        !signature.isPosVarArg(argumentIndex)) {
+      argument = RefImmutOp::stripRebinds(argument);
+      addValueAccesses(argument, argumentIndex, convention);
+      continue;
+    }
+
+    convention = signature.getVariadicConvention(argumentIndex);
+    TypedAttr extraOrigin;
+    for (Value element : OriginTrackable::decodeIndividualVariadicArguments(
+             argument, extraOrigin))
+      addValueAccesses(RefImmutOp::stripRebinds(element), argumentIndex,
+                       convention);
+
+    Value container = RefImmutOp::stripRebinds(argument);
+    if (auto refType = dyn_cast<RefType>(container.getType()))
+      addAccess(refType.getOrigin(),
+                OriginMutCastAttr::get(refType.getOrigin(), false),
+                argumentIndex, container, /*isArgumentOrigin=*/true);
+  }
+
+  // Add the replacement accesses themselves. A root that is absent from the
+  // call operands cannot contribute an effective access at this call site.
+  for (OriginAccessSetAttr set : accessSets) {
+    auto root = specializeOrigin(set.getRoot());
+    bool isArgumentOrigin = bool(getImplicitAccessRoot(set.getRoot()));
+    auto argumentIndex = findArgumentIndex(set, root);
+    if (!argumentIndex)
+      continue;
+    if (isArgumentOrigin)
+      refinedArgumentStorage[*argumentIndex] = true;
+    for (TypedAttr access : set.getAccesses()) {
+      auto specializedAccess = specializeOrigin(access);
+      accesses.push_back({access, specializedAccess, isArgumentOrigin,
+                          *argumentIndex, arguments[*argumentIndex],
+                          /*isExplicit=*/true});
+    }
   }
 }
 
@@ -109,6 +495,28 @@ OriginTrackable::OriginTrackable(Value v) {
     return;
   }
 
+  // __unsafe_assume_referent_lifetime takes a !lit.ref and returns one
+  // with changed ownership settings.
+  if (auto assume = v.getDefiningOp<RefAssumeReferentLifetimeOp>()) {
+    name = assume.getNameAttr();
+    isIndirect = true;
+    // On paths that skip the op, the synthetic entry state satisfies the
+    // normal return requirement without accessing the storage.
+    startsUninit = assume.getMode() == ReferentLifetimeMode::TakeOwnership;
+    switch (assume.getMode()) {
+    case ReferentLifetimeMode::Initialize:
+      endInitState = EndsInit;
+      break;
+    case ReferentLifetimeMode::InitializeOnSuccess:
+      endInitState = InitOnNormal;
+      break;
+    case ReferentLifetimeMode::TakeOwnership:
+      endInitState = EndsUninit;
+      break;
+    }
+    return;
+  }
+
   // This is a horrible hack for the REPL. :-(
   if (auto refFromPtr = v.getDefiningOp<RefFromPointerREPLOp>()) {
     name = refFromPtr.getNameAttr();
@@ -147,9 +555,11 @@ OriginTrackable::OriginTrackable(Value v) {
       return;
     }
 
-    // The results of an if/elif operation can be owned.
-    if (isa<HLCF::IfOp, HLCF::ComptimeIfOp>(res.getOwner())) {
-      name = StringAttr::get(v.getContext(), "(if result)");
+    // Structured regions can yield owned values.
+    if (isa<HLCF::IfOp, HLCF::ComptimeIfOp, AccessScopeOp>(res.getOwner())) {
+      name = StringAttr::get(v.getContext(), isa<AccessScopeOp>(res.getOwner())
+                                                 ? "(access scope result)"
+                                                 : "(if result)");
       isIndirect = false;
       startsUninit = true;
       endInitState = EndsUninit;
@@ -175,6 +585,8 @@ OriginTrackable::OriginTrackable(Value v) {
 
   unsigned argIdx = bbArg.getArgNumber();
   switch (signature.getArgConvention(argIdx)) {
+  case ArgConvention::Unresolved:
+    llvm_unreachable("unresolved convention in a resolved signature");
   case ArgConvention::ImmReg:
     // This is immutable so don't need to be tracked.
     return;
@@ -183,11 +595,14 @@ OriginTrackable::OriginTrackable(Value v) {
   case ArgConvention::Mut:
   case ArgConvention::MutRef:
   case ArgConvention::Ref:
+  case ArgConvention::PackImmMem:
+  case ArgConvention::PackMut:
     isIndirect = true;
     startsUninit = false;
     endInitState = EndsInit;
     break;
 
+  case ArgConvention::DeinitReg:
   case ArgConvention::OwnedReg:
     isIndirect = false;
     startsUninit = false;
@@ -195,6 +610,7 @@ OriginTrackable::OriginTrackable(Value v) {
     break;
   case ArgConvention::OwnedMem:
   case ArgConvention::DeinitMem:
+  case ArgConvention::PackOwnedMem:
     isIndirect = true;
     startsUninit = false;
     endInitState = EndsUninit;
@@ -214,10 +630,6 @@ OriginTrackable::OriginTrackable(Value v) {
     startsUninit = true;
     endInitState = InitOnError;
     break;
-  case ArgConvention::PackImmMem:
-  case ArgConvention::PackMut:
-  case ArgConvention::PackOwnedMem:
-    llvm_unreachable("pack conventions do not occur before LowerLIT");
   }
 
   name = signature.getArgName(argIdx);
@@ -238,6 +650,9 @@ Value OriginTrackable::findUnderlyingValueFromField(Value value) {
     if (auto structGER = value.getDefiningOp<RefStructGEROp>()) {
       hadGEP = true;
       value = structGER.getContainer();
+    } else if (auto unionCast = value.getDefiningOp<RefUnionCastOp>()) {
+      // The cast aliases the whole union, so it is not a field projection.
+      value = unionCast.getContainer();
     } else if (auto rebindOp = value.getDefiningOp<RebindOp>()) {
       value = rebindOp.getOperand();
     } else if (auto immut = value.getDefiningOp<RefImmutOp>()) {
@@ -267,6 +682,8 @@ Value OriginTrackable::findUnderlyingValueFromField(Value value) {
 /// This is a helper for `OperationEffects::analyze` split out since calls are
 /// so interesting.
 void OperationEffects::analyzeCallOp(Operation &op) {
+  isCall = !isa<CreateFuncPtrOp>(op);
+
   FuncType signature;
   OperandRange callArguments = op.getOperands();
   ArrayRef<ArgConvention> conventions;
@@ -293,81 +710,78 @@ void OperationEffects::analyzeCallOp(Operation &op) {
     callArguments = callArguments.drop_front();
   }
 
-  // Callees marked `@__unsafe_nested_origins_read_only` promise to
-  // only read origins reachable through their arguments.  Model any
-  // type-embedded origins as readonly-only so CheckLifetimes extends
-  // lifetimes without treating them as exclusive mutable accesses.
-  bool originsAccessesAreReadOnly = signature.getIsNestedOriginsReadOnly();
+  // EffectiveCallAccesses applies this decorator to argument accesses below.
+  // Apply it separately to captures when adding them at the end.
+  auto originMetadata = cast<FnOriginMetadataAttr>(signature.getMetadata());
+  NestedOriginAccess nestedOriginAccess =
+      originMetadata.getNestedOriginAccess();
+  auto accessSets = originMetadata.getAccessSets();
+  bool hasAccessRefinements = !accessSets.empty();
 
-  /// Argument conventions cause a direct use of the register of pointee, and
-  /// handling them specifically allows us to be field sensitive in cases where
-  /// the access is directly attributable to a Value.
-  auto getOperandEffectForConvention = [&](ArgConvention conv,
-                                           Type argType) -> OperandEffect {
+  // Translate conventions into their direct value effects. Access contracts
+  // may later narrow borrowed memory effects.
+  auto getOperandEffectForConvention =
+      [&](ArgConvention conv) -> OperandEffect {
     switch (conv) {
+    case ArgConvention::Unresolved:
+      llvm_unreachable("unresolved convention in a resolved signature");
+    case ArgConvention::DeinitReg:
     case ArgConvention::OwnedReg:
       return OperandEffect::regConsume;
     case ArgConvention::OwnedMem:
     case ArgConvention::DeinitMem:
+    case ArgConvention::PackOwnedMem:
       return OperandEffect::memConsume;
     case ArgConvention::ImmReg:
       return OperandEffect::regUse;
     case ArgConvention::ImmMem:
+    case ArgConvention::PackImmMem:
+    case ArgConvention::PackMut:
       return OperandEffect::memLoad;
     case ArgConvention::Mut:
     case ArgConvention::MutRef:
       return OperandEffect::memMut;
-    case ArgConvention::Ref: {
-      // If the reference is guaranteed immutable, then treat it as a load,
-      // otherwise it might be a mutation. If originAccessesAreReadOnly is true,
-      // then we this "ref" argument is treated as read only.
-      bool isImmut = originsAccessesAreReadOnly ||
-                     cast<RefType>(argType).isMutableKnown(false);
-      return isImmut ? OperandEffect::memLoad : OperandEffect::memMut;
-    }
+    case ArgConvention::Ref:
+      // The `ref` convention promises not to mutate the borrowed value,
+      // regardless of the mutability of its origin.
+      return OperandEffect::memLoad;
     case ArgConvention::ByRefError:
     case ArgConvention::ByRefResult:
       return OperandEffect::memStoreOwned;
-    case ArgConvention::PackImmMem:
-    case ArgConvention::PackMut:
-    case ArgConvention::PackOwnedMem:
-      llvm_unreachable("pack conventions do not occur before LowerLIT");
     }
     llvm_unreachable("invalid input convention");
   };
 
   auto addArgument = [&](Value arg, ArgConvention conv,
-                         bool noIndirect = false) {
-    // Get normal argument effect.
-    Type argType = arg.getType();
-    auto effect = getOperandEffectForConvention(conv, argType);
+                         bool forceOperandEffect = false,
+                         bool skipOriginEffects = false) {
+    auto effect = getOperandEffectForConvention(conv);
 
-    // If this is a normal register use, and if the value is a reference
-    // (whether the argument convention is fancy or if it is an explicitly
-    // passed reference) treat this as a field sensitive access so we can
+    // Refined access sets model borrowed memory precisely below. Ownership,
+    // result storage, register passing, and variadic elements remain properties
+    // of the argument convention.
+    if (hasAccessRefinements && !forceOperandEffect &&
+        (effect == OperandEffect::memLoad || effect == OperandEffect::memMut))
+      return;
     operands.push_back({arg, effect});
 
-    // If the caller doesn't want us to add type-based origin effects, don't.
-    if (noIndirect)
+    if (hasAccessRefinements || skipOriginEffects)
       return;
 
-    // Do not add type-based origin effects for result arguments.  They are
-    // returned, not accessed and therefore don't conflict with the inputs.
+    // Result arguments are returned, not accessed, so they do not conflict
+    // with the inputs.
     if (conv == ArgConvention::ByRefResult || conv == ArgConvention::ByRefError)
       return;
 
-    // If this is a memConsume or memStoreOwned, then the origin of the
-    // reference is handled directly, strip it off.  Otherwise handle read,
-    // mut, etc operands as just any-old reference use.
-    argType = RefType::stripRefConvention(argType, conv);
-
-    // In addition to the direct (field-sensitive) effect of loading/storing
-    // the bits, the callee may do whatever it wants with origins embedded
-    // in the type.
+    // In addition to the direct storage effect, a callee may access origins
+    // embedded in the argument type.
+    Type argType = RefType::stripRefConvention(arg.getType(), conv);
     for (TypedAttr origin : originFinder.findOriginsIn({argType})) {
-      if (originsAccessesAreReadOnly)
+      if (nestedOriginAccess == NestedOriginAccess::ReadNone)
+        continue;
+      if (nestedOriginAccess == NestedOriginAccess::ReadOnly)
         origin = OriginMutCastAttr::get(origin, false);
-      origins.push_back({origin, arg});
+      origins.push_back({origin, arg, /*fromNestedMode=*/true});
     }
   };
 
@@ -410,43 +824,118 @@ void OperationEffects::analyzeCallOp(Operation &op) {
       TypedAttr extraOrigin;
       for (auto elt : OriginTrackable::decodeIndividualVariadicArguments(
                arg, extraOrigin)) {
-        if (!isa<RefPackType>(getCanonicalType(elt.getType()))) {
-          addArgument(elt, argConvention);
+        // Check for a plain reference first: canonicalizing its type walks
+        // the origin union of every element, which is O(N^2) for N elements.
+        auto refPackType = sugarDynCast<RefPackType>(elt.getType());
+        if (!refPackType) {
+          addArgument(elt, argConvention, /*forceOperandEffect=*/true);
           continue;
         }
         // An unpacked pack is a register value. Its accesses are the origins
         // in its type. The element convention of the callee decides if they
         // are mutated. A `mut` pack of the caller can go into a `read` pack.
         operands.push_back({elt, OperandEffect::regUse});
-        for (TypedAttr origin : originFinder.findOriginsIn({elt.getType()})) {
-          if (originsAccessesAreReadOnly || argConvention != ArgConvention::Mut)
-            origin = OriginMutCastAttr::get(origin, false);
-          origins.push_back({origin, elt});
+        if (!hasAccessRefinements &&
+            nestedOriginAccess != NestedOriginAccess::ReadNone) {
+          for (TypedAttr origin : originFinder.findOriginsIn({refPackType})) {
+            if (nestedOriginAccess == NestedOriginAccess::ReadOnly ||
+                argConvention != ArgConvention::Mut)
+              origin = OriginMutCastAttr::get(origin, false);
+            origins.push_back({origin, elt, /*fromNestedMode=*/true});
+          }
         }
       }
 
       // This hack makes sure we extend the lifetime of the VarDecl containing
       // the variadic list. VariadicList itself should capture the origin.
       if (extraOrigin)
-        origins.push_back({extraOrigin, arg});
+        origins.push_back({extraOrigin, arg, /*fromNestedMode=*/false});
 
       // Also add the list/pack itself so the VariadicList/VariadicPack
       // doesn't get destroyed too early.  We already handled all the
       // individual elements, so don't redundantly process them.  Doing so is
       // a problem for owned operands.
-      addArgument(arg, convention, /*noIndirect=*/true);
+      addArgument(arg, convention, /*forceOperandEffect=*/true,
+                  /*skipOriginEffects=*/true);
       continue;
     }
 
     addArgument(arg, convention);
   }
 
+  // Access contracts refine borrowed argument storage and origins embedded in
+  // argument types. A `none` access produces no entry, so it neither requires
+  // initialized memory nor extends its lifetime.
+  if (!isa<CreateFuncPtrOp>(op) && hasAccessRefinements) {
+    EffectiveCallAccesses effectiveAccesses(op, originFinder);
+    for (const EffectiveCallAccess &access : effectiveAccesses.getAccesses()) {
+      auto effect = getOperandEffectForConvention(
+          signature.getArgConvention(access.argumentIndex));
+
+      // Variadic access specifications are not allowed. Preserve the decoded
+      // element values above because they retain more direct provenance than
+      // the canonical values used by EffectiveCallAccesses.
+      if (access.isArgumentOrigin &&
+          (signature.isPack(access.argumentIndex) ||
+           signature.isPosVarArg(access.argumentIndex)))
+        continue;
+
+      // Consuming and result arguments model their storage through the
+      // operand effect. Their nested origins are still ordinary call
+      // accesses.
+      if (access.isArgumentOrigin && (effect == OperandEffect::memConsume ||
+                                      effect == OperandEffect::memStoreOwned))
+        continue;
+
+      // Preserve direct value provenance for a whole-argument access. This is
+      // important for partially initialized values and variadic elements.
+      // Projected origins use origin effects to retain their precision.
+      bool isProjectedArgumentAccess = false;
+      Attribute(access.formalOrigin).walk([&](OriginFieldAttr) {
+        isProjectedArgumentAccess = true;
+      });
+      Attribute(access.formalOrigin).walk([&](OriginElementAttr) {
+        isProjectedArgumentAccess = true;
+      });
+      if (access.isArgumentOrigin && !isProjectedArgumentAccess &&
+          isa<RefType>(access.value.getType())) {
+        auto directEffect = OriginType::isMutableKnown(access.origin, false)
+                                ? OperandEffect::memLoad
+                                : OperandEffect::memMut;
+        if (llvm::none_of(operands, [&](const auto &entry) {
+              return entry.first == access.value &&
+                     entry.second == directEffect;
+            }))
+          operands.push_back({access.value, directEffect});
+        continue;
+      }
+      origins.push_back({access.origin, access.value,
+                         !access.isArgumentOrigin && !access.isExplicit});
+    }
+
+    // Generic types do not always expose the enclosing reference origin to
+    // origin discovery. Preserve their convention-derived storage access
+    // unless an explicit access set replaced it, possibly with `none`.
+    for (auto [argumentIndex, argument, convention] :
+         llvm::enumerate(callArguments, conventions)) {
+      if (effectiveAccesses.isArgumentStorageRefined(argumentIndex) ||
+          signature.isPack(argumentIndex) ||
+          signature.isPosVarArg(argumentIndex))
+        continue;
+      auto effect = getOperandEffectForConvention(convention);
+      if (effect == OperandEffect::memLoad || effect == OperandEffect::memMut)
+        addArgument(argument, convention, /*forceOperandEffect=*/true);
+    }
+  }
+
   // The callee may also access origins from its capture set.
   for (TypedAttr origin :
        originFinder.findOriginsIn({}, signature.getCaptureOrigins())) {
-    if (originsAccessesAreReadOnly)
+    if (nestedOriginAccess == NestedOriginAccess::ReadNone)
+      continue;
+    if (nestedOriginAccess == NestedOriginAccess::ReadOnly)
       origin = OriginMutCastAttr::get(origin, false);
-    origins.push_back({origin, Value()});
+    origins.push_back({origin, Value(), /*fromNestedMode=*/true});
   }
 
   // If the result is defining an owned register value, then we treat this as
@@ -457,6 +946,14 @@ void OperationEffects::analyzeCallOp(Operation &op) {
 
   // If the result of this function is defining an interior origin, then we
   // need to mark the interior origins live.
+  //
+  // TODO: This marks every interior origin in the call's result type live,
+  // including one a type parameter brings in. For example, `List.__getitem__`
+  // returns `ref[Self._InteriorOrigin[origin_of(self)]] Self.T`; when `Self.T`
+  // is a `Span` into another list, the call also marks that list's interior
+  // origin live, though `__getitem__` does not define it. Recording which
+  // interior origins the callee's declared result type names, instead of a
+  // flag, would avoid that.
   if (signature.getDefinesInteriorOrigins())
     collectInteriorOriginsDefinedByType(userResultType, originFinder,
                                         interiorOriginsDefined);
@@ -470,10 +967,11 @@ OverallOpValueEffect OperationEffects::analyze(Operation &op) {
   results.clear();
   origins.clear();
   interiorOriginsDefined.clear();
+  isCall = false;
 
   // Debuginfo ops may reference values that aren't fully initialized, so we
   // skip over them.  These indexing operations are handled specially.
-  if (isa<RefStructGEROp, RebindOp, RefImmutOp>(op) ||
+  if (isa<RefStructGEROp, RefUnionCastOp, RebindOp, RefImmutOp>(op) ||
       llvm::isa_and_nonnull<DebugInfo::DebugInfoDialect>(op.getDialect())) {
     if (op.getNumResults() == 1)
       results.push_back(ResultEffect::ignore);
@@ -562,6 +1060,14 @@ OverallOpValueEffect OperationEffects::analyze(Operation &op) {
     return {};
   }
 
+  if (auto assume = dyn_cast<RefAssumeReferentLifetimeOp>(op)) {
+    // The source supplies an address, not a read of the old pointee.
+    results.push_back(assume.getMode() == ReferentLifetimeMode::TakeOwnership
+                          ? ResultEffect::memDefineInitToUninit
+                          : ResultEffect::memDefineUninitToInit);
+    return {};
+  }
+
   // If this is a call, investigate each of the operands along with the
   // argument convention effects.
   if (isa<LIT::CallIndirectOp, KGENCallOpInterface>(op)) {
@@ -570,13 +1076,13 @@ OverallOpValueEffect OperationEffects::analyze(Operation &op) {
   }
   // A return consumes all the live-out values from the function.
   if (isa<HLCF::ReturnOp, LIT::ErrorReturnOp, HLCF::UnreachableOp,
-          HLCF::YieldOp>(op)) {
+          HLCF::YieldOp, AccessYieldOp>(op)) {
     // We always consume the result register - even if it is often trivial.
     for (auto o : op.getOperands())
       operands.push_back({o, OperandEffect::regConsume});
 
     // Yield doesn't need any special processing, just handling of its operands.
-    if (isa<HLCF::YieldOp>(op))
+    if (isa<HLCF::YieldOp, AccessYieldOp>(op))
       return {};
 
     return OverallOpValueEffect::terminatorOp;
@@ -659,6 +1165,15 @@ OverallOpValueEffect OperationEffects::analyze(Operation &op) {
     return OverallOpValueEffect::matchOp;
   }
 
+  // lit.access.scope op just propagates a value from the yield to its result.
+  if (isa<AccessScopeOp>(op)) {
+    for (Value result : op.getResults())
+      results.push_back(isTypeObviouslyTrivial(result.getType())
+                            ? ResultEffect::ignore
+                            : ResultEffect::regDefine);
+    return OverallOpValueEffect::accessScopeOp;
+  }
+
   /// This is HLCF::LoopOp.
   if (isa<HLCF::LoopOp, HLCF::ComptimeForOp>(op))
     return OverallOpValueEffect::loopOp;
@@ -715,7 +1230,7 @@ static Value findArgPassedToVariadicConstructor(Value val) {
   // available.  However, it gets passed by-ref to function calls.
   // If the operand is already a reference to a pack, then use it.  Otherwise
   // we must have a register pack.  Figure out how it is formed.
-  if (::isa<RefType>(getCanonicalType(val.getType()))) {
+  if (sugarIsa<RefType>(val.getType())) {
     loadOperand = RefImmutOp::stripRebinds(val);
   } else {
     if (auto load = val.getDefiningOp<RefLoadOp>())
@@ -753,9 +1268,9 @@ static Value findArgPassedToVariadicConstructor(Value val) {
 
 /// Return the immutable origin parameter of a VariadicPack or VariadicList.
 static TypedAttr getVariadicContainerOrigin(Value value) {
-  Type type = getCanonicalType(value.getType());
-  if (auto refType = dyn_cast<RefType>(type))
-    type = getCanonicalType(refType.getElementType());
+  Type type = value.getType();
+  if (auto refType = sugarDynCast<RefType>(type))
+    type = refType.getElementType();
 
   auto structType = sugarDynCast<LIT::StructType>(type);
   if (!structType)

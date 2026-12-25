@@ -18,7 +18,7 @@ from tests.util import assert_mojo_format
 
 def test_union_is_stable():
     source = """\
-__union Tok(Copyable, Writable):
+union Tok(Copyable, Writable):
     \"\"\"A lexer token.\"\"\"
 
     case eof()
@@ -42,10 +42,22 @@ __union Tok(Copyable, Writable):
     assert_mojo_format(source, source)
 
 
-@pytest.mark.parametrize("kw", ["__enum", "__union"])
-def test_union_body_formats_like_enum_body(kw):
-    source = f"""\
-{kw} Tok(Writable,Copyable):
+def test_union_deprecated_spelling():
+    """The deprecated `__union` spelling stays parseable for source migration."""
+    source = """\
+__union   Tok:
+    case eof()
+"""
+    expected = """\
+__union Tok:
+    case eof()
+"""
+    assert_mojo_format(source, expected)
+
+
+def test_union_body_formats_like_enum_body():
+    source = """\
+union Tok(Writable,Copyable):
     \"\"\"A lexer token.\"\"\"
     case eof ()
     \"\"\"The end of the input.\"\"\"
@@ -58,8 +70,8 @@ def test_union_body_formats_like_enum_body(kw):
         return False
     comptime Name = "Tok"
 """
-    expected = f"""\
-{kw} Tok(Copyable, Writable):
+    expected = """\
+union Tok(Copyable, Writable):
     \"\"\"A lexer token.\"\"\"
 
     case eof()
@@ -79,18 +91,48 @@ def test_union_body_formats_like_enum_body(kw):
     assert_mojo_format(source, expected)
 
 
+def test_union_case_payload_splits_like_a_call():
+    source = """\
+union Payloads:
+    case long_payload_case_name(List[Int], Dict[String, Int], Optional[String], Int)
+    case trailing_comma(Int, Bool,)
+    case one_trailing_comma(Int,)
+    case multi_line(
+        Int,
+        Bool
+    )
+    case none()
+"""
+    expected = """\
+union Payloads:
+    case long_payload_case_name(
+        List[Int], Dict[String, Int], Optional[String], Int
+    )
+    case trailing_comma(
+        Int,
+        Bool,
+    )
+    case one_trailing_comma(
+        Int,
+    )
+    case multi_line(Int, Bool)
+    case none()
+"""
+    assert_mojo_format(source, expected)
+
+
 def test_union_one_line_body_and_semicolons():
     source = """\
-__union Unit: case only()
-__union Pair:
+union Unit: case only()
+union Pair:
     case a(); case b(Int)
 """
     expected = """\
-__union Unit:
+union Unit:
     case only()
 
 
-__union Pair:
+union Pair:
     case a()
     case b(Int)
 """
@@ -100,16 +142,16 @@ __union Pair:
 def test_union_case_without_parens_is_kept():
     """The compiler, not the formatter, judges which cases need parentheses."""
     source = """\
-__union Maybe:
+union Maybe:
     case none
     case some(Int)
 """
     assert_mojo_format(source, source)
 
 
-@pytest.mark.parametrize("kw", ["struct", "__union"])
+@pytest.mark.parametrize("kw", ["struct", "union"])
 def test_union_header_splits_like_struct(kw):
-    """`__union` is a column wider than `struct`; no line is near the limit."""
+    """`union` is a column narrower than `struct`; no line is near the limit."""
     source = (
         f"{kw} Result[T: Copyable & Deinitable, E: Copyable & Deinitable]"
         "(Movable, Copyable where conforms_to(T, Copyable)):\n"
@@ -135,7 +177,7 @@ def test_union_header_splits_like_struct(kw):
     assert_mojo_format(source, expected)
 
 
-@pytest.mark.parametrize("kw", ["struct", "__union"])
+@pytest.mark.parametrize("kw", ["struct", "union"])
 def test_union_name_may_be_a_keyword_like_struct(kw):
     names = ["where", "raises", "capturing", "escaping"]
     source = "".join(
@@ -150,14 +192,14 @@ def test_union_name_may_be_a_keyword_like_struct(kw):
 def test_union_after_simple_statement():
     source = """\
 from std.os import abort
-__union Tok:
+union Tok:
     case eof()
 """
     expected = """\
 from std.os import abort
 
 
-__union Tok:
+union Tok:
     case eof()
 """
     assert_mojo_format(source, expected)

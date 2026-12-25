@@ -50,21 +50,21 @@ comptime N = NUM_BLOCKS * BLOCK_SIZE
 comptime LARGE_SMEM_BYTES = 64 * 1024
 
 
-def produce(dst: MutPointer[Int32, MutUntrackedOrigin], value: Int32):
+def produce(dst: MutPointer[Int32, MutUnsafeUntrackedOrigin], value: Int32):
     # The previous iteration's `consume` reads `dst`, so wait for it.
     wait_on_dependent_grids()
     var i = Int(block_idx.x * BLOCK_SIZE + thread_idx.x)
-    dst[i] = value + Int32(i)
+    dst.unsafe_offset(i)[] = value + Int32(i)
     launch_dependent_grids()
 
 
 def consume(
-    dst: MutPointer[Int32, MutUntrackedOrigin],
-    src: MutPointer[Int32, MutUntrackedOrigin],
+    dst: MutPointer[Int32, MutUnsafeUntrackedOrigin],
+    src: MutPointer[Int32, MutUnsafeUntrackedOrigin],
 ):
     wait_on_dependent_grids()
     var i = Int(block_idx.x * BLOCK_SIZE + thread_idx.x)
-    dst[i] = 2 * src[i]
+    dst.unsafe_offset(i)[] = 2 * src.unsafe_offset(i)[]
     launch_dependent_grids()
 
 
@@ -73,34 +73,37 @@ def noop():
 
 
 def cluster_large_smem(
-    dst: MutPointer[Int32, MutUntrackedOrigin],
-    ranks: MutPointer[Int32, MutUntrackedOrigin],
+    dst: MutPointer[Int32, MutUnsafeUntrackedOrigin],
+    ranks: MutPointer[Int32, MutUnsafeUntrackedOrigin],
 ):
     comptime last = LARGE_SMEM_BYTES // size_of[Int32]() - BLOCK_SIZE
     wait_on_dependent_grids()
     var smem = external_memory[
-        Int32, address_space=.SHARED, alignment=align_of[Int32]()
+        Int32, address_space=.shared, alignment=align_of[Int32]()
     ]()
     var t = Int(thread_idx.x)
-    smem[t] = Int32(t)
-    smem[last + t] = Int32(t)
+    smem.unsafe_offset(t)[] = Int32(t)
+    smem.unsafe_offset(last + t)[] = Int32(t)
     barrier()
-    dst[Int(block_idx.x) * BLOCK_SIZE + t] = smem[t] + smem[last + t]
+    dst.unsafe_offset(Int(block_idx.x) * BLOCK_SIZE + t)[] = (
+        smem.unsafe_offset(t)[] + smem.unsafe_offset(last + t)[]
+    )
     if t == 0:
-        ranks[Int(block_idx.x)] = Int32(block_rank_in_cluster())
+        ranks.unsafe_offset(Int(block_idx.x))[] = Int32(block_rank_in_cluster())
 
 
 def apply_closure[
     F: ImplicitlyCopyable & RegisterPassable & def(Int32) -> Int32
-](dst: MutPointer[Int32, MutUntrackedOrigin], f: F):
+](dst: MutPointer[Int32, MutUnsafeUntrackedOrigin], f: F):
     wait_on_dependent_grids()
     var i = Int(block_idx.x * BLOCK_SIZE + thread_idx.x)
-    dst[i] = f(Int32(i))
+    dst.unsafe_offset(i)[] = f(Int32(i))
 
 
 def test_execution_config_type() raises:
     comptime assert (
-        DeviceContext[].ExecutionConfigType == ClusterAttributeLaunchConfig
+        DeviceContext[].ContextExecutionConfigType
+        == ClusterAttributeLaunchConfig
     ), "an sm_90+ target must resolve to ClusterAttributeLaunchConfig"
 
 
@@ -113,22 +116,22 @@ def test_pdl_chain(ctx: DeviceContext) raises:
 
     for k in range(iterations):
         ctx.enqueue_function[produce](
-            GridBlockAttributeLaunchConfig(
-                grid_dim=NUM_BLOCKS,
-                block_dim=BLOCK_SIZE,
-                attributes=pdl_launch_attributes(PDLLevel.ON),
-            ),
             a,
             Int32(k),
-        )
-        ctx.enqueue_function[consume](
-            GridBlockAttributeLaunchConfig(
+            execution_config=GridBlockAttributeLaunchConfig(
                 grid_dim=NUM_BLOCKS,
                 block_dim=BLOCK_SIZE,
                 attributes=pdl_launch_attributes(PDLLevel.ON),
             ),
+        )
+        ctx.enqueue_function[consume](
             b,
             a,
+            execution_config=GridBlockAttributeLaunchConfig(
+                grid_dim=NUM_BLOCKS,
+                block_dim=BLOCK_SIZE,
+                attributes=pdl_launch_attributes(PDLLevel.ON),
+            ),
         )
 
     with b.map_to_host() as h:
@@ -146,12 +149,12 @@ def test_host_args(ctx: DeviceContext) raises:
     var dst = ctx.enqueue_create_buffer[.int32](N)
     dst.enqueue_fill(0)
     ctx.enqueue_function[apply_closure[type_of(add_offset)]](
-        GridBlockAttributeLaunchConfig(
+        dst,
+        execution_config=GridBlockAttributeLaunchConfig(
             grid_dim=NUM_BLOCKS,
             block_dim=BLOCK_SIZE,
             attributes=pdl_launch_attributes(PDLLevel.ON),
         ),
-        dst,
         host_args=(add_offset,),
     )
     with dst.map_to_host() as h:
@@ -164,7 +167,7 @@ def test_attributes_reach_launch(ctx: DeviceContext) raises:
     # which only happens if the config's attributes reach the driver.
     with assert_raises():
         ctx.enqueue_function[noop](
-            GridBlockAttributeLaunchConfig(
+            execution_config=GridBlockAttributeLaunchConfig(
                 grid_dim=1 << 16,
                 block_dim=1024,
                 attributes=[
@@ -173,27 +176,27 @@ def test_attributes_reach_launch(ctx: DeviceContext) raises:
                         LaunchAttributeValue(True),
                     )
                 ],
-            )
+            ),
         )
 
 
 def test_cluster_dim_attribute_rejected(ctx: DeviceContext) raises:
     with assert_raises(contains="cluster_dim"):
         ctx.enqueue_function[noop](
-            GridBlockAttributeLaunchConfig(
+            execution_config=GridBlockAttributeLaunchConfig(
                 grid_dim=2,
                 block_dim=1,
                 attributes=[LaunchAttribute.from_cluster_dim(Dim(2, 1, 1))],
-            )
+            ),
         )
     with assert_raises(contains="cluster_dim"):
         ctx.enqueue_function[noop](
-            ClusterAttributeLaunchConfig(
+            execution_config=ClusterAttributeLaunchConfig(
                 grid_dim=2,
                 block_dim=1,
                 cluster_dim=Dim(2, 1, 1),
                 attributes=[LaunchAttribute.from_cluster_dim(Dim(2, 1, 1))],
-            )
+            ),
         )
 
 
@@ -205,15 +208,15 @@ def test_cluster_large_smem_pdl(ctx: DeviceContext) raises:
     ranks.enqueue_fill(-1)
 
     ctx.enqueue_function[cluster_large_smem](
-        ClusterAttributeLaunchConfig(
+        dst,
+        ranks,
+        execution_config=ClusterAttributeLaunchConfig(
             grid_dim=NUM_BLOCKS,
             block_dim=BLOCK_SIZE,
             cluster_dim=Dim(cluster_size, 1, 1),
             shared_mem_bytes=LARGE_SMEM_BYTES,
             attributes=pdl_launch_attributes(PDLLevel.ON),
         ),
-        dst,
-        ranks,
     )
 
     with dst.map_to_host() as h:

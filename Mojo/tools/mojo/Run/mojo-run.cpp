@@ -32,6 +32,7 @@
 #include "Mojo/ToolCommon/InitAllDialects.h"
 #include "Support/Compiler/Diags.h"
 #include "Support/Config.h"
+#include "Support/CrashReporting/CrashReporting.h"
 #include "Support/DebugInfoDialect/IR/DebugInfoDialect.h"
 #include "Support/Driver/DiagnosticFormat.h"
 #include "Support/Driver/DriverSupport.h"
@@ -63,6 +64,11 @@
 
 #include <optional>
 #include <signal.h>
+#include <unistd.h>
+
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 
 #ifdef KGEN_ENABLE_PASS_OPTIONS
 #include "Mojo/ToolCommon/CLOptions.h"
@@ -145,30 +151,55 @@ static std::optional<int> parseArgs(State &state, llvm::opt::InputArgList &args,
 //===----------------------------------------------------------------------===//
 
 /// Executes the given module's `main` function, or returns an error indicating
-/// why it could not be executed.
-static ErrorOrSuccess executeMain(ExecutionEngine &engine,
-                                  AsyncRT::CPUDevice &cpuDevice,
+/// why it could not be executed. If the program crashes, reports the crash and
+/// terminates the process with the program's signal.
+static ErrorOrSuccess executeMain(const State &state, ExecutionEngine &engine,
                                   ArrayRef<const char *> arguments) {
   auto runFn = [arguments](void *fnPtr) -> ErrorOrSuccess {
     using FnType = int (*)(int, const char *const *);
 
-    if (int result = ((FnType)fnPtr)(arguments.size(), arguments.data()))
+    pid_t pid = getpid();
+    int result = ((FnType)fnPtr)(arguments.size(), arguments.data());
+    // A forked child has none of this process's threads, so it cannot run the
+    // teardown, which joins them.
+    if (getpid() != pid)
+      _exit(result);
+    if (result)
       return Error("execution exited with a non-zero result: " + Twine(result));
     return M::success();
   };
+  // Crashpad must not report the program's crashes as `mojo`'s. Reporting stays
+  // suspended through the rest of the process if the program calls exit(), and
+  // on the crash path below. This comes before crc.Enable() because, on a
+  // thread with no recovery context, the recovery handler falls back to the
+  // signal handlers it replaced.
+  M::suspendCrashReporting();
   llvm::CrashRecoveryContext crc;
   crc.Enable();
   ErrorOrSuccess result;
-  if (!crc.RunSafely(
+  if (crc.RunSafely(
           [&]() { result = engine.runProgram("exec", "main", runFn); })) {
-    // With JIT compilation, printed stack trace is not useful. Recommend user
-    // to use build + run mode to get symbolicated stack trace.
-    return Error("execution crashed\nTo get a symbolicated stack trace, "
-                 "compile your program using `mojo build` with debug info "
-                 "enabled (e.g., `-debug-level=line-tables`) and execute it "
-                 "separately.");
+    M::resumeCrashReporting();
+    return result;
   }
-  return result;
+
+  // With JIT compilation, printed stack trace is not useful. Recommend user
+  // to use build + run mode to get symbolicated stack trace.
+  state.reportError("execution crashed\nTo get a symbolicated stack trace, "
+                    "compile your program using `mojo build` with debug info "
+                    "enabled (e.g., `-debug-level=line-tables`) and execute it "
+                    "separately.");
+  // A parent process must see the same wait status as for a `mojo build`
+  // binary. The runtime teardown is skipped, because it is not safe after a
+  // crash: in a forked child, the runtime's worker threads do not exist.
+#ifdef __linux__
+  // A core of `mojo` holds the compiler, not the program, and writing one can
+  // take over a minute: the process maps gigabytes, and a piped `core_pattern`
+  // makes the kernel wait for the dump to finish before the process exits.
+  prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+#endif
+  llvm::CrashRecoveryContext::throwIfCrash(crc.RetCode);
+  return Error("execution crashed with exit code " + Twine(crc.RetCode));
 }
 
 /// Ensures that the context's profiler, if there is one, copies any outstanding
@@ -252,7 +283,7 @@ static int executeModule(
 
   // Finally, execute the 'main' function of the Mojo program.
   CompilerTimeTraceScope traceScope("execute-main");
-  ErrorOrSuccess result = executeMain(engine, cpuDevice, arguments);
+  ErrorOrSuccess result = executeMain(state, engine, arguments);
   if (failed(result))
     return state.reportError(result.getError());
 
@@ -306,6 +337,9 @@ static int run(const State &subcommandState) {
   ElaborationStatsReport elaborationStats;
   elaborationStats.configure(options, timingReport);
 
+  ParserStatsReport parserStats;
+  parserStats.configure(options, timingReport);
+
   AsyncRT::CPUDeviceOptions cpuDeviceOptions;
   configureCPUDeviceOptions(cpuDeviceOptions, options);
 
@@ -336,6 +370,8 @@ static int run(const State &subcommandState) {
         return LIT::importMojoFile(ctx, sourceManager, &mlirCtx, options,
                                    parserOptions, ts);
       });
+  // The program may never return to this function, so report the parse now.
+  parserStats.finish();
   if (failed(moduleOp))
     return state.reportError(moduleOp.getError());
 

@@ -42,6 +42,9 @@ VISION_CONFIG_FILE_NAME = "vision_config.json"
 # Mach's `multimodal::layout::MAX_IMAGE_PIXELS`: the most pixels an image may
 # decode to.
 _MAX_IMAGE_PIXELS = 64 * 1024 * 1024
+# Mirrors `MAX_LFM2_VL_TILES` in
+# `max/mach/crates/multimodal/src/vision_config.rs`.
+_MAX_LFM2_VL_TILES = 64
 
 # TODO(DISTINF-523): The resize rules are a closed set, mirrored in
 # Mach's `multimodal::ResizeStrategy`; a model that sizes media by another rule
@@ -59,6 +62,9 @@ class SmartResize:
             none.
         default_max_long_side_pixel: The long-side cap when a request gives
             none, or ``0`` to bound the area alone.
+        newline_per_row: Whether each merged row ends with one more
+            placeholder, the projector's newline row, for
+            ``rows * (cols + 1)`` placeholders.
     """
 
     rule: ClassVar[str] = "smart_resize"
@@ -66,6 +72,32 @@ class SmartResize:
     max_pixels: int
     min_short_side_pixel: int = 0
     default_max_long_side_pixel: int = 0
+    newline_per_row: bool = False
+
+
+@dataclass(frozen=True)
+class KimiK3NavitResize:
+    """Shrinks by a floor-patch budget, then pads to merged patches.
+
+    The budget applies before padding. The resulting token count can exceed
+    ``in_patch_limit / merge_size**2``.
+
+    Args:
+        in_patch_limit: The floor-patch count used to choose the content scale.
+        patch_limit_on_one_side: The maximum padded patch-grid side.
+    """
+
+    rule: ClassVar[str] = "kimi_k3_navit"
+    in_patch_limit: int
+    patch_limit_on_one_side: int
+
+    def __post_init__(self) -> None:
+        if not _is_int_in(self.in_patch_limit, 1, 2**32 - 1):
+            raise ValueError("in_patch_limit must be a positive uint32")
+        if not _is_int_in(self.patch_limit_on_one_side, 1, 2**16 - 1):
+            raise ValueError(
+                "patch_limit_on_one_side must be a positive uint16"
+            )
 
 
 @dataclass(frozen=True)
@@ -130,6 +162,58 @@ class MuseSmartResize:
 
 
 @dataclass(frozen=True)
+class Glm5NextSmartResize:
+    """Aligns the canvas up to the merged patch within a decoder-token budget.
+
+    GLM-5.3-Flash's ``smart_resize``: both raw sides align up to
+    ``patch_size * merge_size``, a canvas under ``min_tokens`` scales up, and
+    one over ``max_tokens`` takes the tallest content height whose aligned
+    canvas fits. The budget counts a still image as ``temporal_patch_size``
+    frames, each token covering ``temporal_patch_size * (patch * merge)**2``
+    pixels. The content is resized to fit inside the canvas, never upscaled
+    once it is over the token floor, and the rest of the canvas is zero
+    padding.
+
+    Args:
+        temporal_patch_size: The frames one temporal patch spans; a still
+            image is replicated to fill it.
+        min_tokens: The fewest decoder tokens an item may produce.
+        max_tokens: The most decoder tokens an item may produce.
+        max_entry_tokens: Video only, ``0`` for none: the most decoder tokens
+            one temporal patch may span.
+
+    Raises:
+        ValueError: If a field is not an integer Mach reads as ``u32``, or
+            ``min_tokens`` is over ``max_tokens``.
+    """
+
+    rule: ClassVar[str] = "glm5_next_smart_resize"
+    temporal_patch_size: int
+    min_tokens: int
+    max_tokens: int
+    max_entry_tokens: int = 0
+
+    def __post_init__(self) -> None:
+        for name in (
+            "temporal_patch_size",
+            "min_tokens",
+            "max_tokens",
+            "max_entry_tokens",
+        ):
+            value = getattr(self, name)
+            low = 0 if name == "max_entry_tokens" else 1
+            if not _is_int_in(value, low, 2**32 - 1):
+                raise ValueError(
+                    f"{name} {value!r} is not an integer from {low} to 2**32 - 1"
+                )
+        if self.min_tokens > self.max_tokens:
+            raise ValueError(
+                f"min_tokens {self.min_tokens} is over max_tokens "
+                f"{self.max_tokens}"
+            )
+
+
+@dataclass(frozen=True)
 class DeepseekV41Letterbox:
     """Grows small images, then letterboxes them into a span budget.
 
@@ -184,13 +268,122 @@ def _is_int_in(value: object, low: int, high: int) -> bool:
     )
 
 
+@dataclass(frozen=True)
+class Inkling2Blocks:
+    """Pads to whole blocks of ``patch_size * merge_size`` without resizing.
+
+    The image keeps its pixels and grows at the bottom and right to the next
+    whole block; each block is one embedding row.
+    """
+
+    rule: ClassVar[str] = "inkling2_blocks"
+
+
+@dataclass(frozen=True)
+class Lfm2VlTiles:
+    """Splits a large image into square tiles plus a thumbnail (LFM2-VL).
+
+    The thumbnail, or a small image's single run, rounds each side to
+    ``patch_size * merge_size`` and clamps its area between
+    ``min_image_tokens`` and ``max_image_tokens`` merged tokens. An image is
+    split when its rounded area passes ``split_pixels`` and ``max_tiles`` is
+    over one; the grid is the ``min_tiles..=max_tiles`` aspect ratio nearest
+    the image's. A split image's span puts a marker token before each tile's
+    run and before the thumbnail's.
+
+    Args:
+        min_image_tokens: The fewest merged tokens of the thumbnail or
+            single run.
+        max_image_tokens: The most merged tokens of the thumbnail or single
+            run.
+        split_pixels: The rounded area above which an image is split.
+        min_tiles: The fewest tiles of a split image's grid.
+        max_tiles: The most tiles of a split image's grid.
+        tile_size: A tile's side in pixels.
+        tile_marker_base: The marker before the tile in row 1, column 1.
+            Row ``r``, column ``c`` (both from 1) takes
+            ``tile_marker_base + (r - 1) * tile_marker_stride + (c - 1)``.
+        tile_marker_stride: How many columns the marker table holds per row.
+        thumbnail_marker: The marker before the thumbnail's run.
+
+    Raises:
+        ValueError: If a field is not an integer in the width Mach reads it
+            as (``split_pixels`` u64, the markers i32, the rest u32), the
+            token or tile range is empty, the tile range allows a 1x1 split,
+            ``max_tiles`` is over 64, or the marker table is narrower than
+            ``max_tiles`` columns or runs past a non-negative i32. Mach
+            refuses a ``vision_config.json`` with any of these.
+    """
+
+    rule: ClassVar[str] = "lfm2_vl_tiles"
+    min_image_tokens: int
+    max_image_tokens: int
+    split_pixels: int
+    min_tiles: int
+    max_tiles: int
+    tile_size: int
+    tile_marker_base: int
+    tile_marker_stride: int
+    thumbnail_marker: int
+
+    def __post_init__(self) -> None:
+        widths = {
+            "min_image_tokens": (0, 2**32 - 1),
+            "max_image_tokens": (1, 2**32 - 1),
+            "split_pixels": (0, 2**64 - 1),
+            "min_tiles": (1, 2**32 - 1),
+            "max_tiles": (1, _MAX_LFM2_VL_TILES),
+            "tile_size": (1, 2**32 - 1),
+            "tile_marker_base": (0, 2**31 - 1),
+            "tile_marker_stride": (0, 2**32 - 1),
+            "thumbnail_marker": (0, 2**31 - 1),
+        }
+        for name, (low, high) in widths.items():
+            value = getattr(self, name)
+            if not _is_int_in(value, low, high):
+                raise ValueError(
+                    f"{name} {value!r} is not an integer from {low} to {high}"
+                )
+        if self.min_image_tokens > self.max_image_tokens:
+            raise ValueError(
+                f"image token range {self.min_image_tokens}.."
+                f"{self.max_image_tokens} is empty"
+            )
+        if self.min_tiles > self.max_tiles:
+            raise ValueError(
+                f"tile range {self.min_tiles}..{self.max_tiles} is empty"
+            )
+        # The reference sizes a 1x1 split's span from the thumbnail but fills
+        # it with a whole tile, so Mach has no layout for it.
+        if self.min_tiles == 1 and self.max_tiles > 1:
+            raise ValueError(
+                f"tile range {self.min_tiles}..{self.max_tiles} allows a 1x1 "
+                "split"
+            )
+        if self.tile_marker_stride < self.max_tiles:
+            raise ValueError(
+                f"tile_marker_stride {self.tile_marker_stride} is narrower "
+                f"than {self.max_tiles} columns"
+            )
+        last = self.max_tiles - 1
+        last_marker = self.tile_marker_base + last * self.tile_marker_stride
+        if last_marker + last >= 2**31:
+            raise ValueError(
+                f"tile markers from {self.tile_marker_base} run past i32"
+            )
+
+
 ResizeStrategy: TypeAlias = (
     SmartResize
     | AspectRatioPreserving
+    | KimiK3NavitResize
     | VideoSmartResize
     | InklingPatchRows
     | MuseSmartResize
+    | Glm5NextSmartResize
     | DeepseekV41Letterbox
+    | Inkling2Blocks
+    | Lfm2VlTiles
 )
 
 
@@ -222,7 +415,20 @@ class PerSegmentedClip:
     groups_per_segment: int
 
 
-VideoLayout: TypeAlias = PerFrame | PerClip | PerSegmentedClip
+@dataclass(frozen=True)
+class PerTemporalPatch:
+    """Lays a clip out as one canvas whose temporal patches are its units.
+
+    Each temporal patch is its own encoder item and prompt run, with its
+    timestamp label after the run.
+    """
+
+    mode: ClassVar[str] = "per_temporal_patch"
+
+
+VideoLayout: TypeAlias = (
+    PerFrame | PerClip | PerSegmentedClip | PerTemporalPatch
+)
 
 
 @dataclass(frozen=True)
@@ -281,7 +487,7 @@ class ModalityLayout:
         return {
             "patch_size": self.patch_size,
             "merge_size": self.merge_size,
-            "strategy": {"rule": self.strategy.rule, **asdict(self.strategy)},
+            "strategy": _strategy_json(self.strategy),
             "span": {"static": asdict(self.span)},
             "template_markers": (
                 None
@@ -293,6 +499,22 @@ class ModalityLayout:
                 **asdict(self.video_layout),
             },
         }
+
+
+# The prompt fields a reader defaults when the file leaves them out.
+_PROMPT_DEFAULTS: Mapping[str, JsonValue] = {
+    "video_label_follows_marker": False,
+    "text_only_part_separator": None,
+}
+
+
+def _strategy_json(strategy: ResizeStrategy) -> dict[str, JsonValue]:
+    fields: dict[str, JsonValue] = {"rule": strategy.rule, **asdict(strategy)}
+    # Mach images that predate the field refuse it, so it is written only
+    # where it is set.
+    if fields.get("newline_per_row") is False:
+        del fields["newline_per_row"]
+    return fields
 
 
 @dataclass(frozen=True)
@@ -309,6 +531,11 @@ class PromptText:
         video_clip_close: What closes a clip, after its last unit.
         text_part_separator: What joins two adjacent text parts of one
             message.
+        video_label_follows_marker: Whether a unit's timestamp label follows
+            its run rather than preceding it.
+        text_only_part_separator: What joins the text parts of a message
+            that holds no media, where it differs from
+            ``text_part_separator``, or ``None`` when it doesn't.
     """
 
     video_unit_separator: str = ""
@@ -316,6 +543,20 @@ class PromptText:
     video_clip_open: str = ""
     video_clip_close: str = ""
     text_part_separator: str = ""
+    video_label_follows_marker: bool = False
+    text_only_part_separator: str | None = None
+
+    def to_json(self) -> dict[str, JsonValue]:
+        """Returns the text as ``vision_config.json`` spells it.
+
+        A reader takes an absent optional field as its default, so the file
+        holds one only when it differs from it.
+        """
+        return {
+            name: value
+            for name, value in asdict(self).items()
+            if name not in _PROMPT_DEFAULTS or value != _PROMPT_DEFAULTS[name]
+        }
 
 
 @dataclass(frozen=True)
@@ -341,6 +582,7 @@ class VisionMetadata:
         prompt: PromptText,
         max_images_per_request: int | None = None,
         max_videos_per_request: int | None = None,
+        video_clip_markers: TemplateMarkers | None = None,
     ) -> Self:
         """Returns the metadata for a model's media layouts.
 
@@ -360,6 +602,11 @@ class VisionMetadata:
                 the tokenizer declares none.
             max_videos_per_request: The model's video count cap, or
                 ``None`` for none declared, with the same default.
+            video_clip_markers: The token ids the chat template writes
+                around a whole clip, for a model whose video frames take the
+                image placeholder: a serving engine tells a frame's run from
+                an image's by them. ``None`` for a model whose frames have a
+                placeholder of their own.
         """
         config: dict[str, JsonValue] = {
             "image": image.to_json(),
@@ -371,7 +618,9 @@ class VisionMetadata:
             config["max_images_per_request"] = max_images_per_request
         if max_videos_per_request is not None:
             config["max_videos_per_request"] = max_videos_per_request
-        config["prompt"] = asdict(prompt)
+        if video_clip_markers is not None:
+            config["video_clip_markers"] = asdict(video_clip_markers)
+        config["prompt"] = prompt.to_json()
         return cls(config)
 
     def __serialize__(self) -> Mapping[str, ArtifactType]:

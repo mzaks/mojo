@@ -13,18 +13,13 @@
 
 # RUN: not kgen -elaborate %s -o /dev/null 2>&1 | FileCheck %s
 
-# Enum-valued llvm cl options (e.g. `denormal-fp-math-f32`) are settable
-# through `emission_option`; a value the option's own parser rejects must
-# surface as an error rather than being silently ignored.
+# An invalid `denormal-fp-math-f32` value in `emission_option` must surface as
+# an error rather than being silently ignored.
 
 from std.collections.string.string_span import StaticString, _get_kgen_string
+from std.compile.compile import _OffloadResult
 from max.gpu.host.info import A100
 from std.sys.info import CompilationTarget
-
-
-struct _Info(TrivialRegisterPassable):
-    var kernel: __mlir_type.`!kgen.string`
-    var name: __mlir_type.`!kgen.string`
 
 
 @fieldwise_init
@@ -40,7 +35,7 @@ def _compile_info[
     func: func_type,
     /,
     emission_kind: Int = 0,
-    target: CompilationTarget = A100.target,
+    target: CompilationTarget = A100,
     compile_options: StaticString = "denormal-fp-math-f32=not-a-denormal-mode",
 ]() -> Info:
     var info = __mlir_op.`kgen.compile_offload`[
@@ -49,12 +44,12 @@ def _compile_info[
         emission_option=_get_kgen_string[compile_options](),
         emission_link_option=_get_kgen_string[""](),
         func=func,
-        _type=_Info,
+        _type=_OffloadResult,
     ]()
 
     return Info(
-        StaticString(info.kernel),
-        StaticString(info.name),
+        info.asm(),
+        info.module_name(),
     )
 
 
@@ -63,6 +58,7 @@ def hello():
 
 
 def main():
-    # CHECK: invalid value "not-a-denormal-mode" for emission option "denormal-fp-math-f32"
+    # CHECK: invalid value 'not-a-denormal-mode' for emission option 'denormal-fp-math-f32'
+    # CHECK-SAME: expected 'ieee', 'preserve-sign', 'positive-zero' or 'dynamic'
     var t1 = _compile_info[hello]()
     print(t1.kernel)

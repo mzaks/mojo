@@ -11,7 +11,9 @@
 // limitations under the License.
 //===----------------------------------------------------------------------===//
 
-#include "MLRT/lib/Driver/DeviceContext/MemoryManager.h"
+#include "MLRT/lib/Driver/DeviceContext/DeviceAllocator.h"
+#include "MLRT/lib/Driver/DeviceContext/DeviceContextInternal.h"
+#include "MLRT/lib/Driver/MemoryManager/MemoryManager.h"
 #include "ScopedEnvVar.h"
 #include "TestUtils.h"
 
@@ -40,11 +42,13 @@ protected:
     if (device.isError()) {
       GTEST_SKIP() << "GPU not available, skipping GPU memory manager tests";
     }
-#if MODULAR_MACOS
-    // GEX-2567: Inside MetalDeviceContext::get(id), useMemoryManager = false
-    GTEST_SKIP()
-        << "MemoryManager not used in MacOS, skipping GPU memory manager tests";
-#endif
+    // Metal turns the manager on only with `metal_memory_manager`. Elsewhere
+    // it is on by default, so a disabled manager there is a failure.
+    if ((*device)->api() == Device::metalAPI &&
+        !DeviceContextInternal::memoryManager(**device).isEnabled()) {
+      GTEST_SKIP() << "Device memory manager is disabled, skipping GPU memory "
+                      "manager tests";
+    }
   }
 
   ErrorOr<DeviceRef> createTestDevice() {
@@ -63,7 +67,7 @@ protected:
       return nullptr;
     }
     DeviceRef device = deviceOr.takeValue();
-    return std::unique_ptr<MemoryManager>(MemoryManager::onHost(*device, 64));
+    return createHostMemoryManager(*device, 64);
   }
 };
 
@@ -74,13 +78,13 @@ protected:
 // pre-conditions right after the device is initialized, it must run first.
 TEST_F(GPUMemoryManagerTest, FreeListEmpty) {
   ASSIGN_NO_ERR(DeviceRef, device, createTestDevice());
-  MemoryManager &cache = device->memoryManager();
+  MemoryManager &cache = DeviceContextInternal::memoryManager(*device);
   MemoryManagerFreeList &freeList = *cache.freeList();
 
   // Initially, the free list should be empty (no chunks allocated yet)
   EXPECT_TRUE(freeList.empty());
 
-  const Device::AllocMode mode = Device::AllocMode::SYNC;
+  const AllocatorContext::AllocMode mode = AllocatorContext::AllocMode::SYNC;
 
   // After first allocation, free list should not be empty (chunk is allocated)
   ASSIGN_NO_ERR(void *, ptr, freeList.allocate(64, mode));
@@ -95,7 +99,7 @@ TEST_F(GPUMemoryManagerTest, MemoryManagerCreation) {
   // Test creation through CUDA device
   {
     ASSIGN_NO_ERR(DeviceRef, device, createTestDevice());
-    MemoryManager &cache = device->memoryManager();
+    MemoryManager &cache = DeviceContextInternal::memoryManager(*device);
 
     // CUDA device should create device memory manager, not host cache
     EXPECT_FALSE(cache.isHost());
@@ -117,7 +121,7 @@ TEST_F(GPUMemoryManagerTest, MemoryManagerCreation) {
     ASSIGN_NO_ERR(Device::MemInfo, memInfo, device->getMemoryInfo());
 
     std::unique_ptr<MemoryManager> cache(
-        MemoryManager::onDevice(*device, memInfo, 128));
+        createDeviceMemoryManager(*device, memInfo, 128));
 
     EXPECT_TRUE(cache != nullptr);
     EXPECT_FALSE(cache->isHost());
@@ -129,7 +133,7 @@ TEST_F(GPUMemoryManagerTest, AlignmentHandling) {
   // Test device memory manager alignment
   {
     ASSIGN_NO_ERR(DeviceRef, device, createTestDevice());
-    MemoryManager &cache = device->memoryManager();
+    MemoryManager &cache = DeviceContextInternal::memoryManager(*device);
 
     // CUDA device should have specific alignment requirements
     size_t expectedAlignment = device->allocationAlignment();
@@ -140,11 +144,11 @@ TEST_F(GPUMemoryManagerTest, AlignmentHandling) {
 
 TEST_F(GPUMemoryManagerTest, BasicAllocationAndFree) {
   ASSIGN_NO_ERR(DeviceRef, device, createTestDevice());
-  MemoryManager &cache = device->memoryManager();
+  MemoryManager &cache = DeviceContextInternal::memoryManager(*device);
   MemoryManagerFreeList &freeList = *cache.freeList();
   size_t allocAlignment = device->allocationAlignment();
 
-  const Device::AllocMode mode = Device::AllocMode::SYNC;
+  const AllocatorContext::AllocMode mode = AllocatorContext::AllocMode::SYNC;
 
   // Test basic allocation
   ASSIGN_NO_ERR(void *, ptr1, freeList.allocate(64, mode));
@@ -163,11 +167,11 @@ TEST_F(GPUMemoryManagerTest, BasicAllocationAndFree) {
 
 TEST_F(GPUMemoryManagerTest, MultipleAllocations) {
   ASSIGN_NO_ERR(DeviceRef, device, createTestDevice());
-  MemoryManager &cache = device->memoryManager();
+  MemoryManager &cache = DeviceContextInternal::memoryManager(*device);
   MemoryManagerFreeList &freeList = *cache.freeList();
   size_t allocAlignment = device->allocationAlignment();
 
-  const Device::AllocMode mode = Device::AllocMode::SYNC;
+  const AllocatorContext::AllocMode mode = AllocatorContext::AllocMode::SYNC;
   std::vector<void *> ptrs;
 
   // Allocate multiple blocks
@@ -195,11 +199,11 @@ TEST_F(GPUMemoryManagerTest, MultipleAllocations) {
 
 TEST_F(GPUMemoryManagerTest, AllocationSizes) {
   ASSIGN_NO_ERR(DeviceRef, device, createTestDevice());
-  MemoryManager &cache = device->memoryManager();
+  MemoryManager &cache = DeviceContextInternal::memoryManager(*device);
   MemoryManagerFreeList &freeList = *cache.freeList();
   size_t allocAlignment = device->allocationAlignment();
 
-  const Device::AllocMode mode = Device::AllocMode::SYNC;
+  const AllocatorContext::AllocMode mode = AllocatorContext::AllocMode::SYNC;
   std::vector<size_t> sizes = {1, 15, 64, 128, 256, 512, 1000};
   std::vector<void *> ptrs;
 
@@ -223,10 +227,10 @@ TEST_F(GPUMemoryManagerTest, AllocationSizes) {
 
 TEST_F(GPUMemoryManagerTest, CUDASpecificMemoryPatterns) {
   ASSIGN_NO_ERR(DeviceRef, device, createTestDevice());
-  MemoryManager &cache = device->memoryManager();
+  MemoryManager &cache = DeviceContextInternal::memoryManager(*device);
   MemoryManagerFreeList &freeList = *cache.freeList();
 
-  const Device::AllocMode mode = Device::AllocMode::SYNC;
+  const AllocatorContext::AllocMode mode = AllocatorContext::AllocMode::SYNC;
 
   // Allocate a block of GPU memory
   ASSIGN_NO_ERR(void *, ptr, freeList.allocate(1024, mode));
@@ -244,10 +248,10 @@ TEST_F(GPUMemoryManagerTest, CUDASpecificMemoryPatterns) {
 
 TEST_F(GPUMemoryManagerTest, LargeAllocationHandling) {
   ASSIGN_NO_ERR(DeviceRef, device, createTestDevice());
-  MemoryManager &cache = device->memoryManager();
+  MemoryManager &cache = DeviceContextInternal::memoryManager(*device);
   MemoryManagerFreeList &freeList = *cache.freeList();
 
-  const Device::AllocMode mode = Device::AllocMode::SYNC;
+  const AllocatorContext::AllocMode mode = AllocatorContext::AllocMode::SYNC;
 
   // Try to allocate a larger block suitable for GPU
   size_t largeSize = 64 * 1024; // 64KB
@@ -269,13 +273,14 @@ TEST_F(GPUMemoryManagerTest, LargeAllocationHandling) {
 
 TEST_F(GPUMemoryManagerTest, AllocationModeHandling) {
   ASSIGN_NO_ERR(DeviceRef, device, createTestDevice());
-  MemoryManager &cache = device->memoryManager();
+  MemoryManager &cache = DeviceContextInternal::memoryManager(*device);
   MemoryManagerFreeList &freeList = *cache.freeList();
 
   // Test different allocation modes relevant to CUDA
-  std::vector<Device::AllocMode> modes = {Device::AllocMode::SYNC};
+  std::vector<AllocatorContext::AllocMode> modes = {
+      AllocatorContext::AllocMode::SYNC};
 
-  for (Device::AllocMode mode : modes) {
+  for (AllocatorContext::AllocMode mode : modes) {
     ASSIGN_NO_ERR(void *, ptr, freeList.allocate(256, mode));
     EXPECT_NE(ptr, nullptr);
     EXPECT_NO_ERR(freeList.free(ptr));
@@ -291,10 +296,10 @@ TEST_F(GPUMemoryManagerTest, ConfigurationVariations) {
         "MODULAR_DEVICE_CONTEXT_MEMORY_MANAGER_CHUNK_PERCENT", "50");
 
     ASSIGN_NO_ERR(DeviceRef, device, createTestDevice());
-    MemoryManager &cache = device->memoryManager();
+    MemoryManager &cache = DeviceContextInternal::memoryManager(*device);
     MemoryManagerFreeList &freeList = *cache.freeList();
 
-    const Device::AllocMode mode = Device::AllocMode::SYNC;
+    const AllocatorContext::AllocMode mode = AllocatorContext::AllocMode::SYNC;
 
     // Should be able to allocate with different configuration
     ASSIGN_NO_ERR(void *, ptr, freeList.allocate(1024, mode));
@@ -309,10 +314,10 @@ TEST_F(GPUMemoryManagerTest, ConfigurationVariations) {
         "MODULAR_DEVICE_CONTEXT_MEMORY_MANAGER_CHUNK_PERCENT", "10");
 
     ASSIGN_NO_ERR(DeviceRef, device, createTestDevice());
-    MemoryManager &cache = device->memoryManager();
+    MemoryManager &cache = DeviceContextInternal::memoryManager(*device);
     MemoryManagerFreeList &freeList = *cache.freeList();
 
-    const Device::AllocMode mode = Device::AllocMode::SYNC;
+    const AllocatorContext::AllocMode mode = AllocatorContext::AllocMode::SYNC;
 
     // Should still work with small chunk size
     ASSIGN_NO_ERR(void *, ptr, freeList.allocate(512, mode));
@@ -414,10 +419,10 @@ TEST_F(GPUMemoryManagerTest, MemoryTransfers) {
 
 TEST_F(GPUMemoryManagerTest, ConcurrentAllocations) {
   ASSIGN_NO_ERR(DeviceRef, device, createTestDevice());
-  MemoryManager &cache = device->memoryManager();
+  MemoryManager &cache = DeviceContextInternal::memoryManager(*device);
   MemoryManagerFreeList &freeList = *cache.freeList();
 
-  const Device::AllocMode mode = Device::AllocMode::SYNC;
+  const AllocatorContext::AllocMode mode = AllocatorContext::AllocMode::SYNC;
   const int numThreads = 4;
   const int allocationsPerThread = 10;
 
@@ -459,15 +464,15 @@ TEST_F(GPUMemoryManagerTest, ConcurrentAllocations) {
 
 TEST_F(GPUMemoryManagerTest, GetMemoryInfoAccuracy) {
   ASSIGN_NO_ERR(DeviceRef, device, createTestDevice());
-  MemoryManager &cache = device->memoryManager();
+  MemoryManager &cache = DeviceContextInternal::memoryManager(*device);
   MemoryManagerFreeList &freeList = *cache.freeList();
 
   // Get initial memory info
-  Device::MemInfo initialInfo = cache.getMemoryInfo();
+  AllocatorMemInfo initialInfo = cache.getMemoryInfo();
   EXPECT_GT(initialInfo.total, 0);
   size_t initialFree = initialInfo.free.value();
 
-  const Device::AllocMode mode = Device::AllocMode::SYNC;
+  const AllocatorContext::AllocMode mode = AllocatorContext::AllocMode::SYNC;
   std::vector<void *> ptrs;
 
   // Allocate some blocks
@@ -478,7 +483,7 @@ TEST_F(GPUMemoryManagerTest, GetMemoryInfoAccuracy) {
   }
 
   // Get memory info after allocations
-  Device::MemInfo afterAllocInfo = cache.getMemoryInfo();
+  AllocatorMemInfo afterAllocInfo = cache.getMemoryInfo();
   EXPECT_EQ(afterAllocInfo.total,
             initialInfo.total); // Total should remain same
   EXPECT_LE(afterAllocInfo.free.value(),
@@ -490,7 +495,7 @@ TEST_F(GPUMemoryManagerTest, GetMemoryInfoAccuracy) {
   }
 
   // Get memory info after freeing
-  Device::MemInfo afterFreeInfo = cache.getMemoryInfo();
+  AllocatorMemInfo afterFreeInfo = cache.getMemoryInfo();
   EXPECT_EQ(afterFreeInfo.total, initialInfo.total); // Total should remain same
   EXPECT_GE(afterFreeInfo.free.value(),
             afterAllocInfo.free.value()); // Free should increase
@@ -500,10 +505,11 @@ TEST_F(GPUMemoryManagerTest, BufferUnderflowTest) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
 
   ASSIGN_NO_ERR(DeviceContextRef, ctx, createTestDeviceContext());
-  ctx->freeList().enableRedzones();
+  DeviceContextInternal::freeList(*ctx).enableRedzones();
 
   ASSIGN_NO_ERR(void *, vptr,
-                ctx->freeList().allocate(1024, Device::AllocMode::SYNC));
+                DeviceContextInternal::freeList(*ctx).allocate(
+                    1024, AllocatorContext::AllocMode::SYNC));
   ASSERT_NE(vptr, nullptr);
 
   uint8_t *ptr = static_cast<uint8_t *>(vptr);
@@ -514,18 +520,20 @@ TEST_F(GPUMemoryManagerTest, BufferUnderflowTest) {
   EXPECT_NO_ERR(ctx->synchronize());
 
   // Free the pointer which results in a std::abort() on buffer underflow
-  ASSERT_DEATH(EXPECT_NO_ERR(ctx->freeList().free(vptr));, ".*");
+  ASSERT_DEATH(EXPECT_NO_ERR(DeviceContextInternal::freeList(*ctx).free(vptr));
+               , ".*");
 }
 
 TEST_F(GPUMemoryManagerTest, BufferOverflowTest) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
 
   ASSIGN_NO_ERR(DeviceContextRef, ctx, createTestDeviceContext());
-  ctx->freeList().enableRedzones();
+  DeviceContextInternal::freeList(*ctx).enableRedzones();
 
   constexpr size_t size = 1024;
   ASSIGN_NO_ERR(void *, vptr,
-                ctx->freeList().allocate(size, Device::AllocMode::SYNC));
+                DeviceContextInternal::freeList(*ctx).allocate(
+                    size, AllocatorContext::AllocMode::SYNC));
   ASSERT_NE(vptr, nullptr);
 
   uint8_t *ptr = static_cast<uint8_t *>(vptr);
@@ -536,17 +544,19 @@ TEST_F(GPUMemoryManagerTest, BufferOverflowTest) {
   EXPECT_NO_ERR(ctx->synchronize());
 
   // Free the pointer which results in a std::abort() on buffer overflow
-  ASSERT_DEATH(EXPECT_NO_ERR(ctx->freeList().free(vptr));, ".*");
+  ASSERT_DEATH(EXPECT_NO_ERR(DeviceContextInternal::freeList(*ctx).free(vptr));
+               , ".*");
 }
 
 TEST_F(GPUMemoryManagerTest, HostBufferUnderflowTest) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
 
   ASSIGN_NO_ERR(DeviceContextRef, ctx, createTestDeviceContext());
-  ctx->hostFreeList().enableRedzones();
+  DeviceContextInternal::hostFreeList(*ctx).enableRedzones();
 
   ASSIGN_NO_ERR(void *, vptr,
-                ctx->hostFreeList().allocate(1024, Device::AllocMode::HOST));
+                DeviceContextInternal::hostFreeList(*ctx).allocate(
+                    1024, AllocatorContext::AllocMode::HOST));
   ASSERT_NE(vptr, nullptr);
 
   uint8_t *ptr = static_cast<uint8_t *>(vptr);
@@ -556,18 +566,21 @@ TEST_F(GPUMemoryManagerTest, HostBufferUnderflowTest) {
   *(ptr - 9) = 0xAD;
 
   // Free the pointer which results in a std::abort() on buffer underflow
-  ASSERT_DEATH(EXPECT_NO_ERR(ctx->hostFreeList().free(vptr)), ".*");
+  ASSERT_DEATH(
+      EXPECT_NO_ERR(DeviceContextInternal::hostFreeList(*ctx).free(vptr)),
+      ".*");
 }
 
 TEST_F(GPUMemoryManagerTest, HostBufferOverflowTest) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
 
   ASSIGN_NO_ERR(DeviceContextRef, ctx, createTestDeviceContext());
-  ctx->hostFreeList().enableRedzones();
+  DeviceContextInternal::hostFreeList(*ctx).enableRedzones();
 
   constexpr size_t size = 1024;
   ASSIGN_NO_ERR(void *, vptr,
-                ctx->hostFreeList().allocate(size, Device::AllocMode::HOST));
+                DeviceContextInternal::hostFreeList(*ctx).allocate(
+                    size, AllocatorContext::AllocMode::HOST));
   ASSERT_NE(vptr, nullptr);
 
   uint8_t *ptr = static_cast<uint8_t *>(vptr);
@@ -577,7 +590,9 @@ TEST_F(GPUMemoryManagerTest, HostBufferOverflowTest) {
   *(ptr + size + 10) = 0xAD;
 
   // Free the pointer which results in a std::abort() on buffer overflow
-  ASSERT_DEATH(EXPECT_NO_ERR(ctx->hostFreeList().free(vptr)), ".*");
+  ASSERT_DEATH(
+      EXPECT_NO_ERR(DeviceContextInternal::hostFreeList(*ctx).free(vptr)),
+      ".*");
 }
 
 } // namespace

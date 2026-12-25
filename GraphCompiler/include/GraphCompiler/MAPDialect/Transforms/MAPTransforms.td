@@ -60,10 +60,10 @@ def FuseHorizontal : Pass<"map-fuse-horizontal", "MO::GraphOp"> {
     Merges two `map.iter.elementwise` ops over the same index space that share an
     input into one multi-output kernel, so the shared operand is loaded once
     rather than by each kernel. Pairs siblings, where the other fusers pair a
-    producer with its consumer. Also moves a consumer into its producer's
-    epilogue when the producer's result has other readers, which output
-    fusion leaves alone; a consumer that reads a strided window of the result
-    runs there under a `map.index.slice.select`.
+    producer with its consumer. Also merges an elementwise producer with its
+    consumer when the producer's result has other readers, which input fusion
+    leaves alone; a consumer that reads a strided window of the result runs
+    under a `map.index.slice.select`. Opaque kernels are never merged.
   }];
 
   let dependentDialects = [
@@ -150,10 +150,13 @@ def FuseReductions : Pass<"map-fuse-reductions", "MO::GraphOp"> {
     reads is cloned at each load of its result. A consumer over the per-row
     shape that reads a per-row result at its own index becomes row-level
     ops, and its result a rowwise output. A consumer over the rowwise shape
-    that reads per-row results at its own row becomes a map phase. A rowwise
+    that reads per-row results at its own row becomes a map phase, unless a
+    later reduction takes it as a producer, which it may when its other
+    readers all end up in that reduction's kernel. A rowwise
     kernel whose per-row results only a later rowwise kernel over the same
     rows, with a map phase, reads at its own row runs at the start of that
-    kernel's row.
+    kernel's row; its own map phase, if the later kernel reads its output at
+    the same element, becomes a `map.iter.cache`.
   }];
 
   let dependentDialects = [
@@ -181,7 +184,7 @@ def ReductionLoopInvariantCodeMotion : Pass<"map-rlicm", "MO::GraphOp"> {
   ];
 }
 
-def ReductionCSE : Pass<"map-rcse", "MO::GraphOp"> {
+def ReductionCommonSubexpressionElimination : Pass<"map-rcse", "MO::GraphOp"> {
   let summary = "Compute once what every phase of a rowwise kernel computes.";
   let description = [{
     Runs after fusion. Common subexpression elimination across the phases
@@ -250,9 +253,9 @@ def LoopInvariantViewMotion : Pass<"map-livm", "MO::GraphOp"> {
     Runs after `OutlineStructuredKernelBodies`, over every `map.iter.opaque`
     in the graph, including ones nested in control-flow regions. It anchors on
     `mo.graph` because a pass adaptor does not descend into an `mo.while`,
-    `mo.if` or `mo.parallel` body. The rewrite is mandatory: an unhoisted
-    index-transform op has no `LowerableToMOGGInterface` and strands
-    `map-to-mogg`.
+    `mo.if` or `mo.parallel` body. The rewrite is mandatory: an
+    index-transform op without `LowerableToMOGGInterface` left in the loop
+    strands `map-to-mogg`.
 
     For each `map.load` in a `map.iter.elementwise.body`, walks back from its index
     through any chain of `MAP::IndexTransformOpInterface` ops (today:
@@ -262,11 +265,51 @@ def LoopInvariantViewMotion : Pass<"map-livm", "MO::GraphOp"> {
     the load to index the hoisted tensor with the untransformed index. Loads
     that hoist an SSA-identical chain share one hoisted op.
 
-    Invariant: only index-transform ops that feed a store index survive.
+    A view that needs a contiguous source (a reshape) stays in the loop over
+    a view that isn't contiguous (a broadcast, slice or transpose), with the
+    ops between it and the loop index, when they all lower in the loop.
+
+    Invariant: only index-transform ops that feed a store index or a
+    `map.index.concat.select` index, or that lower inside the closure,
+    survive.
   }];
 
   let dependentDialects = [
     "M::MAP::MAPDialect",
+  ];
+}
+
+def FlattenShapes : Pass<"map-flatten-shapes", "MO::GraphOp"> {
+  let summary = "Merge the neighbouring dims of fused kernels that are contiguous in memory.";
+  let description = [{
+    Runs after fusion, once views are hoisted out of the kernel bodies, and
+    before `InferMaxSimdWidth`. It handles each fused kernel: an elementwise
+    loop (`map.iter.elementwise.body`) and a reduction
+    (`map.iter.rowwise.body`).
+
+    It first decides which pairs of neighbouring dims merge. Every pair starts
+    allowed; a body that computes with the index keeps the kernel as it is;
+    each op in the body clears the pairs it can't support
+    (`FlattenableOpInterface::canFlattenDims`); each tensor clears the pairs
+    its layout, followed through its views (`getOutputLayout`), doesn't keep
+    contiguous; a reduction keeps its axis apart from its neighbours; an
+    elementwise loop keeps a symbolic innermost dim apart. In a kernel nested
+    in control flow or `mo.parallel`, only static dims merge.
+
+    It then reads every tensor through a `map.index.collapse.stride` of the
+    merged shape, drops the kernel's shape and index to the new rank, and
+    lets every op that stores a shape merge it (`flatten`). A merged symbolic
+    extent is declared as a graph parameter (`param_flat_*`).
+  }];
+
+  let dependentDialects = [
+    "M::MAP::MAPDialect",
+    "M::KGEN::KGENDialect",
+  ];
+
+  let statistics = [
+    Statistic<"numLoopsFlattened", "num-loops-flattened",
+              "Loops whose dims merged">,
   ];
 }
 
@@ -277,7 +320,7 @@ def InferMaxSimdWidth
     Runs last in the MAP pipeline, after `LoopInvariantViewMotion` has hoisted
     every load-side view out of the loop bodies. Sets each
     `map.iter.elementwise.body`'s and `map.iter.rowwise.body`'s
-    `max_simd_width` to the limit every SIMD width of the kernel must divide,
+    `max_simd_width` to a number every SIMD width of the kernel must divide,
     from `MAP::MaxSimdWidthInterface`, simplified; leaves it unset when nothing
     limits the width.
 
@@ -296,15 +339,17 @@ def RaiseBackContiguousViews
   let summary = "Raise unfused slice/reshape view kernels back to MO/MOGG ops.";
   let description = [{
     Runs after `FuseKernels`, before `OutlineStructuredKernelBodies`. Raises
-    unfused `map.iter.elementwise` view kernels back into ops `MOGGToMGP` lowers
-    without a copy: a contiguous slice becomes `mogg.slice`
-    (`mgp.tensor.slice`), and a reshape becomes `mo.static.reshape`. Like
-    `mogg-fuse-views`, only slice and reshape, not broadcast/transpose.
+    unfused `map.iter.elementwise` view kernels back into zero-copy ops: a
+    reshape becomes `mo.static.reshape`, and a contiguous slice becomes
+    `mogg.slice` when every reader is a kernel, which then reads it through a
+    stride view. A slice with any other reader stays a copy kernel. Only slice
+    and reshape, not broadcast/transpose.
   }];
 
   let dependentDialects = [
     "M::MO::MODialect",
     "M::MOGG::MOGGDialect",
+    "M::MOSH::MOSHDialect",
   ];
 
   let statistics = [
@@ -324,7 +369,7 @@ def FuseContiguousViews : Pass<"map-fuse-contiguous-views", "MO::GraphOp"> {
     the view's input, at the top of the kernel's body. Assumes every kernel is
     a `map.iter.opaque`.
 
-    Fuses only a slice with static shapes and constant bounds.
+    Every reader of a `mogg.slice` is a kernel, so this fuses them all.
   }];
 
   let dependentDialects = [
@@ -351,26 +396,6 @@ def FuseMutableLoads : Pass<"map-fuse-mutable-loads", "MO::GraphOp"> {
          map.iter.elementwise op
   }];
   let dependentDialects = ["M::MAP::MAPDialect"];
-}
-
-def AllocateAccumulatingBuffers
-    : Pass<"map-allocate-accumulating-buffers", "MO::GraphOp"> {
-  let summary = "Give every fused-output epilogue a real store pointer.";
-  let description = [{
-    Runs after `FuseKernels`. Sets each `map.iter.epilogue`'s
-    `$intermediateTensor` so `MAPToMOGG` always has a real base pointer:
-
-    - Normally the pointer source is the tensor the epilogue stores into.
-    - For a mixed-precision accumulating kernel (`containsMatmulOrConvOrConcat`
-      whose epilogue changes dtype), the kernel must accumulate in the pre-cast
-      dtype before the lambda casts and stores. A fresh accumulation buffer of
-      that dtype is allocated as an extra kernel output and used as the pointer
-      source; the store target stays the real (post-cast) output.
-  }];
-  let dependentDialects = [
-    "M::MAP::MAPDialect",
-    "M::MO::MODialect",
-  ];
 }
 
 #endif // GENERICML_GRAPHCOMPILER_MAPDIALECT_MAPTRANSFORMS_TD

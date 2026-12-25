@@ -21,8 +21,10 @@
 
 #include "AsyncRT/Runtime/CPUDevice.h"
 #include "HAL/M_driver_context.h"
+#include "HAL/M_driver_host_register.h"
 #include "MLRT/Driver/DeviceContext/BinaryID.h"
 #include "MLRT/Driver/DeviceContext/DeviceAPINames.h"
+#include "MojoHALExports.h"
 #include "Support/BinaryID.h"
 #include "Support/Configuration.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
@@ -31,8 +33,10 @@
 #include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/raw_ostream.h"
 
 #include <atomic>
+#include <cstdio>
 #include <functional>
 #include <initializer_list>
 #include <memory>
@@ -40,139 +44,6 @@
 #include <shared_mutex>
 #include <string>
 #include <utility>
-
-extern "C" {
-void MojoHAL_strfree(const char *s);
-int32_t MojoHAL_Device_numberOfDevices(const char *api);
-const char *MojoHAL_Device_getApiAndArch(char **out_api, char **out_arch,
-                                         int32_t device_id);
-const char *MojoHAL_DeviceContext_enableAllPeerAccess();
-const char *MojoHAL_DeviceContext_allPeerAccessEnabled(bool *out_enabled);
-const char *MojoHAL_DeviceContext_create(MojoHALContextBox **out_ctx,
-                                         const char *api, int32_t device_id);
-void MojoHAL_DeviceContext_copy(MojoHALContextBox **out_ctx,
-                                MojoHALContextBox *ctx);
-void MojoHAL_DeviceContext_release(MojoHALContextBox *ctx);
-const char *MojoHAL_DeviceContext_synchronize(MojoHALContextBox *ctx);
-const char *MojoHAL_DeviceContext_createBuffer(MojoHALBufferBox **out_buf,
-                                               void **out_ptr,
-                                               MojoHALContextBox *ctx,
-                                               uint64_t byteSize);
-const char *MojoHAL_DeviceContext_createBufferOwning(MojoHALBufferBox **out_buf,
-                                                     MojoHALContextBox *ctx,
-                                                     void *ptr,
-                                                     uint64_t byteSize,
-                                                     bool owning);
-void MojoHAL_DeviceBuffer_release(MojoHALBufferBox *buf);
-const char *MojoHAL_DeviceBuffer_relinquishOwnership(MojoHALBufferBox *buf);
-const char *MojoHAL_DeviceContext_createHostBuffer(MojoHALBufferBox **out_buf,
-                                                   void **out_ptr,
-                                                   MojoHALContextBox *ctx,
-                                                   uint64_t byteSize);
-void MojoHAL_HostBuffer_release(MojoHALBufferBox *buf);
-const char *MojoHAL_DeviceContext_enqueueCopy(MojoHALContextBox *ctx, void *dst,
-                                              const void *src,
-                                              uint64_t byteSize);
-const char *MojoHAL_DeviceContext_enqueueCopyToDevice(MojoHALContextBox *ctx,
-                                                      void *dst,
-                                                      const void *src,
-                                                      uint64_t byteSize);
-const char *MojoHAL_DeviceContext_enqueueCopyFromDevice(MojoHALContextBox *ctx,
-                                                        void *dst,
-                                                        const void *src,
-                                                        uint64_t byteSize);
-const char *MojoHAL_DeviceContext_enqueueSetMemory(MojoHALContextBox *ctx,
-                                                   void *dst, uint64_t byteSize,
-                                                   uint64_t value,
-                                                   uint64_t valueSize);
-const char *MojoHAL_DeviceContext_getArchName(char **out_name,
-                                              MojoHALContextBox *ctx);
-const char *MojoHAL_DeviceContext_getName(char **out_name,
-                                          MojoHALContextBox *ctx);
-const char *MojoHAL_DeviceContext_getApi(char **out_api,
-                                         MojoHALContextBox *ctx);
-int64_t MojoHAL_DeviceContext_id(MojoHALContextBox *ctx);
-bool MojoHAL_DeviceContext_canAccess(MojoHALContextBox *ctx,
-                                     MojoHALContextBox *peer);
-const char *MojoHAL_DeviceContext_enablePeerAccess(MojoHALContextBox *ctx,
-                                                   MojoHALContextBox *peer);
-bool MojoHAL_DeviceContext_isCompatible(MojoHALContextBox *ctx);
-const char *MojoHAL_DeviceContext_isHostUnified(bool *out_unified,
-                                                MojoHALContextBox *ctx);
-const char *MojoHAL_DeviceContext_maxAllocationSize(bool *out_has_limit,
-                                                    uint64_t *out_size,
-                                                    MojoHALContextBox *ctx);
-const char *MojoHAL_DeviceContext_getMemoryInfo(uint64_t *out_free,
-                                                uint64_t *out_total,
-                                                MojoHALContextBox *ctx);
-const char *MojoHAL_DeviceContext_getAttribute(int32_t *out_value,
-                                               MojoHALContextBox *ctx,
-                                               int32_t attr);
-const char *MojoHAL_DeviceBuffer_createSubBuffer(MojoHALBufferBox **out_buf,
-                                                 void **out_ptr,
-                                                 MojoHALBufferBox *parent,
-                                                 uint64_t byteOffset,
-                                                 uint64_t byteSize);
-const char *MojoHAL_HostBuffer_createSubBuffer(MojoHALBufferBox **out_buf,
-                                               MojoHALBufferBox *parent,
-                                               uint64_t byteOffset,
-                                               uint64_t byteSize);
-const char *MojoHAL_DeviceContext_reassignWait(MojoHALContextBox *dst_ctx,
-                                               MojoHALContextBox *src_ctx);
-bool MojoHAL_DeviceContext_sameStream(MojoHALContextBox *a,
-                                      MojoHALContextBox *b);
-const char *MojoHAL_DeviceContext_memmapFile(MojoHALBufferBox **out_buf,
-                                             void **out_ptr, uint64_t *out_size,
-                                             MojoHALContextBox *ctx,
-                                             const char *path);
-void MojoHAL_MmapBuffer_release(MojoHALBufferBox *buf);
-const char *MojoHAL_DeviceContext_stream(MojoHALStreamBox **out_stream,
-                                         MojoHALContextBox *ctx);
-const char *MojoHAL_DeviceContext_createStream(MojoHALStreamBox **out_stream,
-                                               MojoHALContextBox *ctx,
-                                               int32_t priority);
-const char *MojoHAL_DeviceContext_withStream(MojoHALContextBox **out_ctx,
-                                             MojoHALContextBox *ctx,
-                                             MojoHALStreamBox *stream);
-void MojoHAL_DeviceStream_release(MojoHALStreamBox *stream);
-const char *MojoHAL_DeviceStream_synchronize(MojoHALStreamBox *stream);
-const char *MojoHAL_DeviceStream_waitForEvent(MojoHALStreamBox *stream,
-                                              MojoHALEventBox *event);
-const char *MojoHAL_DeviceStream_nativeHandle(void **out_handle,
-                                              MojoHALStreamBox *stream);
-const char *MojoHAL_DeviceContext_eventCreate(MojoHALEventBox **out_event,
-                                              MojoHALContextBox *ctx,
-                                              bool record);
-void MojoHAL_DeviceEvent_release(MojoHALEventBox *event);
-const char *MojoHAL_DeviceEvent_synchronize(MojoHALEventBox *event);
-const char *MojoHAL_DeviceEvent_isReady(bool *out_ready,
-                                        MojoHALEventBox *event);
-const char *MojoHAL_DeviceContext_enqueueEventRecord(MojoHALContextBox *ctx,
-                                                     MojoHALEventBox *event);
-const char *MojoHAL_DeviceContext_enqueueWaitForEvent(MojoHALContextBox *ctx,
-                                                      MojoHALEventBox *event);
-const char *MojoHAL_DeviceContext_bindToCurrentThread(MojoHALContextBox *ctx);
-const char *MojoHAL_DeviceContext_pushContext(MojoHALScopeBox **out_scope,
-                                              MojoHALContextBox *ctx);
-void MojoHAL_DeviceContextScope_pop(MojoHALScopeBox *scope);
-bool MojoHAL_DeviceContext_getDLPackStream(MojoHALStreamBox **out_stream,
-                                           MojoHALContextBox *ctx);
-const char *MojoHAL_DeviceContext_allocateCompletionFlag(
-    MojoHALCompletionFlagBox **out_flag, MojoHALContextBox *ctx);
-bool MojoHAL_DeviceContext_supportsCompletionFlags(MojoHALContextBox *ctx);
-void MojoHAL_CompletionFlag_release(MojoHALCompletionFlagBox *flag);
-const char *MojoHAL_CompletionFlag_signal(MojoHALCompletionFlagBox *flag,
-                                          uint64_t value);
-const char *MojoHAL_CompletionFlag_load(MojoHALCompletionFlagBox *flag,
-                                        uint64_t *out_value);
-const char *MojoHAL_CompletionFlag_reset(MojoHALCompletionFlagBox *flag);
-const char *MojoHAL_DeviceStream_launchHostFunc(MojoHALStreamBox *stream,
-                                                void (*fn)(void *),
-                                                void *userData);
-const char *MojoHAL_DeviceStream_waitOnFlag(MojoHALStreamBox *stream,
-                                            MojoHALCompletionFlagBox *flag,
-                                            uint64_t value);
-}
 
 namespace M {
 namespace Driver {
@@ -229,12 +100,11 @@ Device::API mapAPI(StringRef api) {
     if (api == known)
       return known;
   // Plugins are few and loaded once, so the set stays small, and every call
-  // after a plugin's first device takes only the shared lock: `adoptMojoBox`
-  // calls this on the kernel-execution hot path. Both are leaked so that a
-  // driver call during static destruction still finds them alive, and so that
-  // a leaked `Device`'s `api_` never dangles. Each shared library that links
-  // this file gets its own copy, which is harmless: callers compare names by
-  // content, never by pointer.
+  // after a plugin's first device takes only the shared lock. Both are leaked
+  // so that a driver call during static destruction still finds them alive,
+  // and so that a leaked `Device`'s `api_` never dangles. Each shared library
+  // that links this file gets its own copy, which is harmless: callers compare
+  // names by content, never by pointer.
   static auto &mutex = *new std::shared_mutex;
   static auto &names = *new llvm::StringSet<>;
   {
@@ -281,15 +151,17 @@ ErrorOr<DeviceRef> Device::create(StringRef api, int id) {
           "Call setVirtualDeviceTargetArch() with target GPU architecture "
           "(e.g., 'sm_80', 'sm_90') before creating virtual devices.");
 
-    ErrorOr<std::unique_ptr<CompilationDevice>> compilationDevice =
-        CompilationDevice::create(virtualAPI, targetArch);
-    if (compilationDevice.isError())
-      return compilationDevice.takeError();
+    const StringRef resolvedAPI = canonicalDeviceAPI(virtualAPI);
+    if (hasMojoVendor(resolvedAPI)) {
+      ErrorOr<std::unique_ptr<CompilationDevice>> compilationDevice =
+          CompilationDevice::create(resolvedAPI, targetArch);
+      if (compilationDevice.isError())
+        return compilationDevice.takeError();
+    }
 
-    const StringRef resolvedAPI = (*compilationDevice)->api();
-    return DeviceRef::take(new Device(
-        std::move(*compilationDevice), mapAPI(resolvedAPI),
-        std::string(resolvedAPI), id, "VirtualGPU-" + std::to_string(id)));
+    return DeviceRef::take(new Device(std::move(targetArch),
+                                      mapAPI(resolvedAPI), id,
+                                      "VirtualGPU-" + std::to_string(id)));
   }
 
   // Each Device owns its own boxed Mojo HAL DeviceContext.
@@ -315,31 +187,33 @@ ErrorOr<DeviceRef> Device::create(StringRef api, int id) {
   std::string apiStr = apiName;
   MojoHAL_strfree(apiName);
   return DeviceRef::take(new Device(
-      ctx, mapAPI(apiStr), apiStr,
-      static_cast<int>(MojoHAL_DeviceContext_id(ctx)), std::move(nameStr)));
+      ctx, mapAPI(apiStr), static_cast<int>(MojoHAL_DeviceContext_id(ctx)),
+      std::move(nameStr)));
 }
 
 ErrorOr<DeviceContextRef> Device::createContext() {
   if (isVirtual())
     return DeviceContextRef::take(
         new DeviceContext(/*mojoCtx=*/nullptr, DeviceRef::copy(this)));
+  bool hasLimit = false;
+  int64_t limit = 0;
+  if (const char *err = MojoHAL_DeviceContext_maxContextsPerDevice(
+          &hasLimit, &limit, mojoCtx_))
+    return takeError(err);
   MojoHALContextBox *ctx = nullptr;
-  if (const char *err =
-          MojoHAL_DeviceContext_create(&ctx, apiStr_.c_str(), id_)) {
-    // Metadata-only Devices (see adoptMojoBox) have no context to fall back
-    // on.
-    if (!mojoCtx_)
-      return takeError(err);
-    // Some plugins allow one context per device, and this Device already
-    // holds it, so share that one (and its stream) instead.
-    MojoHAL_strfree(err);
+  if (hasLimit && limit == 1) {
+    // This Device holds the device's only context, so share it (and its
+    // stream).
     MojoHAL_DeviceContext_copy(&ctx, mojoCtx_);
+  } else if (const char *err = MojoHAL_DeviceContext_create(
+                 &ctx, std::string(api_).c_str(), id_)) {
+    return takeError(err);
   }
   return DeviceContextRef::take(new DeviceContext(ctx, DeviceRef::copy(this)));
 }
 
 Device::~Device() {
-  // Metadata-only Devices (see adoptMojoBox) own no context.
+  // A virtual Device owns no context.
   if (mojoCtx_)
     MojoHAL_DeviceContext_release(mojoCtx_);
 }
@@ -393,7 +267,7 @@ const std::string &Device::getAcceleratorArchOrEmpty() {
 
 ErrorOr<const char *> Device::getArchName() const {
   if (isVirtual())
-    return compilationDevice_->getArchName();
+    return virtualArch_->c_str();
   if (archName_.empty()) {
     char *name = nullptr;
     if (const char *err = MojoHAL_DeviceContext_getArchName(&name, mojoCtx_))
@@ -442,6 +316,53 @@ ErrorOr<int> Device::getAttribute(Attribute attr) const {
   return static_cast<int>(value);
 }
 
+ErrorOr<std::string> Device::getPciBusId() const {
+  if (isVirtual())
+    return virtualDeviceError("getPciBusId");
+  if (api_ != cudaAPI && api_ != hipAPI)
+    return Error(llvm::Twine("PCI bus address not available for ") + api_ +
+                 " devices");
+
+  // CUDA codes kept out of `Device::Attribute`, which mirrors the legacy enum.
+  constexpr int32_t kPciDomainId = 50;
+  constexpr int32_t kPciBusId = 33;
+  constexpr int32_t kPciDeviceId = 34;
+  int32_t domain = 0;
+  int32_t bus = 0;
+  int32_t slot = 0;
+  for (auto [code, out] :
+       {std::pair{kPciDomainId, &domain}, std::pair{kPciBusId, &bus},
+        std::pair{kPciDeviceId, &slot}})
+    if (const char *err =
+            MojoHAL_DeviceContext_getAttribute(out, mojoCtx_, code))
+      return takeError(err);
+
+  // Callers compare the string exactly, so keep each legacy backend's form.
+  char busId[32];
+  if (api_ == cudaAPI)
+    snprintf(busId, sizeof(busId), "%08X:%02X:%02X.0",
+             static_cast<unsigned>(domain), static_cast<unsigned>(bus),
+             static_cast<unsigned>(slot));
+  else
+    snprintf(busId, sizeof(busId), "%04x:%02x:%02x.0",
+             static_cast<unsigned>(domain), static_cast<unsigned>(bus),
+             static_cast<unsigned>(slot));
+  return std::string(busId);
+}
+
+ErrorOr<std::optional<std::array<uint8_t, 16>>> Device::getUuid() const {
+  if (isVirtual())
+    return std::optional<std::array<uint8_t, 16>>();
+  bool hasUuid = false;
+  std::array<uint8_t, 16> uuid{};
+  if (const char *err =
+          MojoHAL_DeviceContext_uuid(&hasUuid, uuid.data(), mojoCtx_))
+    return takeError(err);
+  if (!hasUuid)
+    return std::optional<std::array<uint8_t, 16>>();
+  return std::optional<std::array<uint8_t, 16>>(uuid);
+}
+
 ErrorOr<Device::AllocationRange> Device::allocationRange(void *) const {
   return Error("allocation range queries are not supported on this device");
 }
@@ -479,6 +400,34 @@ ErrorOrSuccess Device::enablePeerAccess(const Device &peer) {
 
 // ===-- DeviceBuffer ----------------------------------------------------=== //
 
+namespace {
+// The last event handler holding this unregisters the range.
+struct DeferredUnregister {
+  DeferredUnregister(MojoHALBufferBox *box, DeviceContextRef context)
+      : box(box), context(std::move(context)) {}
+  ~DeferredUnregister() {
+    if (const char *err = MojoHAL_HostRegisterBuffer_release(box)) {
+      llvm::errs() << "warning: failed to unregister host memory: " << err
+                   << "\n";
+      MojoHAL_strfree(err);
+    }
+  }
+
+  MojoHALBufferBox *box;
+  // Keeps the context and its handler queue alive until queued copies finish.
+  DeviceContextRef context;
+};
+
+// With no handler to hold the unregister, drain now so it cannot pass the work.
+void holdUntilDone(DeviceContext &ctx,
+                   const std::shared_ptr<DeferredUnregister> &unregister) {
+  if (!ctx.enqueueEventHandler([unregister]() {}).isError())
+    return;
+  if (ErrorOrSuccess synced = ctx.synchronize(); synced.isError())
+    llvm::errs() << "warning: " << synced.getError() << "\n";
+}
+} // namespace
+
 DeviceBuffer::~DeviceBuffer() {
   // Relinquish first: the custom destructor can drop the memory's real owner
   // (e.g. a graph arena), after which the plugin handle refers to freed memory.
@@ -501,6 +450,11 @@ DeviceBuffer::~DeviceBuffer() {
     MojoHALBufferBox *owner = nullptr;
     if (const char *err = MojoHAL_DeviceContext_createBufferOwning(
             &owner, context_->mojoCtx_, ptr_, byteSize_, /*owning=*/true)) {
+      // The plugin has no entry point that frees memory it refuses to wrap
+      // as owning, so the memory leaks.
+      llvm::errs() << "warning: leaking a DeviceBuffer the driver plugin "
+                      "would not free: "
+                   << err << "\n";
       MojoHAL_strfree(err);
       return;
     }
@@ -517,6 +471,16 @@ DeviceBuffer::~DeviceBuffer() {
   case BoxKind::Mmap:
     MojoHAL_MmapBuffer_release(mojoBox_);
     return;
+  case BoxKind::HostRegister: {
+    auto unregister =
+        std::make_shared<DeferredUnregister>(mojoBox_, context_.copy());
+    // Refcount is zero; the lock only publishes `recordUsedOnContext` writes.
+    std::lock_guard<std::mutex> lock(usedContextsMu_);
+    holdUntilDone(*context_, unregister);
+    for (const DeviceContextRef &used : usedContexts_)
+      holdUntilDone(*used, unregister);
+    return;
+  }
   }
 }
 
@@ -537,15 +501,20 @@ ErrorOr<DeviceBufferRef> DeviceBuffer::createSubBuffer(size_t byteOffset,
     return takeError(err);
   // Sub-buffer boxes are plain Mojo DeviceBuffer views regardless of what
   // backs the parent; `parent_` keeps the parent box (and any mapping) alive.
-  return DeviceBufferRef::take(
-      new DeviceBuffer(buf, ptr, byteSize, isHost_, BoxKind::Device,
-                       context_.copy(), DeviceBufferRef::copy(this)));
+  auto *view = new DeviceBuffer(buf, ptr, byteSize, isHost_, BoxKind::Device,
+                                context_.copy(), DeviceBufferRef::copy(this));
+  if (hostPtr_)
+    view->hostPtr_ = static_cast<char *>(hostPtr_) + byteOffset;
+  return DeviceBufferRef::take(view);
 }
 
 void *DeviceBuffer::releasePtr() {
-  if (const char *err = MojoHAL_DeviceBuffer_relinquishOwnership(mojoBox_))
-    MojoHAL_strfree(err); // Cannot fail in practice (plugin-side flag flip);
-                          // the legacy signature is non-failing.
+  // The buffer still owns the memory after a refusal, so handing out the
+  // pointer would free it twice.
+  if (const char *err = MojoHAL_DeviceBuffer_relinquishOwnership(mojoBox_)) {
+    MojoHAL_strfree(err);
+    return nullptr;
+  }
   freeOnDestroy_ = false;
   auto tmp = ptr_;
   ptr_ = nullptr;
@@ -587,6 +556,21 @@ ErrorOrSuccess DeviceBuffer::synchronize(void *external_stream) {
   // producer's context.
   (void)external_stream;
   return context().synchronize();
+}
+
+void DeviceBuffer::recordUsedOnContext(DeviceContext &ctx) {
+  if (DeviceBuffer *parent = parent_.getPointer()) {
+    parent->recordUsedOnContext(ctx);
+    return;
+  }
+  // The destructor always orders against the owning context.
+  if (kind_ != BoxKind::HostRegister || &ctx == context_.getPointer())
+    return;
+  std::lock_guard<std::mutex> lock(usedContextsMu_);
+  for (const DeviceContextRef &existing : usedContexts_)
+    if (existing.getPointer() == &ctx)
+      return;
+  usedContexts_.push_back(DeviceContextRef::copy(&ctx));
 }
 
 void DeviceBuffer::setContext(DeviceContext &ctx) {
@@ -643,39 +627,6 @@ ErrorOr<DeviceContextRef> DeviceContext::getOrCreate(StringRef api, int id) {
   }
   contextMap.insert({requestedKey, iter->second});
   return DeviceContextRef::copy(iter->second);
-}
-
-ErrorOr<DeviceContextRef> DeviceContext::adoptMojoBox(void *mojoBox) {
-  auto *box = static_cast<MojoHALContextBox *>(mojoBox);
-  // The box is an owned copy of a Mojo DeviceContext (from the Mojo
-  // `mojoHandle()` exchange); this is on the kernel-execution hot path. Build a
-  // METADATA-ONLY Device by cheaply querying the existing box (api/id/name) —
-  // do NOT call Device::create, which reloads the plugin (dlopen/dlsym) and
-  // crashes when run mid-execution. The Device carries no box of its own
-  // (mojoCtx_ == null) and is used only for cached `device().api()`/`id()`
-  // (e.g. the copyTo direction dispatch); box-backed device queries are not
-  // reachable on this path. The new DeviceContext takes ownership of the box
-  // and releases it when its refcount drops to zero.
-  char *apiName = nullptr;
-  if (const char *err = MojoHAL_DeviceContext_getApi(&apiName, box)) {
-    MojoHAL_DeviceContext_release(box);
-    return takeError(err);
-  }
-  std::string apiStr = apiName;
-  MojoHAL_strfree(apiName);
-
-  char *name = nullptr;
-  if (const char *err = MojoHAL_DeviceContext_getName(&name, box)) {
-    MojoHAL_DeviceContext_release(box);
-    return takeError(err);
-  }
-  std::string nameStr = name;
-  MojoHAL_strfree(name);
-
-  DeviceRef device = DeviceRef::take(new Device(
-      /*mojoCtx=*/nullptr, mapAPI(apiStr), apiStr,
-      static_cast<int>(MojoHAL_DeviceContext_id(box)), std::move(nameStr)));
-  return DeviceContextRef::take(new DeviceContext(box, std::move(device)));
 }
 
 DeviceContext::DeviceContext(MojoHALContextBox *mojoCtx, DeviceRef device)
@@ -736,6 +687,12 @@ DeviceBufferRef DeviceContext::createBufferOwning(void *ptr, size_t byteSize,
                                                   bool owning) {
   if (device_->isVirtual())
     return DeviceBufferRef();
+  // A wrap of no memory is an empty device buffer, whose pointer is not null,
+  // as a kernel launch requires of a buffer argument.
+  if (ptr == nullptr && byteSize == 0) {
+    ErrorOr<DeviceBufferRef> empty = enqueueCreateBuffer(0);
+    return empty.isError() ? DeviceBufferRef() : empty.takeValue();
+  }
   // A plugin-owning wrap is only valid at the base of the plugin's own
   // allocation, but callers pass `owning` for interior or foreign pointers and
   // then set a destructor (graph outputs, external buffers). Wrap non-owning
@@ -774,6 +731,69 @@ DeviceContext::createHostBufferOwning(void *ptr, size_t byteSize, bool owning) {
 }
 
 ErrorOr<DeviceBufferRef>
+DeviceContext::wrapHostMemory(void *ptr, size_t byteSize,
+                              HostRegisterFlags flags) {
+  if (ptr == nullptr)
+    return Error("wrapHostMemory: pointer is null");
+  if (byteSize == 0)
+    return Error("wrapHostMemory: byteSize is zero");
+  const auto bits = static_cast<uint32_t>(flags);
+  if (bits & ~static_cast<uint32_t>(HostRegisterFlags::IoMemory))
+    return Error("wrapHostMemory: unsupported host registration flags");
+  uint32_t halFlags = M_DRIVER_HOST_REGISTER_FLAG_NONE;
+  if (bits & static_cast<uint32_t>(HostRegisterFlags::IoMemory))
+    halFlags |= M_DRIVER_HOST_REGISTER_FLAG_IO_MEMORY;
+  if (device_->isVirtual())
+    return virtualDeviceError("host memory registration");
+  MojoHALBufferBox *buf = nullptr;
+  void *devPtr = nullptr;
+  if (const char *err = MojoHAL_DeviceContext_wrapHostMemory(
+          &buf, &devPtr, mojoCtx_, ptr, byteSize, halFlags))
+    return takeError(err);
+  // Copies key their direction off `isHost`, so it stays true.
+  auto *wrapped = new DeviceBuffer(buf, devPtr, byteSize, /*isHost=*/true,
+                                   DeviceBuffer::BoxKind::HostRegister,
+                                   DeviceContextRef::copy(this));
+  wrapped->hostPtr_ = ptr;
+  return DeviceBufferRef::take(wrapped);
+}
+
+ErrorOr<std::optional<size_t>>
+DeviceContext::bytesToAllocationEnd(const DeviceBuffer &buffer, size_t offset) {
+  // A CPU context is boxed as the accelerator's Mojo context, so never ask the
+  // plugin on its behalf.
+  if (device_->isVirtual() || device_->api() == Device::cpuAPI)
+    return std::nullopt;
+  if (offset >= buffer.byteSize())
+    return Error("bytesToAllocationEnd: the offset is past the buffer's end");
+  // Only a device box holds a plugin allocation the query can name.
+  if (buffer.isHost() || buffer.kind_ != DeviceBuffer::BoxKind::Device)
+    return Error("bytesToAllocationEnd: the buffer must be device memory");
+  uint64_t bytes = 0;
+  if (const char *err = MojoHAL_DeviceContext_bytesToAllocationEnd(
+          &bytes, mojoCtx_, buffer.mojoBox_, offset))
+    return takeError(err);
+  if (bytes == 0)
+    return std::nullopt;
+  return static_cast<size_t>(bytes);
+}
+
+ErrorOr<std::optional<int>>
+DeviceContext::exportDmaBuf(const DeviceBuffer &buffer) {
+  if (device_->isVirtual())
+    return std::nullopt;
+  // Only a device box holds a plugin allocation the export can name.
+  if (buffer.isHost() || buffer.kind_ != DeviceBuffer::BoxKind::Device)
+    return Error("exportDmaBuf: the buffer must be device memory");
+  int32_t fd = -1;
+  if (const char *err = MojoHAL_DeviceBuffer_exportDmaBuf(&fd, buffer.mojoBox_))
+    return takeError(err);
+  if (fd < 0)
+    return std::nullopt;
+  return fd;
+}
+
+ErrorOr<DeviceBufferRef>
 DeviceContext::memmapFile(const std::filesystem::path &filename) {
   if (device_->isVirtual())
     return virtualDeviceError("memory mapping");
@@ -783,7 +803,9 @@ DeviceContext::memmapFile(const std::filesystem::path &filename) {
   if (const char *err = MojoHAL_DeviceContext_memmapFile(
           &buf, &ptr, &size, mojoCtx_, filename.c_str()))
     return takeError(err);
-  return DeviceBufferRef::take(new DeviceBuffer(buf, ptr, size, /*isHost=*/true,
+  // Like the legacy implementation, a mapping is not pinned (isHost=false).
+  return DeviceBufferRef::take(new DeviceBuffer(buf, ptr, size,
+                                                /*isHost=*/false,
                                                 DeviceBuffer::BoxKind::Mmap,
                                                 DeviceContextRef::copy(this)));
 }
@@ -805,7 +827,8 @@ ErrorOrSuccess DeviceContext::enqueueCopyDeviceToDevice(DeviceBuffer &dst,
                                                         size_t srcByteOffset,
                                                         size_t srcByteSize,
                                                         bool crossStreamSync) {
-  if (srcByteOffset + srcByteSize > src.byteSize())
+  if (srcByteOffset > src.byteSize() ||
+      srcByteSize > src.byteSize() - srcByteOffset)
     return Error("not enough data in src");
   if (srcByteSize != dst.byteSize())
     return Error("size mismatch with dst");
@@ -824,8 +847,12 @@ ErrorOrSuccess DeviceContext::enqueueCopyDeviceToDevice(DeviceBuffer &dst,
       if (sync.isError())
         return sync;
     }
+    // The copy runs on dst's stream; src must stay registered until it drains.
+    src.recordUsedOnContext(dstCtx);
+    const uint8_t *srcHost =
+        static_cast<const uint8_t *>(src.hostSidePtr()) + srcByteOffset;
     auto copy = [&] {
-      return dstCtx.enqueueCopyToDevice(dst.ptr_, srcAt, srcByteSize);
+      return dstCtx.enqueueCopyToDevice(dst.ptr_, srcHost, srcByteSize);
     };
     if (dstApi == Device::cpuAPI)
       return enqueueOnCpuKeepingAlive(dstCtx, {&src, &dst}, copy);
@@ -837,7 +864,8 @@ ErrorOrSuccess DeviceContext::enqueueCopyDeviceToDevice(DeviceBuffer &dst,
       if (sync.isError())
         return sync;
     }
-    return srcCtx.enqueueCopyFromDevice(dst.ptr_, srcAt, srcByteSize);
+    dst.recordUsedOnContext(srcCtx);
+    return srcCtx.enqueueCopyFromDevice(dst.hostSidePtr(), srcAt, srcByteSize);
   }
   if (srcApi != dstApi)
     return Error(llvm::Twine("device API mismatch copying from \"") + srcApi +
@@ -856,8 +884,10 @@ ErrorOrSuccess DeviceContext::enqueueCopyDeviceToDevice(DeviceBuffer &dst,
     if (wait.isError())
       return wait;
   }
-  if (const char *err = MojoHAL_DeviceContext_enqueueCopy(mojoCtx_, dst.ptr_,
-                                                          srcAt, srcByteSize))
+  // The buffers, not their addresses: a source on another device needs its
+  // own context for the plugin's peer copy.
+  if (const char *err = MojoHAL_DeviceContext_enqueueCopyDeviceToDevice(
+          mojoCtx_, dst.mojoBox_, src.mojoBox_, srcByteOffset, srcByteSize))
     return takeError(err);
   if (!needsSync)
     return {};
@@ -1127,6 +1157,27 @@ ErrorOr<DeviceStreamRef> DeviceContext::stream() const {
   return DeviceStreamRef::take(new DeviceStream(stream, device_.copy()));
 }
 
+ErrorOrSuccess DeviceContext::streamPriorityRange(int *leastPriority,
+                                                  int *greatestPriority) const {
+  if (device_->isVirtual()) {
+    if (leastPriority)
+      *leastPriority = 0;
+    if (greatestPriority)
+      *greatestPriority = 0;
+    return success();
+  }
+  int32_t least = 0;
+  int32_t greatest = 0;
+  if (const char *err = MojoHAL_DeviceContext_streamPriorityRange(
+          &least, &greatest, mojoCtx_))
+    return takeError(err);
+  if (leastPriority)
+    *leastPriority = static_cast<int>(least);
+  if (greatestPriority)
+    *greatestPriority = static_cast<int>(greatest);
+  return success();
+}
+
 ErrorOr<DeviceStreamRef> DeviceContext::createStream(int priority) {
   if (device_->isVirtual()) {
     DeviceStreamRef ref = DeviceStreamRef::take(
@@ -1193,7 +1244,12 @@ ErrorOr<DeviceContextRef> DeviceContext::selectStream(unsigned streamId) {
 }
 
 bool DeviceContext::operator==(const DeviceContext &other) const {
-  return this == &other;
+  if (this == &other)
+    return true;
+  // A virtual context has no stream to share.
+  if (!mojoCtx_ || !other.mojoCtx_)
+    return false;
+  return MojoHAL_DeviceContext_sameStream(mojoCtx_, other.mojoCtx_);
 }
 
 ErrorOr<DeviceEventRef> DeviceContext::enqueueEvent() {
@@ -1258,10 +1314,10 @@ ErrorOrSuccess DeviceContext::bindToCurrentThread() const {
 std::optional<intptr_t> DeviceContext::getDLPackStream() const {
   if (device_->isVirtual())
     return std::nullopt;
-  MojoHALStreamBox *stream = nullptr;
+  intptr_t stream = 0;
   if (!MojoHAL_DeviceContext_getDLPackStream(&stream, mojoCtx_))
     return std::nullopt;
-  return reinterpret_cast<intptr_t>(stream);
+  return stream;
 }
 
 Error DeviceContext::formatError(const char *file, int line, const char *func,

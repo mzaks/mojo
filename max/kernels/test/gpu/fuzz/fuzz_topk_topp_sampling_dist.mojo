@@ -63,6 +63,7 @@ from std.sys.defines import get_defined_int
 
 from max.gpu.host import DeviceContext
 from std.utils.numerics import isfinite, isnan
+from algorithm.bisect import bisect_left
 from layout import TileTensor, row_major
 from nn.sampling import topk_topp_sampling_from_prob
 
@@ -76,10 +77,9 @@ from _fuzz import (
     value_dist_name,
 )
 
-# Speculative decoding exercises this kernel at BOTH precisions: float32
-# under `draft_proposal: argmax` and bfloat16 under `draft_proposal:
-# sampled`, which switches `sampling_logits_dtype` for the whole sampling
-# path. The dtype specializes the kernel, so it is a build-time axis.
+# Models hand this kernel logits at BOTH precisions: bfloat16 from a
+# bfloat16 head, float32 from a head that runs float32 math after its
+# matmul. The dtype specializes the kernel, so it is a build-time axis.
 comptime in_bf16 = get_defined_int["ttsd_bf16", 0]() == 1
 comptime in_type = DType.bfloat16 if in_bf16 else DType.float32
 comptime out_idx_type = DType.int64
@@ -183,14 +183,10 @@ def _above(
     `sorted_e` is descending and `prefix[i]` holds the mass of its first
     `i + 1` entries, so both come from one binary search.
     """
-    var lo = 0
-    var hi = len(sorted_e)
-    while lo < hi:
-        var mid = (lo + hi) // 2
-        if sorted_e[mid] > threshold:
-            lo = mid + 1
-        else:
-            hi = mid
+    var lo = bisect_left(
+        len(sorted_e),
+        lambda i {sorted_e, threshold}: (sorted_e[i] > threshold),
+    )
     return Tuple[Int, Float64](lo, prefix[lo - 1] if lo > 0 else 0.0)
 
 
@@ -264,7 +260,7 @@ def _check_row(
         acc += sorted_e[i]
         prefix.append(acc)
 
-    var min_kept = Float64.MAX_FINITE
+    var min_kept = Float64.max_finite
     var max_zeroed = Float64(-1)
     var kept_mass = Float64(0)
     var n_kept = 0

@@ -13,10 +13,10 @@
 
 """Vendor-backed matrix multiplication dispatch for TileTensor operands."""
 
-from std.sys import simd_width_of, size_of
+from std.sys import get_defined_bool, simd_width_of, size_of
 
 from max.algorithm import elementwise
-from max.gpu.host import DeviceContext, get_gpu_target
+from max.gpu.host import DeviceContext, default_accelerator
 from max.gpu.host.info import B200
 from layout import Coord, TileTensor, row_major
 
@@ -27,16 +27,29 @@ from ...utils import (
 )
 from .blas import matmul as vendor_matmul
 
+comptime _VENDOR_BLAS_ZERO_OUTPUT = get_defined_bool[
+    "VENDOR_BLAS_ZERO_OUTPUT", False
+]()
+"""Whether to zero the vendor matmul's output before the epilogue reads it.
+
+The initcheck lane sets this: compute-sanitizer does not instrument cuBLAS's
+Blackwell GEMM kernels, so their writes leave no shadow and the epilogue
+reports every output byte as uninitialized. Zeroing the output starts the
+shadow initialized, so the lane still gates on the reads MAX performs. Other
+builds skip it, since it costs the output in traffic. Precedent:
+`VENDOR_BLAS_ZERO_WORKSPACE` in `linalg/matmul/vendor/blas.mojo`."""
+
 
 def _epilogue_simd_size[c_type: DType]() -> Int:
     # We hardcode simd width to 16B for Nvidia GPUs but >= sm_100
     # arch support 32B load/store to global memory, see KERN-2037.
     comptime use_32b_simd = (
         DeviceContext[].target.is_nvidia_gpu()
-        and DeviceContext[].default_device_info.compute >= B200.compute
+        and DeviceContext[].default_device_info.compute
+        >= B200.gpu_info().compute
     )
     return 32 // size_of[c_type]() if use_32b_simd else (
-        simd_width_of[c_type, target=get_gpu_target()]()
+        simd_width_of[c_type, target=default_accelerator()]()
     )
 
 
@@ -119,6 +132,8 @@ def matmul[
     comptime simd_size = _epilogue_simd_size[c_type]()
 
     var scratch = ctx.enqueue_create_buffer[c_type](c.num_elements())
+    comptime if _VENDOR_BLAS_ZERO_OUTPUT:
+        ctx.enqueue_memset(scratch, Scalar[c_type](0))
     var c_tt = TileTensor(scratch, row_major(c.layout.shape_coord()))
 
     def epilogue_wrapper[

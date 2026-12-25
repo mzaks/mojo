@@ -19,7 +19,6 @@ in a single GPU kernel to eliminate intermediate tensor round-trips.
 """
 
 from max.algorithm.functional import elementwise
-from std.collections import OptionalReg
 from max.gpu.host import DeviceContext
 from max.gpu.host.info import is_cpu, is_gpu
 from std.math import gcd
@@ -45,14 +44,6 @@ from nn.rope import get_safetensors_idx
 # ===-----------------------------------------------------------------------===#
 
 
-# HACK: `k_cache` and `v_cache` are the key/value halves (kv_idx 0 vs 1) of the
-# same `blocks` buffer, so they share the collection's mutable `blocks_origin`
-# (and `scales_origin`). They are only ever stored to at disjoint offsets, but
-# the exclusivity checker cannot prove that and rejects capturing both as
-# separately-writable values in the store closure. Disabling the nested-origin
-# exclusivity check is a stopgap workaround; the proper fix is to give the k/v
-# views provably-disjoint origins instead of sharing the collection's.
-@__unsafe_nested_origins_read_only
 @inline(.always)
 def _rope_split_store_ragged_impl[
     dtype: DType,
@@ -68,7 +59,7 @@ def _rope_split_store_ragged_impl[
     input_row_offsets: TileTensor[mut=False, .uint32, ...],
     freqs_cis: TileTensor[mut=False, freq_dtype, ...],
     k_cache: cache_t,
-    v_cache: OptionalReg[cache_t],
+    v_cache: Optional[cache_t],
     q_output: TileTensor[mut=True, q_out_dtype, ...],
     get_freq_pos: FuncType,
     context: DeviceContext,
@@ -305,8 +296,8 @@ def _rope_split_store_ragged_impl[
                 UInt(v_col),
                 UInt(kv_params.head_size),
             )
-            var cl = v_cache.value().cache_length(bi)
-            v_cache.value().store(
+            var cl = v_cache.unsafe_value().cache_length(bi)
+            v_cache.unsafe_value().store(
                 bi,
                 Int(hi),
                 ti + cl,
@@ -334,11 +325,6 @@ def _rope_split_store_ragged_impl[
 # ===-----------------------------------------------------------------------===#
 
 
-# HACK: forwards the `k_cache`/`v_cache` pair (disjoint k/v halves of one
-# `blocks` buffer that share the collection's mutable origins) on to the store
-# impl, so it inherits the same false-positive aliasing rejection. See
-# `_rope_split_store_ragged_impl` for the full rationale. Stopgap workaround.
-@__unsafe_nested_origins_read_only
 @inline(.always)
 def _rope_split_store_ragged[
     dtype: DType,
@@ -353,7 +339,7 @@ def _rope_split_store_ragged[
     input_row_offsets: TileTensor[mut=False, .uint32, ...],
     freqs_cis: TileTensor[mut=False, freq_dtype, ...],
     k_cache: cache_t,
-    v_cache: OptionalReg[cache_t],
+    v_cache: Optional[cache_t],
     q_output: TileTensor[mut=True, q_out_dtype, ...],
     context: DeviceContext,
 ) raises:
@@ -424,13 +410,26 @@ def rope_split_store_paged_ragged[
         ctx: DeviceContext for GPU.
     """
     var layer_idx_cast = Int(layer_idx)
-    var k_cache = kv_collection.get_key_cache(layer_idx_cast)
-    var v_cache: OptionalReg[type_of(k_cache)] = kv_collection.get_value_cache(
+    # FIXME: K/V are disjoint planes of one allocation, and Q output is a
+    # separate allocation, but origin tracking cannot express either fact.
+    var k_cache = kv_collection.get_key_cache(
         layer_idx_cast
-    )
+    ).unsafe_origin_cast()
+    var v_cache: Optional[type_of(k_cache)] = kv_collection.get_value_cache(
+        layer_idx_cast
+    ).unsafe_origin_cast()
+    var q_output_untracked = q_output.unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
 
     return _rope_split_store_ragged[interleaved=interleaved,](
-        qkv, input_row_offsets, freqs_cis, k_cache, v_cache, q_output, ctx
+        qkv,
+        input_row_offsets,
+        freqs_cis,
+        k_cache,
+        v_cache,
+        q_output_untracked,
+        ctx,
     )
 
 
@@ -439,11 +438,6 @@ def rope_split_store_paged_ragged[
 # ===-----------------------------------------------------------------------===#
 
 
-# HACK: forwards the `k_cache`/`v_cache` pair (disjoint k/v halves of one
-# `blocks` buffer that share the collection's mutable origins) on to the store
-# impl, so it inherits the same false-positive aliasing rejection. See
-# `_rope_split_store_ragged_impl` for the full rationale. Stopgap workaround.
-@__unsafe_nested_origins_read_only
 @inline(.always)
 def _rope_split_store_ragged_with_position_ids[
     dtype: DType,
@@ -453,19 +447,19 @@ def _rope_split_store_ragged_with_position_ids[
     //,
     *,
     interleaved: Bool = True,
-    mrope_types: TypeList[Trait=CoordLike, ...] = TypeList.of[
+    mrope_types: TypeList[Trait=CoordLike, ...] = TypeList.Of[
         Trait=CoordLike
     ](),
     mrope_section: Optional[Coord[*mrope_types]] = None,
     PositionIdsLayoutType: TensorLayout = RowMajorLayout[
-        *Coord[Int64, Int64].element_types
+        *Coord[Int64, Int64].Ts
     ],
 ](
     qkv: TileTensor[mut=False, dtype, ...],
     input_row_offsets: TileTensor[mut=False, .uint32, ...],
     freqs_cis: TileTensor[mut=False, freq_dtype, ...],
     k_cache: cache_t,
-    v_cache: OptionalReg[cache_t],
+    v_cache: Optional[cache_t],
     position_ids: TileTensor[mut=False, .uint32, PositionIdsLayoutType, ...],
     q_output: TileTensor[mut=True, q_out_dtype, ...],
     context: DeviceContext,
@@ -495,7 +489,7 @@ def _rope_split_store_ragged_with_position_ids[
     comptime head_size = kv_params.head_size
     comptime target_simd_width = simd_width_of[dtype, target=context.target]()
     comptime kernel_simd_width = gcd(target_simd_width, head_size)
-    comptime if case .Some(sections) = mrope_section:
+    comptime if case .some(sections) = mrope_section:
         comptime for i in range(len(sections)):
             comptime assert (
                 Int(sections[i]) % kernel_simd_width == 0
@@ -504,7 +498,7 @@ def _rope_split_store_ragged_with_position_ids[
     def get_freq_pos(
         dim_idx: Int, global_token_idx: Int, cache_pos: Int
     ) {var position_ids} -> Int:
-        comptime if case .Some(sections) = mrope_section:
+        comptime if case .some(sections) = mrope_section:
             var section_idx = 0
             comptime for i in range(len(sections)):
                 comptime val = Int(sections[i])
@@ -533,12 +527,12 @@ def rope_split_store_paged_ragged_with_position_ids[
     freq_dtype: DType,
     q_out_dtype: DType = dtype,
     interleaved: Bool = True,
-    mrope_types: TypeList[Trait=CoordLike, ...] = TypeList.of[
+    mrope_types: TypeList[Trait=CoordLike, ...] = TypeList.Of[
         Trait=CoordLike
     ](),
     mrope_section: Optional[Coord[*mrope_types]] = None,
     PositionIdsLayoutType: TensorLayout = RowMajorLayout[
-        *Coord[Int64, Int64].element_types
+        *Coord[Int64, Int64].Ts
     ],
 ](
     qkv: TileTensor[mut=False, dtype, ...],
@@ -583,10 +577,17 @@ def rope_split_store_paged_ragged_with_position_ids[
         ctx: DeviceContext for GPU.
     """
     var layer_idx_cast = Int(layer_idx)
-    var k_cache = kv_collection.get_key_cache(layer_idx_cast)
-    var v_cache: OptionalReg[type_of(k_cache)] = kv_collection.get_value_cache(
+    # FIXME: K/V are disjoint planes of one allocation, and Q output is a
+    # separate allocation, but origin tracking cannot express either fact.
+    var k_cache = kv_collection.get_key_cache(
         layer_idx_cast
-    )
+    ).unsafe_origin_cast()
+    var v_cache: Optional[type_of(k_cache)] = kv_collection.get_value_cache(
+        layer_idx_cast
+    ).unsafe_origin_cast()
+    var q_output_untracked = q_output.unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
 
     return _rope_split_store_ragged_with_position_ids[
         interleaved=interleaved,
@@ -600,6 +601,6 @@ def rope_split_store_paged_ragged_with_position_ids[
         k_cache,
         v_cache,
         position_ids,
-        q_output,
+        q_output_untracked,
         ctx,
     )

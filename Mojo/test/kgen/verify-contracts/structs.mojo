@@ -17,13 +17,13 @@ from std.memory import AddressSpace
 
 
 struct Ring(TrivialRegisterPassable):
-    var data: Pointer[Int, MutUntrackedOrigin]
+    var data: Pointer[Int, MutUnsafeUntrackedOrigin]
     var size: Int
     var at: Int
 
 
 struct Slots[size: Int](TrivialRegisterPassable):
-    comptime ptr_type = Pointer[Int, MutUntrackedOrigin]
+    comptime ptr_type = Pointer[Int, MutUnsafeUntrackedOrigin]
     comptime Storage = Array[Int, Self.size]
     var ptr: Self.ptr_type
 
@@ -49,7 +49,7 @@ struct Holder[size: Int]:
 
 
 struct Buffer:
-    var data: Pointer[Int, MutUntrackedOrigin]
+    var data: Pointer[Int, MutUnsafeUntrackedOrigin]
     var size: Int
     var other: Int
 
@@ -61,7 +61,9 @@ struct Buffer:
 
 
 def fill_shared(
-    dst: Pointer[Int, MutUntrackedOrigin, address_space=AddressSpace.SHARED]
+    dst: Pointer[
+        Int, MutUnsafeUntrackedOrigin, address_space=AddressSpace.shared
+    ]
 ):
     pass
 
@@ -106,7 +108,7 @@ def _below(x: Int, n: Int) -> Int requires 0 <= x < n:
 
 def _take[
     fill: Optional[Int] = None
-](p: Pointer[Int, MutUntrackedOrigin], n: Int)
+](p: Pointer[Int, MutUnsafeUntrackedOrigin], n: Int)
     requires p._extent() >= (0 if fill else n):
     pass
 
@@ -171,7 +173,7 @@ struct Filler[n: Int]:
         comptime for v in range(Self.n):
             self.offsets[v] = self.offsets[0] + 1
 
-    def ok_sum(self, p: Pointer[Int, MutUntrackedOrigin]) -> Int
+    def ok_sum(self, p: Pointer[Int, MutUnsafeUntrackedOrigin]) -> Int
         requires p._extent() >= 64 * Self.n and all(
             [0 <= self.offsets[v] < 64 * Self.n for v in range(Self.n)]
         ):
@@ -181,7 +183,7 @@ struct Filler[n: Int]:
             t += p.unsafe_offset(self.offsets[v])[]
         return t
 
-    def bad_sum(self, p: Pointer[Int, MutUntrackedOrigin]) -> Int
+    def bad_sum(self, p: Pointer[Int, MutUnsafeUntrackedOrigin]) -> Int
         requires p._extent() >= 64 * Self.n:
         var t = 0
         comptime for v in range(Self.n):
@@ -264,7 +266,9 @@ def ok_array_field[size: Int](h: Holder[size]) -> Int:
 
 def ok_shared_write(
     mut r: Ring,
-    dst: Pointer[Int, MutUntrackedOrigin, address_space=AddressSpace.SHARED],
+    dst: Pointer[
+        Int, MutUnsafeUntrackedOrigin, address_space=AddressSpace.shared
+    ],
     i: Int,
 ) -> Int
     requires 0 <= i < r.size and r.data._extent() >= r.size:
@@ -309,13 +313,13 @@ def ok_prepared(base: Int) -> Int requires 0 <= base < 64:
     return _below(f.offsets[3], 512) + _below(f.base, 64)
 
 
-def ok_filled(p: Pointer[Int, MutUntrackedOrigin]):
+def ok_filled(p: Pointer[Int, MutUnsafeUntrackedOrigin]):
     _take[fill=0](p, 5)  # a fill value: nothing is read
 
 
 def _take_unless[
     fill: Optional[Int] = None
-](p: Pointer[Int, MutUntrackedOrigin], n: Int, flag: Bool)
+](p: Pointer[Int, MutUnsafeUntrackedOrigin], n: Int, flag: Bool)
     requires p._extent() >= (0 if (fill and not flag) else n):
     pass
 
@@ -331,7 +335,7 @@ def ok_read_in_loop(base: Int, n: Int) -> Int requires 0 <= base < 64:
     return t
 
 
-def ok_fill_and_flag(p: Pointer[Int, MutUntrackedOrigin])
+def ok_fill_and_flag(p: Pointer[Int, MutUnsafeUntrackedOrigin])
     requires p._extent() >= 5:
     # `fill and not flag` without a fill value: false, so `p` is read.
     _take_unless[](p, 5, False)
@@ -406,7 +410,7 @@ def bad_unprepared(base: Int) -> Int requires 0 <= base < 64:
     return _below(f.offsets[3], 512)  # never stored
 
 
-def bad_unfilled(p: Pointer[Int, MutUntrackedOrigin]):
+def bad_unfilled(p: Pointer[Int, MutUnsafeUntrackedOrigin]):
     _take(p, 5)  # no fill value, and nothing about `p`
 
 
@@ -420,7 +424,7 @@ def bad_read_in_loop(base: Int, n: Int) -> Int requires 0 <= base < 64:
     return t
 
 
-def bad_fill_and_flag(p: Pointer[Int, MutUntrackedOrigin]):
+def bad_fill_and_flag(p: Pointer[Int, MutUnsafeUntrackedOrigin]):
     _take_unless[](p, 5, False)  # nothing about `p`
 
 

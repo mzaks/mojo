@@ -119,9 +119,42 @@ ErrorOrSuccess InterpreterState::MemoryBlob::setMarkedRegion(
   return success();
 }
 
+/// Return true if a mark vector sets any offset.
+static bool hasMarks(const std::optional<llvm::BitVector> &marks) {
+  return marks && marks->any();
+}
+
+/// Return true if two mark vectors set the same offsets, treating an absent
+/// vector as one with no marks.
+static bool haveSameMarks(const std::optional<llvm::BitVector> &lhs,
+                          const std::optional<llvm::BitVector> &rhs) {
+  if (!hasMarks(lhs) || !hasMarks(rhs))
+    return hasMarks(lhs) == hasMarks(rhs);
+  return *lhs == *rhs;
+}
+
 ErrorOr<InterpreterState::MemoryBlob &> InterpreterState::MemoryTable::addBlob(
     llvm::BumpPtrAllocator &allocator, size_t size, size_t align,
     unsigned addressSpace, MemoryHandleAttr hdl, bool resetRefCount) {
+  // A handle-backed blob is immutable, so a handle that is already in the
+  // table reuses its blob. The new blob has no pointer or symbol marks, so
+  // only an indexed blob without marks matches. Only indexed blobs are
+  // inspected: writing an aggregate to constant-global memory can re-enter
+  // here while its own blob is still owned and not indexed.
+  if (hdl) {
+    if (auto it = handleToIndices.find(hdl); it != handleToIndices.end()) {
+      for (size_t index : it->second) {
+        MemoryBlob &existing = blobs[index];
+        if (hasMarks(existing.pointerRegions) ||
+            hasMarks(existing.symbolRegions))
+          continue;
+        assert(existing.addressSpace == addressSpace &&
+               "constant-global handle mapped in two address spaces");
+        return existing;
+      }
+    }
+  }
+
   // Pick the base address of the new blob.
   int64_t baseAddr = minAddr;
   if (!blobs.empty()) {
@@ -136,13 +169,11 @@ ErrorOr<InterpreterState::MemoryBlob &> InterpreterState::MemoryTable::addBlob(
   if (LLVM_UNLIKELY(baseAddr + static_cast<int64_t>(size) >= maxAddr))
     return Error("interpreter is out of memory!");
 
-  // Create the blob with aligned memory. Index handle-backed blobs by their
-  // handle; if the same handle is added twice, the first blob keeps the
-  // mapping.
+  // Create the blob with aligned memory.
   blobs.emplace_back(allocator, baseAddr, size, align, addressSpace, hdl,
                      (resetRefCount ? 0 : 1));
   if (hdl)
-    handleToAddr.try_emplace(hdl, baseAddr);
+    handleToIndices[hdl].push_back(blobs.size() - 1);
   return blobs.back();
 }
 
@@ -214,7 +245,7 @@ ErrorOr<int64_t> InterpreterState::writeAttributeToConstantGlobalMemory(
   if (newBlob.isError())
     return newBlob.takeError();
   int64_t baseAddr = newBlob->baseAddr;
-  size_t blobIndex = table.blobs.size() - 1;
+  size_t blobIndex = table.getIndex(*newBlob);
 
   // Flatten the content of attr to the memory.
   // This has to happen before creating the MemoryHandleAttr so that
@@ -234,8 +265,28 @@ ErrorOr<int64_t> InterpreterState::writeAttributeToConstantGlobalMemory(
       attr.getContext(), align,
       ArrayRef<char>(reinterpret_cast<char *>(blob.getMemory()), size));
   blob.memory = hdl;
-  table.handleToAddr.try_emplace(hdl, baseAddr);
 
+  // Equal bytes can hold different types, so reuse a mapped constant only when
+  // its pointer and symbol marks match too.
+  SmallVector<size_t, 1> &indices = table.handleToIndices[hdl];
+  for (size_t index : indices) {
+    MemoryBlob &existing = table.blobs[index];
+    if (!haveSameMarks(existing.pointerRegions, blob.pointerRegions) ||
+        !haveSameMarks(existing.symbolRegions, blob.symbolRegions))
+      continue;
+
+    // Nothing refers to the new blob yet. Remove it, or mark it freed when
+    // writing the attribute mapped other blobs after it, so it is not
+    // externalized.
+    int64_t existingAddr = existing.baseAddr;
+    if (blobIndex == table.blobs.size() - 1)
+      table.blobs.pop_back();
+    else
+      blob.memory = nullptr;
+    return existingAddr;
+  }
+
+  indices.push_back(blobIndex);
   return baseAddr;
 }
 
@@ -266,14 +317,7 @@ ErrorOrSuccess InterpreterState::freeHeapMemory(int64_t addr) {
 }
 
 ErrorOr<int64_t> InterpreterState::mapConstGlobalMemory(MemoryHandleAttr hdl) {
-  // Look for an existing mapped blob for the handle. This must not inspect
-  // the blobs themselves: writing an aggregate to constant-global memory can
-  // re-enter here while its still-handle-less blob is in the table.
   MemoryTable &table = getTable(MemoryKind::ConstGlobal);
-  if (auto it = table.handleToAddr.find(hdl); it != table.handleToAddr.end())
-    return it->second;
-
-  // Otherwise, try to map it in.
   ErrorOr<MemoryBlob &> blob = table.addBlob(
       allocator, hdl.getSize(), hdl.getAlign(), /*addressSpace=*/0, hdl);
   if (blob.isError())
@@ -407,6 +451,87 @@ ErrorOrSuccess InterpreterState::copyMarkedRegions(int64_t srcAddr,
   return success();
 }
 
+ErrorOr<SmallVector<void *>> InterpreterState::memoryToExternalCall(
+    ArrayRef<int64_t> addrs,
+    function_ref<void *(size_t size, size_t align)> allocate) {
+  if (target.getDataLayout().getPointerSize() != sizeof(void *))
+    return Error("the target's pointer size differs from the compiler's");
+
+  // The real address of each blob, either the blob itself or a copy.
+  DenseMap<const MemoryBlob *, char *> copies;
+  SmallVector<const MemoryBlob *> worklist;
+  // The blob holding `addr`, queued to be exposed, and where `addr` is in it.
+  auto reach =
+      [&](int64_t addr) -> ErrorOr<std::pair<const MemoryBlob *, int64_t>> {
+    ErrorOr<std::pair<MemoryBlob &, int64_t>> mem = getMemory(addr, 0);
+    if (mem.isError())
+      return mem.takeError();
+    auto [blob, offset] = mem.takeValue();
+    if (copies.try_emplace(&blob, nullptr).second)
+      worklist.push_back(&blob);
+    return std::make_pair(&blob, offset);
+  };
+
+  SmallVector<std::pair<const MemoryBlob *, int64_t>> roots;
+  for (int64_t addr : addrs) {
+    ErrorOr<std::pair<const MemoryBlob *, int64_t>> root = reach(addr);
+    if (root.isError())
+      return root.takeError();
+    roots.push_back(*root);
+  }
+
+  // A copied blob still holds interpreter addresses, which mean nothing to
+  // the library function, so each pointer in it is patched to the real address
+  // of what it points at. That address is known only once the target blob is
+  // placed, so the patches wait until the worklist is empty.
+  struct Fixup {
+    char *at;
+    const MemoryBlob *blob;
+    int64_t offset;
+  };
+  SmallVector<Fixup> fixups;
+  while (!worklist.empty()) {
+    const MemoryBlob *blob = worklist.pop_back_val();
+    if (blob->symbolRegions && blob->symbolRegions->any())
+      return Error("an argument holds a function reference");
+    // Pointers in interpreter memory hold interpreter addresses, so only
+    // memory that holds no pointers can be passed in place. Memory backed by
+    // an attribute must not be written.
+    bool holdsPointers = blob->pointerRegions && blob->pointerRegions->any();
+    if (blob->isOwned() && !holdsPointers) {
+      copies[blob] = static_cast<char *>(blob->getOwned());
+      continue;
+    }
+    auto *copy = static_cast<char *>(allocate(blob->size, blob->align));
+    copies[blob] = copy;
+    std::memcpy(copy, blob->getMemory(), blob->size);
+    if (!holdsPointers)
+      continue;
+    for (unsigned offset : blob->pointerRegions->set_bits()) {
+      if (offset + sizeof(void *) > blob->size)
+        return Error("a pointer runs past the end of its blob");
+      uintptr_t addr;
+      std::memcpy(&addr, copy + offset, sizeof(addr));
+      if (!addr)
+        continue;
+      if (ErrorOr<std::pair<const MemoryBlob *, int64_t>> to =
+              reach(static_cast<int64_t>(addr));
+          !to.isError()) {
+        fixups.push_back({copy + offset, to->first, to->second});
+      }
+    }
+  }
+  for (const Fixup &fixup : fixups) {
+    char *to = copies.lookup(fixup.blob) + fixup.offset;
+    std::memcpy(fixup.at, &to, sizeof(to));
+  }
+
+  SmallVector<void *> realAddrs;
+  for (auto [blob, offset] : roots)
+    realAddrs.push_back(copies.lookup(blob) + offset);
+  return realAddrs;
+}
+
 ErrorOrSuccess InterpreterState::writeAttributeToMemory(int64_t addr,
                                                         TypedAttr value) {
   if (!target)
@@ -482,6 +607,75 @@ ErrorOr<TypedAttr> InterpreterState::readAttributeFromMemory(int64_t addr,
 
   return Error(mlir::debugString(type) +
                " does not implement MemoryableTypeInterface");
+}
+
+ErrorOr<SmallVector<TypedAttr>>
+InterpreterState::readMemoryFragments(int64_t addr, size_t size,
+                                      Type pointerType) {
+  auto memory = getMemory(addr, size);
+  if (memory.isError())
+    return memory.takeError();
+  auto [blob, start] = memory.takeValue();
+  auto *bytes = static_cast<const uint8_t *>(blob.getMemory()) + start;
+  auto byteType = IntegerType::get(ctx, 8);
+  size_t pointerSize = target.getDataLayout().getPointerSize();
+  SmallVector<TypedAttr> fragments;
+  for (size_t offset = 0; offset < size;) {
+    bool pointer =
+        blob.pointerRegions && (*blob.pointerRegions)[start + offset];
+    bool symbol = blob.symbolRegions && (*blob.symbolRegions)[start + offset];
+    if (!pointer && !symbol) {
+      fragments.push_back(IntegerAttr::get(byteType, bytes[offset++]));
+      continue;
+    }
+    if (pointerSize > size - offset)
+      return Error("union field ends inside an interpreted pointer or symbol");
+    APInt bits(pointerSize * CHAR_BIT, 0);
+    llvm::LoadIntFromMemory(bits, bytes + offset, pointerSize);
+    if (symbol) {
+      auto value = getSymbol(bits.getZExtValue());
+      if (value.isError())
+        return value.takeError();
+      fragments.push_back(*value);
+    } else {
+      fragments.push_back(PointerAttr::get(bits.getSExtValue(), pointerType));
+    }
+    offset += pointerSize;
+  }
+  return fragments;
+}
+
+ErrorOrSuccess
+InterpreterState::writeMemoryFragments(int64_t addr, size_t size,
+                                       ArrayRef<TypedAttr> fragments) {
+  size_t extent = 0;
+  SmallVector<int64_t> fragmentSizes;
+  for (TypedAttr fragment : fragments) {
+    auto fragmentSize =
+        DataLayoutInterface::getTypeStoreSize(target, fragment.getType());
+    if (!fragmentSize || *fragmentSize <= 0 ||
+        uint64_t(*fragmentSize) > size - extent)
+      return Error("union fragments exceed the field extent");
+    extent += *fragmentSize;
+    fragmentSizes.push_back(*fragmentSize);
+  }
+  if (extent != size)
+    return Error("union fragments do not fill the field extent");
+  if (!size)
+    return success();
+
+  // Clearing the whole field first permits byte fragments to replace an old
+  // pointer without triggering the partial-pointer-write guard.
+  auto writable = getWritableMemory(addr, size);
+  if (writable.isError())
+    return writable.takeError();
+  size_t offset = 0;
+  for (auto [fragment, fragmentSize] : llvm::zip(fragments, fragmentSizes)) {
+    if (ErrorOrSuccess err = writeAttributeToMemory(addr + offset, fragment))
+      return err.takeError();
+    offset += fragmentSize;
+  }
+  return success();
 }
 
 uint64_t InterpreterState::addSymbolToSymbolTable(TypedAttr symbol) {
@@ -681,12 +875,12 @@ InterpreterState::internalizeMemory(MutableArrayRef<Attribute> args) {
 
       // Initialize the memory.
       MemoryHandleAttr asmBlob = blob.getHandle();
-      map.blobs.emplace_back(&table, table.blobs.size());
       ErrorOr<MemoryBlob &> mem =
           table.addBlob(allocator, asmBlob.getSize(), asmBlob.getAlign(),
                         blob.getAddressSpace(), hdl, /*resetRefCount=*/true);
       if (mem.isError())
         return mem.takeError();
+      map.blobs.emplace_back(&table, table.getIndex(*mem));
       if (!hdl)
         memcpy(mem->getOwned(), asmBlob.getData(), asmBlob.getSize());
     }
@@ -738,6 +932,11 @@ InterpreterState::internalizeMemory(MutableArrayRef<Attribute> args) {
                        symbolMap[index.getZExtValue()]);
         llvm::StoreIntToMemory(newIndex, owned,
                                target.getDataLayout().getPointerSize());
+
+        // Mark the slot again, as for pointers above: a read that follows the
+        // marks rather than a type, such as an untagged union's, needs it.
+        (void)interned->setMarkedRegion(symbolRegion, -1, target,
+                                        RegionMark::Symbol);
       }
     }
     return interned.try_emplace(space, std::move(map)).first->second;

@@ -12,13 +12,22 @@
 # ===----------------------------------------------------------------------=== #
 """Tests for Dim algebra operations."""
 
+import pickle
 from collections.abc import Callable
 
 import numpy as np
 import pytest
 from max._core.dialects import builtin, kgen
 from max.dtype import DType
-from max.graph import AlgebraicDim, Dim, Graph, StaticDim, SymbolicDim, ops
+from max.graph import (
+    AlgebraicDim,
+    Dim,
+    Graph,
+    StaticDim,
+    SymbolicDim,
+    TensorType,
+    ops,
+)
 from max.graph.type import DeviceRef
 
 
@@ -76,6 +85,17 @@ class TestStaticDimAlgebraNoContext:
         result = Dim(10) // 3
         assert isinstance(result, StaticDim)
         assert int(result) == 3
+
+    def test_static_dim_rfloordiv_int(self) -> None:
+        """Ints can be floor divided by static dims outside Graph context."""
+        result = 12 // Dim(5)
+        assert isinstance(result, StaticDim)
+        assert int(result) == 2
+
+    def test_static_dim_rfloordiv_zero_division_raises(self) -> None:
+        """Reverse floor division by zero static dim raises ZeroDivisionError."""
+        with pytest.raises(ZeroDivisionError):
+            _ = 12 // Dim(0)
 
     def test_static_dim_neg(self) -> None:
         """Static dims can be negated outside Graph context."""
@@ -557,3 +577,17 @@ class TestDimTensorValueInterop:
             )
             result = tv // Dim(3)
             assert isinstance(result, type(tv))
+
+
+@pytest.mark.parametrize("dim", [StaticDim(7168), SymbolicDim("tokens")])
+def test_a_dim_round_trips_through_pickle(dim: Dim) -> None:
+    restored = pickle.loads(pickle.dumps(dim))
+    assert type(restored) is type(dim)
+    assert restored == dim
+
+
+def test_a_tensor_type_round_trips_through_pickle() -> None:
+    # A pipeline stage's config carries the types the stage before it hands
+    # on, and an export sends the config to a helper process.
+    hidden = TensorType(DType.bfloat16, ["tokens", 7168], DeviceRef.GPU())
+    assert pickle.loads(pickle.dumps(hidden)) == hidden

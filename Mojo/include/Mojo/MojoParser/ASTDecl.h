@@ -30,6 +30,8 @@
 namespace M::KGEN::LIT {
 class ConformanceASTDecl;
 class DocString;
+class IREmitter;
+class StructFieldASTDecl;
 class TypeScopeASTDecl;
 
 struct UnresolvedWildcardImport {
@@ -273,16 +275,16 @@ public:
   ///   evaluated statically (e.g., generic parameters)
   ///
   /// If concreteType is provided, its parameter bindings are used to evaluate
-  /// conditional trait conformances. If callerAssumptions is non-empty, those
-  /// where-clause assumptions are used to prove unfoldable constraints.
+  /// conditional trait conformances. The `callerAssumptions` set is used to
+  /// prove unfoldable constraints.
   TriBool doesNominalTypeConformTo(TraitType trait, ASTType concreteType,
-                                   ArrayRef<ConstraintAttr> callerAssumptions);
+                                   TypedAttr callerAssumptions);
 
   /// Same, additionally collecting the problematic constraints so a diagnosing
   /// caller can name them.
-  ConstraintResult doesNominalTypeConformToWithDetails(
-      TraitType trait, ASTType concreteType,
-      ArrayRef<ConstraintAttr> callerAssumptions);
+  ConstraintResult
+  doesNominalTypeConformToWithDetails(TraitType trait, ASTType concreteType,
+                                      TypedAttr callerAssumptions);
 
   /// Find all extensions in this scope that target a specific struct.
   /// If filterTrait is provided, only returns extensions that implement that
@@ -387,14 +389,9 @@ public:
   void setExplicitParamScope() { isExplicitParamScope = true; }
   bool getIsExplicitParamScope() const { return isExplicitParamScope; }
 
-  /// Get the set of assumptions for this decl and all its parent decls.
-  void getKnownAssumptionsIncludingParents(
-      SmallVectorImpl<ConstraintAttr> &assumptions) const;
-
-  /// If scope is non-null, returns its assumptions (including parents);
-  /// otherwise returns an empty vector.
-  static llvm::SmallVector<ConstraintAttr>
-  getAssumptionsFromScope(const ASTDecl *scope);
+  /// Returns the assumption set (see `LIT::buildAssumptions`) of this decl and
+  /// all its parent decls.
+  TypedAttr getScopeAssumptions() const;
 
   /// Insert a set of assumptions into this decl.
   void insertKnownAssumptions(ArrayRef<ConstraintAttr> assumptions);
@@ -539,10 +536,9 @@ private:
   /// @__doc_inline.
   std::unique_ptr<llvm::DenseSet<mlir::StringAttr>> docInlineNames;
 
-  /// This is the set of constraints that can be assumed to be true inside
-  /// this declaration. It may reference parameter declarations from this
-  /// ASTDecl or its parent ASTDecls.
-  std::unique_ptr<llvm::SetVector<ConstraintAttr>> knownAssumptions;
+  /// The conjunction of facts assumed inside this decl, including those of
+  /// all parent decls. Null means the same as the parent's.
+  TypedAttr scopeAssumptions;
 };
 
 /// An AST declaration backed by an MLIR operation through shared storage.
@@ -782,11 +778,24 @@ public:
   LogicalResult resolveBody(Lexer &lexer) override;
   LogicalResult resolveSyntheticBody() override;
 
+  /// The namespace components, outermost first, that this package is bound
+  /// under while it is parsed as a source package that gets precompiled
+  /// under `--namespace`. Empty otherwise: a loaded precompiled package
+  /// carries its namespace as parent decls instead.
+  ArrayRef<std::string> getNamespaceComponents() const {
+    return namespaceComponents;
+  }
+  void setNamespaceComponents(ArrayRef<StringRef> components) {
+    namespaceComponents.assign(components.begin(), components.end());
+  }
+
 private:
   friend class M::BumpAllocator;
   friend class DeclResolver;
 
   LogicalResult resolvePackage();
+
+  std::vector<std::string> namespaceComponents;
 
   PackageASTDecl(SharedState &shared, PackageOp packageOp, llvm::SMLoc loc,
                  ASTDecl *parentDecl, LexerCursor cursor, LexerCursor endCursor,
@@ -856,12 +865,46 @@ public:
   LogicalResult resolveBody(Lexer &lexer) override;
   LogicalResult resolveSyntheticBody() override;
 
+  LogicalResult
+  resolveBodyWithPrologue(Lexer &lexer,
+                          llvm::function_ref<void(IREmitter &)> emitPrologue);
+
   /// If this is a method of a struct, trait, or extension, return its parent.
   TypeScopeASTDecl *tryGetMethodParentDecl() const;
+
+  /// Source headers can rule out a special initializer before type checking.
+  bool mayBeSpecialInitializer() const { return !ordinaryInitializer; }
+  void markOrdinaryInitializer() { ordinaryInitializer = true; }
+
+  bool mayBeImplicitInitializer() const { return !explicitInitializer; }
+  void markExplicitInitializer() { explicitInitializer = true; }
 
   /// Create unlisted declarations for the parameters and arguments represented
   /// only by this function's IR signature.
   void createIRSignatureDecls(DeclResolver &resolver);
+
+  void setAllowLegacyAnyOriginCaptures() {
+    allowLegacyAnyOriginCaptures = true;
+  }
+  void markClosureStorageMethod(StringAttr nestedSymbolPath) {
+    closureNestedSymbolPath = nestedSymbolPath;
+  }
+  bool isClosureStorageMethod() const {
+    return static_cast<bool>(closureNestedSymbolPath);
+  }
+  StringAttr getClosureNestedSymbolPath() const {
+    return closureNestedSymbolPath;
+  }
+
+  /// Returns true if `@__allow_legacy_any_origin_fields` is on this function
+  /// or on a function that encloses it.
+  bool allowsLegacyAnyOriginCaptures() const {
+    for (const ASTDecl *cur = this; cur; cur = cur->getParentDecl())
+      if (auto *def = dyn_cast<DefASTDecl>(cur))
+        if (def->allowLegacyAnyOriginCaptures)
+          return true;
+    return false;
+  }
 
 private:
   friend class M::BumpAllocator;
@@ -873,6 +916,17 @@ private:
              ssize_t indentation);
 
   FnOp operation;
+  bool allowLegacyAnyOriginCaptures = false;
+  StringAttr closureNestedSymbolPath;
+
+  /// Set by the declaration scan when an `__init__` argument list closes
+  /// without a top-level `copy` or `move` token. This rules out a special
+  /// initializer without resolving the signature; a clear bit is inconclusive.
+  bool ordinaryInitializer : 1 = false;
+
+  /// Set when the source initializer has no possible `@implicit` decorator.
+  /// Synthetic and imported declarations do not have this source hint.
+  bool explicitInitializer : 1 = false;
 };
 
 /// The AST representation of an anonymous function type.
@@ -986,6 +1040,15 @@ public:
 
   /// Compute the `Self` type represented by this struct declaration.
   Type computeSelfType() const;
+
+  /// Return the stored field declarations in layout order without resolving
+  /// them. The struct's scope must already be populated.
+  SmallVector<StructFieldASTDecl *> getFieldDecls() const;
+
+  /// Find the nominal copy constructor, move constructor, or destructor.
+  /// The member scope must already be populated; only candidate signatures
+  /// are resolved. Return null if no matching signature can be resolved.
+  FnOp lookupLifecycleMember(SpecialFunctionKind kind);
 
   /// Return this struct's parameter declarations in signature order.
   ArrayRef<ASTDecl *> getParamDecls() const { return paramDecls; }
@@ -1168,6 +1231,11 @@ public:
   StructASTDecl &getStructDecl() const {
     return cast<StructASTDecl>(*getParentDecl());
   }
+
+  /// Whether this field has a default value. The field needs to be body
+  /// resolved to get the default value from the IR.
+  bool hasDefaultValue() const { return hasDefault; }
+
   LogicalResult resolveSignature(Lexer &lexer) override;
   LogicalResult resolveBody(Lexer &lexer) override;
   LogicalResult resolveSyntheticBody() override { return success(); }
@@ -1179,6 +1247,10 @@ private:
   StructFieldASTDecl(SharedState &shared, StructFieldOp fieldOp,
                      llvm::SMLoc loc, ASTDecl *parentDecl, LexerCursor cursor,
                      LexerCursor endCursor, ssize_t indentation);
+
+  /// Set during signature resolution for fields in source files, or read from
+  /// the IR for fields imported from bytecode.
+  bool hasDefault;
 };
 
 /// A synthesized declaration for a member inherited through trait composition.

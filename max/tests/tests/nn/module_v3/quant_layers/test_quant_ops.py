@@ -47,9 +47,13 @@ from max.nn.common_layers.quant_tensor import (
     QuantAwareTensor,
 )
 from max.nn.ep_config import EPConfig
-from max.nn.kernels.quant import stack_blockwise_mega_ffn_b
+from max.nn.kernels.quant import (
+    _nvfp4_grouped_matmul_rule,
+    stack_blockwise_mega_ffn_b,
+)
 from max.nn.quant_config import QuantConfig, QuantFormat
 from max.tensor import Tensor, default_dtype
+from max.tensor.sharding import Replicated, TensorLayout
 
 _HIDDEN_DIM = 256
 _MOE_DIM = 128
@@ -107,6 +111,23 @@ def test_storage_dtype_follows_the_source_not_the_format(
         quant_ops.routed_weight_dtype(nvfp4_fake_quant_config) == DType.bfloat16
     )
     assert quant_ops.routed_weight_dtype(None) == DType.bfloat16
+
+
+def test_storage_dtype_matches_the_containers_and_follows_the_source(
+    fp8_quant_config: QuantConfig,
+    nvfp4_quant_config: QuantConfig,
+    nvfp4_fake_quant_config: QuantConfig,
+    mxfp8_quant_config: QuantConfig,
+    mxfp4_quant_config: QuantConfig,
+) -> None:
+    """``QuantConfig.storage_dtype`` is what each container allocates."""
+    assert fp8_quant_config.storage_dtype == DType.float8_e4m3fn
+    assert nvfp4_quant_config.storage_dtype == DType.uint8
+    assert mxfp8_quant_config.storage_dtype == MXFP8Tensor.storage_dtype
+    assert mxfp4_quant_config.storage_dtype == MXFP4Tensor.storage_dtype
+
+    # Quantized on load, the checkpoint holds bf16.
+    assert nvfp4_fake_quant_config.storage_dtype == DType.bfloat16
 
 
 def test_only_nvfp4_needs_dispatch_scales_and_offsets(
@@ -201,8 +222,8 @@ def test_quantized_weight_nvfp4_fake(
         assert list(weight.shape) == [_MOE_DIM, _HIDDEN_DIM]
         # The dtype the checkpoint holds, not whatever device happens to be
         # available: this matches what `routed_weight_dtype` promises.
-        assert weight._tensor.dtype == DType.bfloat16
-        assert weight._tensor.dtype == quant_ops.routed_weight_dtype(
+        assert weight._weight.dtype == DType.bfloat16
+        assert weight._weight.dtype == quant_ops.routed_weight_dtype(
             nvfp4_fake_quant_config
         )
 
@@ -796,6 +817,290 @@ def test_mx_grouped_matmul_reports_the_routed_row_count(
     assert stats.to_numpy().tolist() == [_TOKENS, _NUM_EXPERTS]
 
 
+def test_mxfp4_grouped_matmul_builds_the_amd_w4a8_graph(
+    amd_arch: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On AMD, MXFP4 experts run W4A8 on the AMD grouped kernel.
+
+    The kernel reads MXFP8 rows with row-major E8M0 scales, the weight's
+    row-major scales, and the routed row count as its host usage bound.
+    """
+    del amd_arch
+    spy = MagicMock(wraps=quant_ops.grouped_dynamic_block_scaled_matmul_amd)
+    monkeypatch.setattr(
+        quant_ops, "grouped_dynamic_block_scaled_matmul_amd", spy
+    )
+    shape_spy = MagicMock(wraps=F.shape_to_tensor)
+    monkeypatch.setattr(F, "shape_to_tensor", shape_spy)
+    with F.lazy():
+        device = CPU()
+        estimate = Tensor.zeros([], dtype=DType.uint32, device=device)
+        out = quant_ops.grouped_matmul(
+            Tensor.zeros(
+                (_TOKENS, _HIDDEN_DIM), dtype=DType.bfloat16, device=device
+            ),
+            _stacked_mx(MXFP4Tensor, _MOE_DIM, _HIDDEN_DIM, device),
+            Tensor.zeros(
+                (_NUM_EXPERTS + 1,), dtype=DType.uint32, device=device
+            ),
+            Tensor.zeros((_NUM_EXPERTS,), dtype=DType.int32, device=device),
+            None,
+            scales_offset=Tensor.zeros(
+                (_NUM_EXPERTS,), dtype=DType.uint32, device=device
+            ),
+            out_type=DType.float32,
+            estimated_total_m=estimate,
+        )
+
+        assert out.dtype == DType.float32
+        assert list(out.shape) == [_TOKENS, _MOE_DIM]
+
+    spy.assert_called_once()
+    tokens, weight, a_scales, b_scales = spy.call_args.args[:4]
+    assert spy.call_args.kwargs["out_type"] == DType.float32
+    assert spy.call_args.kwargs["estimated_total_m"] is estimate
+    shape_spy.assert_called_once()
+    assert [int(dim) for dim in shape_spy.call_args.args[0]] == [
+        _TOKENS,
+        _NUM_EXPERTS,
+    ]
+    stats = spy.call_args.args[6]
+    assert stats.dtype == DType.uint32
+    assert list(stats.shape) == [2]
+    assert tokens.dtype == DType.float8_e4m3fn
+    assert list(tokens.shape) == [_TOKENS, _HIDDEN_DIM]
+    assert weight.dtype == DType.uint8
+    assert a_scales.dtype == DType.float8_e8m0fnu
+    assert list(a_scales.shape) == [_TOKENS, _HIDDEN_DIM // 32]
+    assert list(b_scales.shape) == [_NUM_EXPERTS, _MOE_DIM, _HIDDEN_DIM // 32]
+
+
+def test_mxfp4_grouped_matmul_on_amd_refuses_dispatched_rows(
+    amd_arch: None,
+) -> None:
+    """AMD W4A8 quantizes bf16 rows itself; MXFP8 dispatch rows are refused."""
+    del amd_arch
+    with F.lazy():
+        device = CPU()
+        tokens = MXFP8Activation(
+            data=Tensor.zeros(
+                (_TOKENS, _HIDDEN_DIM), dtype=DType.float8_e4m3fn, device=device
+            ),
+            scales=Tensor.zeros(
+                (_TOKENS, _HIDDEN_DIM // 32),
+                dtype=DType.float8_e8m0fnu,
+                device=device,
+            ),
+            scales_offset=Tensor.zeros(
+                (_NUM_EXPERTS,), dtype=DType.uint32, device=device
+            ),
+        )
+        with pytest.raises(TypeError, match="Expert-parallel MXFP8"):
+            quant_ops.grouped_matmul(
+                tokens,
+                _stacked_mx(MXFP4Tensor, _MOE_DIM, _HIDDEN_DIM, device),
+                Tensor.zeros(
+                    (_NUM_EXPERTS + 1,), dtype=DType.uint32, device=device
+                ),
+                Tensor.zeros((_NUM_EXPERTS,), dtype=DType.int32, device=device),
+                None,
+            )
+
+
+_TOP_K = 2
+
+
+def _routed_inputs(device: Device) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Returns bf16 token rows, a slot order, group starts and expert ids."""
+    return (
+        Tensor.zeros(
+            (_TOKENS, _HIDDEN_DIM), dtype=DType.bfloat16, device=device
+        ),
+        Tensor.zeros((_TOKENS * _TOP_K,), dtype=DType.uint32, device=device),
+        Tensor.zeros((_NUM_EXPERTS + 1,), dtype=DType.uint32, device=device),
+        Tensor.zeros((_NUM_EXPERTS,), dtype=DType.int32, device=device),
+    )
+
+
+@pytest.mark.parametrize("container", [MXFP4Tensor, MXFP8Tensor, NVFP4Tensor])
+def test_block_scaled_grouped_matmul_quantizes_through_the_indices(
+    container: type[MXFP4Tensor | MXFP8Tensor | NVFP4Tensor],
+    sm100_arch: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The grouped quantize reads each routed row through ``indices``.
+
+    No bf16 copy of the routed rows is gathered first.
+    """
+    del sm100_arch
+    seen: dict[str, Tensor] = {}
+
+    def spy(*args: Tensor, **_: object) -> Tensor:
+        seen["tokens"] = args[0]
+        return Tensor.zeros((_TOKENS * _TOP_K, _MOE_DIM), dtype=DType.bfloat16)
+
+    quantize = MagicMock(wraps=quant_ops.grouped_quantize_dynamic_block_scaled)
+    monkeypatch.setattr(
+        quant_ops, "grouped_quantize_dynamic_block_scaled", quantize
+    )
+    gather = MagicMock(wraps=F.gather)
+    monkeypatch.setattr(F, "gather", gather)
+    monkeypatch.setattr(quant_ops, "grouped_matmul_block_scaled", spy)
+    monkeypatch.setattr(
+        quant_ops, "interleave_grouped_scales", lambda s, **_: s
+    )
+    with F.lazy():
+        device = CPU()
+        x, order, starts, expert_ids = _routed_inputs(device)
+        weight = (
+            _stacked_nvfp4(_MOE_DIM, _HIDDEN_DIM, device)
+            if issubclass(container, NVFP4Tensor)
+            else _stacked_mx(container, _MOE_DIM, _HIDDEN_DIM, device)
+        )
+        quant_ops.grouped_matmul(
+            x,
+            weight,
+            starts,
+            expert_ids,
+            None,
+            scales_offset=Tensor.zeros(
+                (_NUM_EXPERTS,), dtype=DType.uint32, device=device
+            ),
+            indices=order,
+            indices_divisor=_TOP_K,
+        )
+
+    quantize.assert_called_once()
+    assert quantize.call_args.args[0] is x
+    assert quantize.call_args.kwargs["indices"] is order
+    assert quantize.call_args.kwargs["indices_divisor"] == _TOP_K
+    gather.assert_not_called()
+    assert int(seen["tokens"].shape[0]) == _TOKENS * _TOP_K
+
+
+def test_mxfp4_grouped_matmul_on_amd_gathers_the_indexed_rows(
+    amd_arch: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On AMD, the routed rows are gathered from ``x`` before the quantize."""
+    del amd_arch
+    spy = MagicMock(wraps=quant_ops.grouped_dynamic_block_scaled_matmul_amd)
+    monkeypatch.setattr(
+        quant_ops, "grouped_dynamic_block_scaled_matmul_amd", spy
+    )
+    gather = MagicMock(wraps=F.gather)
+    monkeypatch.setattr(F, "gather", gather)
+    divisors: list[object] = []
+    floordiv = Tensor.__floordiv__
+
+    def record_floordiv(t: Tensor, rhs: int) -> Tensor:
+        divisors.append(rhs)
+        return floordiv(t, rhs)
+
+    monkeypatch.setattr(Tensor, "__floordiv__", record_floordiv)
+    with F.lazy():
+        device = CPU()
+        x, order, starts, expert_ids = _routed_inputs(device)
+        out = quant_ops.grouped_matmul(
+            x,
+            _stacked_mx(MXFP4Tensor, _MOE_DIM, _HIDDEN_DIM, device),
+            starts,
+            expert_ids,
+            None,
+            indices=order,
+            indices_divisor=_TOP_K,
+        )
+        assert list(out.shape) == [_TOKENS * _TOP_K, _MOE_DIM]
+
+    gather.assert_called_once()
+    rows, slot_rows = gather.call_args.args
+    assert rows is x
+    assert divisors == [_TOP_K]
+    assert slot_rows.dtype == DType.int32
+    assert list(slot_rows.shape) == [_TOKENS * _TOP_K]
+    assert gather.call_args.kwargs["axis"] == 0
+    tokens = spy.call_args.args[0]
+    assert list(tokens.shape) == [_TOKENS * _TOP_K, _HIDDEN_DIM]
+
+
+@pytest.mark.parametrize("weight_kind", ["bf16", "fp8_block"])
+def test_unquantized_grouped_matmul_gathers_the_indexed_rows(
+    weight_kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Paths with no indexed quantize gather the routed rows from ``x``."""
+    seen: dict[str, Tensor] = {}
+
+    def ragged(rows: Tensor, *_: object, **__: object) -> Tensor:
+        seen["rows"] = rows
+        return rows
+
+    def quantize_fp8(rows: Tensor, *_: object) -> tuple[Tensor, Tensor]:
+        seen["rows"] = rows
+        return rows, rows
+
+    monkeypatch.setattr(quant_ops, "grouped_matmul_ragged", ragged)
+    monkeypatch.setattr(quant_ops, "_quantize_activation_fp8", quantize_fp8)
+    monkeypatch.setattr(
+        quant_ops, "_grouped_fp8_matmul", lambda rows, *_, **__: rows
+    )
+    gather = MagicMock(wraps=F.gather)
+    monkeypatch.setattr(F, "gather", gather)
+    with F.lazy():
+        device = CPU()
+        x, order, starts, expert_ids = _routed_inputs(device)
+        weight: QuantAwareTensor = (
+            _stacked_fp8(_MOE_DIM, _HIDDEN_DIM, device)
+            if weight_kind == "fp8_block"
+            else Tensor.zeros(
+                (_NUM_EXPERTS, _MOE_DIM, _HIDDEN_DIM),
+                dtype=DType.bfloat16,
+                device=device,
+            )
+        )
+        quant_ops.grouped_matmul(
+            x,
+            weight,
+            starts,
+            expert_ids,
+            Tensor.zeros((2,), dtype=DType.uint32, device=device),
+            indices=order,
+            indices_divisor=_TOP_K,
+        )
+
+    gather.assert_called_once()
+    assert gather.call_args.args[0] is x
+    assert list(seen["rows"].shape) == [_TOKENS * _TOP_K, _HIDDEN_DIM]
+
+
+def test_grouped_matmul_refuses_indices_with_quantized_rows() -> None:
+    """Quantized rows are already routed, so ``indices`` cannot reorder them."""
+    with F.lazy():
+        device = CPU()
+        _, order, starts, expert_ids = _routed_inputs(device)
+        tokens = MXFP8Activation(
+            data=Tensor.zeros(
+                (_TOKENS, _HIDDEN_DIM), dtype=DType.float8_e4m3fn, device=device
+            ),
+            scales=Tensor.zeros(
+                (_NUM_EXPERTS + 1, _HIDDEN_DIM // 128, 32, 4, 4),
+                dtype=DType.float8_e8m0fnu,
+                device=device,
+            ),
+            scales_offset=Tensor.zeros(
+                (_NUM_EXPERTS,), dtype=DType.uint32, device=device
+            ),
+        )
+        with pytest.raises(TypeError, match=r"only from bf16"):
+            quant_ops.grouped_matmul(
+                tokens,
+                _stacked_mx(MXFP8Tensor, _MOE_DIM, _HIDDEN_DIM, device),
+                starts,
+                expert_ids,
+                None,
+                indices=order,
+                indices_divisor=_TOP_K,
+            )
+
+
 # --------------------------------------------------------------------------- #
 # SwiGLU route
 # --------------------------------------------------------------------------- #
@@ -1000,7 +1305,7 @@ def _swiglu_route(
             0.0,
             "NVFP4Activation",
         ),
-        # deepseekV41_modulev3's MXFP4 experts read MXFP8 dispatch rows
+        # deepseekV41's MXFP4 experts read MXFP8 dispatch rows
         # through the fused SwiGLU, which re-quantizes to MXFP8.
         (
             "deepseekV41 EP",
@@ -1086,6 +1391,44 @@ def test_nvfp4_swiglu_kernel_per_output_dtype(
     assert quantizes == (1 if fused else 2)
 
 
+@pytest.mark.parametrize("accum_dtype", [None, DType.float32])
+def test_bf16_experts_take_bf16_down_rows(
+    mock_accelerator: MagicMock, accum_dtype: DType | None
+) -> None:
+    """Unquantized experts hand the down matmul bf16 rows.
+
+    A float32 gate/up accumulation, which DeepSeek-V3.2's non-EP MoEs and so
+    GLM-5.3's bf16 NextN layer take, casts the SwiGLU back before the down
+    projection.
+    """
+    device = mock_accelerator()
+    with F.lazy():
+        out = quant_ops.grouped_matmul_silu(
+            Tensor.zeros(
+                (_NUM_EXPERTS, _HIDDEN_DIM), dtype=DType.bfloat16, device=device
+            ),
+            Tensor.zeros(
+                (_NUM_EXPERTS, 2 * _MOE_DIM, _HIDDEN_DIM),
+                dtype=DType.bfloat16,
+                device=device,
+            ),
+            Tensor.zeros(
+                (_NUM_EXPERTS, _HIDDEN_DIM, _MOE_DIM),
+                dtype=DType.bfloat16,
+                device=device,
+            ),
+            Tensor.zeros(
+                (_NUM_EXPERTS + 1,), dtype=DType.uint32, device=device
+            ),
+            Tensor.zeros((_NUM_EXPERTS,), dtype=DType.int32, device=device),
+            Tensor.zeros((2,), dtype=DType.uint32, device=device),
+            None,
+            accum_dtype=accum_dtype,
+        )
+    assert isinstance(out, Tensor)
+    assert out.dtype == DType.bfloat16
+
+
 # --------------------------------------------------------------------------- #
 # MXFP8
 # --------------------------------------------------------------------------- #
@@ -1166,6 +1509,85 @@ def test_grouped_silu_takes_a_swiglu_limit(
         assert list(out.shape) == [_TOKENS, _MOE_DIM]
 
 
+@pytest.mark.parametrize("pow2_scales", [False, True])
+def test_fp8_block_matmuls_pass_pow2_scales(
+    pow2_scales: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The FP8 block activation quant takes ``pow2_scales`` from each caller.
+
+    ``grouped_matmul_silu`` quantizes only the gate/up input; its SwiGLU
+    output leaves as bf16 for the caller's down matmul.
+    """
+    seen: list[bool] = []
+
+    def quantize(
+        x: Tensor, *_: object, **kwargs: object
+    ) -> tuple[Tensor, Tensor]:
+        seen.append(bool(kwargs["pow2_scales"]))
+        rows, cols = (int(d) for d in x.shape)
+        return (
+            Tensor.zeros(
+                (rows, cols), dtype=DType.float8_e4m3fn, device=x.device
+            ),
+            Tensor.zeros(
+                (cols // 128, rows), dtype=DType.float32, device=x.device
+            ),
+        )
+
+    def zeros(rows: int, cols: int) -> Callable[..., Tensor]:
+        return lambda *_, **__: Tensor.zeros(
+            (rows, cols), dtype=DType.bfloat16, device=CPU()
+        )
+
+    monkeypatch.setattr(quant_ops, "quantize_dynamic_scaled_float8", quantize)
+    monkeypatch.setattr(
+        quant_ops, "dynamic_scaled_matmul", zeros(_TOKENS, _MOE_DIM)
+    )
+    monkeypatch.setattr(
+        quant_ops, "_grouped_fp8_matmul", zeros(_TOKENS, 2 * _MOE_DIM)
+    )
+    monkeypatch.setattr(quant_ops, "grouped_silu", zeros(_TOKENS, _MOE_DIM))
+    device = CPU()
+    x = Tensor.zeros(
+        (_TOKENS, _HIDDEN_DIM), dtype=DType.bfloat16, device=device
+    )
+    offsets = Tensor.zeros(
+        (_NUM_EXPERTS + 1,), dtype=DType.uint32, device=device
+    )
+    ids = Tensor.zeros((_NUM_EXPERTS,), dtype=DType.int32, device=device)
+    stats = Tensor.zeros((2,), dtype=DType.uint32, device=device)
+    dense = FP8BlockTensor(
+        weight=Tensor.zeros(
+            (_MOE_DIM, _HIDDEN_DIM), dtype=DType.float8_e4m3fn, device=device
+        ),
+        weight_scale_inv=Tensor.zeros(
+            (1, _HIDDEN_DIM // 128), dtype=DType.float32, device=device
+        ),
+    )
+    with F.lazy():
+        quant_ops.matmul(x, dense, pow2_scales=pow2_scales)
+        quant_ops.grouped_matmul(
+            x,
+            _stacked_fp8(2 * _MOE_DIM, _HIDDEN_DIM, device),
+            offsets,
+            ids,
+            stats,
+            pow2_scales=pow2_scales,
+        )
+        quant_ops.grouped_matmul_silu(
+            x,
+            _stacked_fp8(2 * _MOE_DIM, _HIDDEN_DIM, device),
+            _stacked_fp8(_HIDDEN_DIM, _MOE_DIM, device),
+            offsets,
+            ids,
+            stats,
+            None,
+            pow2_scales=pow2_scales,
+        )
+
+    assert seen == [pow2_scales] * 3
+
+
 # --------------------------------------------------------------------------- #
 # MXFP4 and on-the-fly MX quantization
 # --------------------------------------------------------------------------- #
@@ -1195,8 +1617,8 @@ def test_quantized_weight_mxfp8_fake(
         assert isinstance(weight, MXFP8Tensor)
         assert weight.block_size == (1, 32)
         assert list(weight.shape) == [_MOE_DIM, _HIDDEN_DIM]
-        assert weight._tensor.dtype == DType.bfloat16
-        assert weight._tensor.dtype == quant_ops.routed_weight_dtype(
+        assert weight._weight.dtype == DType.bfloat16
+        assert weight._weight.dtype == quant_ops.routed_weight_dtype(
             mxfp8_fake_quant_config
         )
 
@@ -1244,7 +1666,7 @@ def test_quantized_weight_mxfp4_fake(
         assert isinstance(weight, MXFP4Quantizer)
         assert isinstance(weight, MXFP4Tensor)
         assert list(weight.shape) == [_MOE_DIM, _HIDDEN_DIM]
-        assert weight._tensor.dtype == DType.bfloat16
+        assert weight._weight.dtype == DType.bfloat16
 
 
 def test_stack_mxfp4_adds_expert_axis_to_both_leaves() -> None:
@@ -1347,3 +1769,91 @@ def test_interleave_grouped_scales_passes_interleaved_scales_through() -> None:
         )
 
         assert quant_ops.interleave_grouped_scales(scales) is scales
+
+
+@pytest.mark.parametrize("with_estimate", [False, True])
+@pytest.mark.parametrize("with_row_scales", [False, True])
+def test_grouped_matmul_sharding_keeps_optional_row_scales_replicated(
+    with_estimate: bool,
+    with_row_scales: bool,
+) -> None:
+    device = CPU()
+    inputs = (
+        TensorLayout(DType.uint8, [8, 128], device),
+        TensorLayout(DType.uint8, [4, 128, 128], device),
+        TensorLayout(DType.float8_e4m3fn, [5, 4, 32, 4, 4], device),
+        TensorLayout(DType.float8_e4m3fn, [4, 4, 16], device),
+        TensorLayout(DType.uint32, [5], device),
+        TensorLayout(DType.uint32, [4], device),
+        TensorLayout(DType.int32, [4], device),
+        TensorLayout(DType.float32, [4], device),
+        TensorLayout(DType.uint32, [2], device),
+    )
+    estimate = (
+        TensorLayout(DType.uint32, [1], device) if with_estimate else None
+    )
+    row_scales = (
+        TensorLayout(DType.bfloat16, [8], device) if with_row_scales else None
+    )
+    assignments = _nvfp4_grouped_matmul_rule(
+        *inputs, estimated_total_m=estimate, a_row_scales=row_scales
+    )
+    for assignment in assignments:
+        assert len(assignment.needed_inputs) == 9 + int(with_estimate) + int(
+            with_row_scales
+        )
+        assert all(
+            isinstance(p, Replicated) for p in assignment.needed_inputs[4:]
+        )
+
+
+# --------------------------------------------------------------------------- #
+# A block-scaled FP8 source
+# --------------------------------------------------------------------------- #
+
+
+def test_quantize_on_load_wraps_an_fp8_container(
+    nvfp4_fake_quant_config: QuantConfig,
+) -> None:
+    with F.lazy():
+        source = FP8BlockTensor.zeros((128, 256))
+
+        weight = quant_ops.quantize_on_load(source, nvfp4_fake_quant_config)
+
+    assert isinstance(weight, NVFP4TensorQuantizer)
+    assert weight._tensor is source
+    assert list(weight.shape) == [128, 256]
+    assert {name for name, _ in weight.parameters} == {
+        "weight",
+        "weight_scale_inv",
+    }
+
+
+def test_quantize_on_load_wraps_a_native_tensor(
+    nvfp4_fake_quant_config: QuantConfig,
+) -> None:
+    with F.lazy():
+        raw = Tensor.zeros((128, 256), dtype=DType.bfloat16)
+
+        weight = quant_ops.quantize_on_load(raw, nvfp4_fake_quant_config)
+
+    assert isinstance(weight, NVFP4TensorQuantizer)
+    assert weight._tensor is raw
+
+
+def test_quantize_on_load_needs_a_config_that_quantizes_on_load(
+    nvfp4_quant_config: QuantConfig,
+) -> None:
+    with F.lazy(), pytest.raises(ValueError, match="quantizes on load"):
+        quant_ops.quantize_on_load(
+            Tensor.zeros((128, 256), dtype=DType.bfloat16), nvfp4_quant_config
+        )
+
+
+def test_an_fp8_source_that_does_not_tile_fails_when_wrapped(
+    nvfp4_fake_quant_config: QuantConfig,
+) -> None:
+    with F.lazy(), pytest.raises(ValueError, match="multiples of the block"):
+        quant_ops.quantize_on_load(
+            FP8BlockTensor.zeros((100, 256)), nvfp4_fake_quant_config
+        )

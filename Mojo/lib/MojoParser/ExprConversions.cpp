@@ -31,6 +31,7 @@
 #include "StructEmitter.h"
 #include "Traits.h"
 
+#include "Mojo/KGENDialect/CompilerCaches.h"
 #include "Mojo/KGENDialect/KGENOps.h"
 #include "Mojo/KGENDialect/KGENParameters.h"
 #include "Mojo/KGENDialect/KGENUtils.h"
@@ -55,21 +56,25 @@ using namespace LIT;
 // differences and extracting the pointee types to compare.
 bool checkConventionsConvertible(ArgConvention expectedConv,
                                  ArgConvention actualConv) {
-  // DeinitMem is the same as OwnedMem, so we can convert between them.
-  if (expectedConv == ArgConvention::DeinitMem)
+  // The owned conventions differ in representation, not ownership.
+  if (isDeinitArgument(expectedConv) || expectedConv == ArgConvention::OwnedReg)
     expectedConv = ArgConvention::OwnedMem;
-  if (actualConv == ArgConvention::DeinitMem)
+  if (isDeinitArgument(actualConv) || actualConv == ArgConvention::OwnedReg)
     actualConv = ArgConvention::OwnedMem;
 
   // Check the argument convention, reconciling allowed differences and
   // extracting the actual type to compare. This also doesn't check for
   // passing convention, since those are trivially convertible.
   switch (expectedConv) {
+  case ArgConvention::Unresolved:
+    llvm_unreachable("unresolved convention in a resolved signature");
   case ArgConvention::OwnedReg:
+    llvm_unreachable("not used by the mojo parser");
   case ArgConvention::PackImmMem:
   case ArgConvention::PackMut:
   case ArgConvention::PackOwnedMem:
-    llvm_unreachable("not used by the mojo parser");
+    // The thunk passes the pack to the function unchanged.
+    return actualConv == expectedConv;
   case ArgConvention::ByRefError:
     // We checked that the function effects line up, so if we see
     // `byref_error`, then the other function must have it as well.
@@ -100,6 +105,7 @@ bool checkConventionsConvertible(ArgConvention expectedConv,
       return false;
     break;
 
+  case ArgConvention::DeinitReg:
   case ArgConvention::DeinitMem:
   case ArgConvention::ByRefResult:
     llvm_unreachable("`byref_result` was already handled");
@@ -112,7 +118,6 @@ bool checkConventionsConvertible(ArgConvention expectedConv,
 static bool canConvertFunctionTypes(FnTypeGeneratorType actualGen,
                                     FnTypeGeneratorType expectedGen,
                                     const ExprNode *expr, ASTDecl &declScope) {
-  ParamBindings bindings(declScope, expr);
   SpecializeInf paramInf(declScope, expr, /*no params to infer*/ {},
                          PogListAttr::get(declScope.getContext(), {}),
                          expr->getLoc(), /*discardError=*/true);
@@ -132,8 +137,7 @@ static bool canConvertFunctionTypes(FnTypeGeneratorType actualGen,
 /// constraints that lacked evidence.
 static TriBool
 canProveBodyConstraints(GeneratorType from, GeneratorType to,
-                        ASTDecl &declScope,
-                        ArrayRef<ConstraintAttr> additionalAssumptions,
+                        ASTDecl &declScope, TypedAttr additionalAssumptions,
                         SmallVectorImpl<ConstraintAttr> *unprovenConstraints) {
   ArrayRef<ConstraintAttr> fromConstraints = from.getBodyConstraints();
   if (fromConstraints.empty())
@@ -143,8 +147,9 @@ canProveBodyConstraints(GeneratorType from, GeneratorType to,
   // context but are not in `declScope`'s known assumptions; `to`'s constraints
   // join them because a value of that type is only ever reached where they
   // hold.
-  SmallVector<ConstraintAttr> assumptions(additionalAssumptions);
-  llvm::append_range(assumptions, to.getBodyConstraints());
+  TypedAttr assumptions = conjoinAssumptions(
+      additionalAssumptions,
+      buildAssumptions(to.getBodyConstraints(), from.getContext()));
 
   auto fromParamList = cast<PogListAttr>(from.getParamListAttrs());
   OptionalDiag diag(declScope.getShared(), declScope.getLoc(),
@@ -155,10 +160,11 @@ canProveBodyConstraints(GeneratorType from, GeneratorType to,
                                         /*evaluator=*/nullptr, assumptions);
 }
 
-static TriBool
-canConvertGeneratorTypes(ASTExprAnd<CValue> valueExpr, GeneratorType actual,
-                         GeneratorType expected, ASTDecl &declScope,
-                         ArrayRef<ConstraintAttr> additionalAssumptions = {}) {
+static TriBool canConvertGeneratorTypes(ASTExprAnd<CValue> valueExpr,
+                                        GeneratorType actual,
+                                        GeneratorType expected,
+                                        ASTDecl &declScope,
+                                        TypedAttr additionalAssumptions) {
   // Tentatively disallow converting from constrained generators when bodies
   // are different. When bodies are the same, `canZeroCostConvert` will have
   // already allowed it.
@@ -216,13 +222,28 @@ canConvertGeneratorTypes(ASTExprAnd<CValue> valueExpr, GeneratorType actual,
 /// affect its representation, so signature comparisons that only care about
 /// representation compare the metadata with them cleared.
 static FnMetadataAttr withoutCaptureOrigins(FnMetadataAttr metadata) {
-  auto originData = cast_or_null<FnMetaOriginDataAttr>(metadata.getMetadata());
+  auto originData = cast_or_null<FnOriginMetadataAttr>(metadata.getMetadata());
   if (!originData)
     return metadata;
-  return metadata.getWithMetadata(FnMetaOriginDataAttr::get(
+  return metadata.getWithMetadata(FnOriginMetadataAttr::get(
       metadata.getContext(), originData.getNumImplicitOriginDecls(),
-      /*captureOrigins=*/{}, originData.getIsNestedOriginsReadOnly(),
-      originData.getDefinesInteriorOrigins()));
+      /*captureOrigins=*/{}, originData.getDefinesInteriorOrigins(),
+      originData.getNestedOriginAccessExpr(), originData.getAccessSets()));
+}
+
+/// Return metadata with origin information that does not affect the runtime
+/// representation cleared. Refined accesses are checked for subtyping
+/// separately.
+static FnMetadataAttr
+withoutRepresentationOnlyOriginMetadata(FnMetadataAttr metadata) {
+  auto originData = cast_or_null<FnOriginMetadataAttr>(metadata.getMetadata());
+  if (!originData)
+    return metadata;
+  return metadata.getWithMetadata(FnOriginMetadataAttr::get(
+      metadata.getContext(), originData.getNumImplicitOriginDecls(),
+      /*captureOrigins=*/{}, originData.getDefinesInteriorOrigins(),
+      originData.getNestedOriginAccessExpr(),
+      /*accessSets=*/{}));
 }
 
 // Strip out irrelevant details of a function that can be rebound away to make
@@ -307,7 +328,9 @@ static FnOp generateConversionThunk(Attribute key, ASTDecl &moduleDecl,
   // Rebind the argument and result types into the scope of the body.
   FunctionType functionType =
       thunkSignature
-          .getSpecializedGenerator(paramValues, &shared.getEvaluationContext())
+          .getSpecializedGenerator(
+              ParamsBindingArrayAttr::get(ctx, paramValues),
+              &shared.getEvaluationContext())
           .getBody()
           .getValues();
 
@@ -351,9 +374,7 @@ static FnOp generateConversionThunk(Attribute key, ASTDecl &moduleDecl,
     PogMetadataAttr &pog = pogs[*thunkPackIndex];
     pog = PogMetadataAttr::get(pog.getName(), pog.getPassingKind(),
                                VariadicKind::PackVarArg);
-    thunkArgList =
-        PogListAttr::get(ctx, pogs, /*bodyConstraints=*/{},
-                         thunkSignature.getVariadicConvention(*thunkPackIndex));
+    thunkArgList = PogListAttr::get(ctx, pogs);
   }
   auto [thunk, thunkDecl] = structEmitter.synthesizeFunction(
       moduleDecl, name, paramDecls, paramListAttrs, functionType.getInputs(),
@@ -457,7 +478,10 @@ static FnOp generateConversionThunk(Attribute key, ASTDecl &moduleDecl,
       if (!getItemResult)
         return {};
       argForActual = getItemResult.getMlirValue();
-      convForActual = ArgConvention::ImmMem;
+      convForActual = thunkSignature.getVariadicConvention(*thunkPackIndex) ==
+                              ArgConvention::Mut
+                          ? ArgConvention::Mut
+                          : ArgConvention::ImmMem;
     } else {
       argForActual = thunk.getArgument(thunkArgIndex);
       convForActual = thunkSignature.getArgConvention(thunkArgIndex);
@@ -465,11 +489,12 @@ static FnOp generateConversionThunk(Attribute key, ASTDecl &moduleDecl,
 
     AnyValue value;
     switch (convForActual) {
+    case ArgConvention::Unresolved:
+      llvm_unreachable("unresolved convention in a resolved signature");
+    case ArgConvention::DeinitReg:
     case ArgConvention::OwnedReg:
-    case ArgConvention::PackImmMem:
-    case ArgConvention::PackMut:
-    case ArgConvention::PackOwnedMem:
-      llvm_unreachable("not used by the mojo parser");
+      value = SRValue(argForActual);
+      break;
     case ArgConvention::ByRefResult:
     case ArgConvention::ByRefError:
       continue; // Ignore this, it will be assigned to later.
@@ -480,12 +505,15 @@ static FnOp generateConversionThunk(Attribute key, ASTDecl &moduleDecl,
       break;
     case ArgConvention::OwnedMem:
     case ArgConvention::DeinitMem:
+    case ArgConvention::PackOwnedMem:
       value = MRValue(argForActual);
       break;
     case ArgConvention::ImmReg:
-      value = SRValue(argForActual);
+      value = SBValue(argForActual);
       break;
     case ArgConvention::ImmMem:
+    case ArgConvention::PackImmMem:
+    case ArgConvention::PackMut:
       value = MBValue(argForActual);
       break;
     case ArgConvention::Ref:
@@ -516,9 +544,7 @@ static FnOp generateConversionThunk(Attribute key, ASTDecl &moduleDecl,
   // slot, if there is one, otherwise provide the expected rvalue type.
   ExprDest dest(EC_ConversionThunk);
   bool hasRegisterResult = false;
-  if (thunkSignature.isAsync()) {
-    // An async call returns a coroutine we have to await.
-  } else if (thunkSignature.hasMemoryOnlyResult()) {
+  if (thunkSignature.hasMemoryOnlyResult()) {
     dest = ExprDest(MLValue(thunk.getArguments().back()), EC_ConversionThunk);
   } else {
     hasRegisterResult = true;
@@ -581,15 +607,6 @@ static FnOp generateConversionThunk(Attribute key, ASTDecl &moduleDecl,
                  {callResult, &node}, ArgUnpackStyle::kKeyword);
     callResult = emitter.emitConstructorCall(callResult.getRValueType(),
                                              std::move(operands));
-  }
-
-  // If the callee is async, we got a coroutine. Now await it into the result.
-  if (thunkSignature.isAsync()) {
-    ExprDest dest(MLValue(thunk.getArguments().back()), EC_ConversionThunk);
-    if (!emitter.emitNamedMethodCall(
-            "__await__", CallOperands(CallSyntax::kMethodCall, &node,
-                                      std::move(dest), {{callResult, &node}})))
-      return {};
   }
 
   // Emit the function return. It's just a none return if the function has a
@@ -678,17 +695,18 @@ static CValue convertFunctionGeneratorValue(CValue value, const ExprNode *expr,
   // See TAPCPTTT for more.
 
   SmallVector<Type> thunkParamTypes;
-  // `mentionedParamRefs` contains all of `actual`'s mentions of parameters from
-  // the containing scope, like the `Z` in the above `read_ship[Z]`.
-  // This *only* refers to parameters declared in/by `foo`.
+  // Both signatures can refer to parameters from the enclosing scope. For
+  // example, a nested-origin access mode can appear only in the target type.
   llvm::SmallSetVector<ParamDeclRefAttr, 4> mentionedParamRefs;
   // NOTE: The walk here to determine the parameter mentions only works if the
   // walk visits types in the same order as lexical parsing. This is because the
   // mentioned parameters can depend on each other, so the list has to have them
   // in an order that keeps the dependencies valid.
-  // I *think* we don't need to walk `expected` too... I could be wrong though.
-  getCanonicalType(actual).walk(
-      [&](ParamDeclRefAttr ref) { mentionedParamRefs.insert(ref); });
+  auto recordParamRef = [&](ParamDeclRefAttr ref) {
+    mentionedParamRefs.insert(ref);
+  };
+  getCanonicalType(actual).walk(recordParamRef);
+  getCanonicalType(expected).walk(recordParamRef);
   // This replacer will help us figure out the thunk's param types, so the thunk
   // signature has a correct:
   //     mut s: Ship[ship_func_thunk's Z]
@@ -716,7 +734,6 @@ static CValue convertFunctionGeneratorValue(CValue value, const ExprNode *expr,
   // `expected` does NOT contain paramrefs referring to the callee's function
   // definition's parameters.
   for (auto [i, type] : llvm::enumerate(expected.getInputParamTypes())) {
-    // Note that `type` might contain UnboundAttr at this point, that's fine.
     thunkParamTypes.push_back(paramRefsReplacer.getReboundType(type));
     paramRefsReplacer.appendIndexBinding(ParamIndexRefAttr::get(
         i + mentionedParamRefs.size(), thunkParamTypes.back()));
@@ -724,11 +741,9 @@ static CValue convertFunctionGeneratorValue(CValue value, const ExprNode *expr,
   // The thunk metadata and function type will mostly look like `expected`,
   // except for the thunk param types (which also includes clarifying
   // parameters, see TAPCPTTT).
-  auto thunkMetadata = FnMetaOriginDataAttr::get(
-      ctx, reducedExpected.getNumImplicitOriginDecls(),
-      reducedExpected.getCaptureOrigins(),
-      reducedExpected.getIsNestedOriginsReadOnly(),
-      reducedExpected.getDefinesInteriorOrigins());
+  auto thunkMetadata =
+      cast<FnOriginMetadataAttr>(paramRefsReplacer.getReboundAttribute(
+          reducedExpected.getFnOriginMetadata()));
   auto thunkFuncType = sugarCast<FunctionType>(
       paramRefsReplacer.getReboundType(reducedExpected.getValues()));
   SmallVector<ConstraintAttr> thunkBodyConstraints;
@@ -792,15 +807,14 @@ static CValue convertFunctionGeneratorValue(CValue value, const ExprNode *expr,
     // Bind the clarifying parameter (see TAPCPTTT).
     evaluator.appendIndexBinding(ref);
   }
-  for (Type type :
+  for (Type _ :
        ArrayRef(thunkParamTypes).drop_front(mentionedParamRefs.size())) {
     // If there are "remaining input parameters", like in:
     //
     //     alias my_func_alias: def[Y: Bool]() -> None = ...
     //
     // then we leave them unbound (see TARIPNBITM).
-    evaluator.appendIndexBinding(
-        UnboundAttr::get(evaluator.getReboundType(getCanonicalType(type))));
+    evaluator.appendIndexBinding(TypedAttr());
   }
   // Bind the user kernel as the conversion thunk's `callee` input parameter.
   // Both the position (last param) and the explicit
@@ -811,8 +825,7 @@ static CValue convertFunctionGeneratorValue(CValue value, const ExprNode *expr,
   evaluator.appendIndexBinding(calleeParam);
 
   FuncSymbolGenerator symbol = thunk.getBoundSymbolRef(
-      emitter.shared.getEvaluationContext(),
-      ParameterExprArrayAttr::get(ctx, evaluator.getIndexBindings()));
+      emitter.shared.getEvaluationContext(), evaluator.getIndexBindings());
 
   // Finally, cast the result back to the expected type.
   return emitter.emitCResult(ParamOperatorAttr::getRebind(symbol, expected),
@@ -836,16 +849,15 @@ static TypedAttr emitFullConstraintDischarge(PValue generatorValue,
     discharged = KGEN::getDenseBoolArrayAttr(generatorValue.get().getContext(),
                                              indicesToDischarge);
   }
-  return BindParamsAttr::get(
-      generatorValue.get().getContext(), generatorValue.get(),
-      /*paramValues=*/{}, discharged, &shared.getEvaluationContext());
+  return BindParamsAttr::get(generatorValue.get().getContext(),
+                             generatorValue.get(), ArrayRef<TypedAttr>(),
+                             discharged, &shared.getEvaluationContext());
 }
 
-static CValue
-convertGeneratorValue(CValue value, const ExprNode *expr,
-                      GeneratorType expected, IREmitter &emitter,
-                      ExprDest &dest,
-                      ArrayRef<ConstraintAttr> additionalAssumptions = {}) {
+static CValue convertGeneratorValue(CValue value, const ExprNode *expr,
+                                    GeneratorType expected, IREmitter &emitter,
+                                    ExprDest &dest,
+                                    TypedAttr additionalAssumptions) {
   // Constraint discharge (shedding `value`'s body constraints to reach
   // `expected`) is handled up front by `emitZeroCostConvert`.
 
@@ -860,7 +872,7 @@ convertGeneratorValue(CValue value, const ExprNode *expr,
           {PValue(sugarCast<FuncLiteralTypeGeneratorType>(callee.getType())
                       .getFuncSymbolAttr()),
            expr},
-          expected, dest);
+          expected, dest, emitter.shared.noAssumptions);
     }
     return convertFunctionGeneratorValue(value, expr, expectedFnType, emitter,
                                          dest);
@@ -947,7 +959,7 @@ struct ConversionResult {
 static ConversionResult
 classifyEmptyGeneratorToBody(ASTExprAnd<CValue> valueExpr, ASTType requiredType,
                              ASTDecl &declScope,
-                             ArrayRef<ConstraintAttr> additionalAssumptions) {
+                             TypedAttr additionalAssumptions) {
   PValue value = valueExpr.ir.getIfPValue();
   if (!value)
     return ConversionResult::notApplicable();
@@ -977,20 +989,18 @@ classifyEmptyGeneratorToBody(ASTExprAnd<CValue> valueExpr, ASTType requiredType,
   return ConversionResult::scopeDependent(satisfied);
 }
 
-static bool
-canConvertEmptyGeneratorToBody(ASTExprAnd<CValue> valueExpr,
-                               ASTType requiredType, ASTDecl &declScope,
-                               ArrayRef<ConstraintAttr> additionalAssumptions) {
+static bool canConvertEmptyGeneratorToBody(ASTExprAnd<CValue> valueExpr,
+                                           ASTType requiredType,
+                                           ASTDecl &declScope,
+                                           TypedAttr additionalAssumptions) {
   ConversionResult conv = classifyEmptyGeneratorToBody(
       valueExpr, requiredType, declScope, additionalAssumptions);
   return conv.applies() && conv.isConvertible.isTrue();
 }
 
-static ConversionResult
-classifyGeneratorToGenerator(ASTExprAnd<CValue> valueExpr,
-                             GeneratorType requiredGenerator, ASTType rvType,
-                             ASTDecl &declScope,
-                             ArrayRef<ConstraintAttr> additionalAssumptions) {
+static ConversionResult classifyGeneratorToGenerator(
+    ASTExprAnd<CValue> valueExpr, GeneratorType requiredGenerator,
+    ASTType rvType, ASTDecl &declScope, TypedAttr additionalAssumptions) {
   auto rvGeneratorType = sugarDynCast<GeneratorType>(rvType);
   if (!rvGeneratorType)
     return ConversionResult::notApplicable();
@@ -1004,7 +1014,7 @@ classifyGeneratorToGenerator(ASTExprAnd<CValue> valueExpr,
                                declScope, additionalAssumptions);
   // A result that could have depended on `additionalAssumptions` is not safe to
   // cache.
-  if (additionalAssumptions.empty())
+  if (isTriviallyTrueProposition(additionalAssumptions))
     return ConversionResult::scopeIndependent(result);
   return ConversionResult::scopeDependent(result);
 }
@@ -1076,6 +1086,59 @@ class CastRemover : public ParameterReplacer<CastRemover> {
 
   friend class ParameterReplacer<CastRemover>;
 };
+
+/// Rewrites every value of the stdlib `Origin` type to `{}`. `Origin` has no
+/// fields, so this only changes how a value is spelled. The same holds for any
+/// value of a singleton struct type, so this can extend to all of them.
+class SingletonOriginNormalizer
+    : public ParameterReplacer<SingletonOriginNormalizer> {
+  template <typename T>
+  std::conditional_t<std::is_base_of_v<Type, T>, Type, Attribute>
+  doReplace(T value, size_t depth) {
+    using Base =
+        std::conditional_t<std::is_base_of_v<Type, T>, Type, Attribute>;
+    MLIRContext *context = value.getContext();
+    return Base::getFromOpaquePointer(CompilerCaches::getOrCompute(
+        context, &CompilerCaches::originNormalized, value.getAsOpaquePointer(),
+        [&] {
+          Base result = normalizeUncached(value, depth);
+          // A normalized value is its own normalized form.
+          if (result != Base(value))
+            CompilerCaches::insert(context, &CompilerCaches::originNormalized,
+                                   result.getAsOpaquePointer(),
+                                   result.getAsOpaquePointer());
+          return result.getAsOpaquePointer();
+        }));
+  }
+
+  template <typename T>
+  std::conditional_t<std::is_base_of_v<Type, T>, Type, Attribute>
+  normalizeUncached(T value, size_t depth) {
+    // Normalization never turns a non-`Origin` type into `Origin`, so the
+    // check can skip the operands of an `Origin` value.
+    if constexpr (std::is_base_of_v<Attribute, T>) {
+      if (auto typed = dyn_cast<TypedAttr>(value))
+        if (ASTType(typed.getType()).isOriginStruct())
+          return LITStructAttr::get({}, cast<LIT::StructType>(this->replaceImpl(
+                                            typed.getType(), depth)));
+    }
+    SmallVector<Attribute, 16> newAttrs;
+    SmallVector<Type, 16> newTypes;
+    bool changed = false;
+    auto walkFn = [&](auto value, SmallVectorImpl<decltype(value)> &values) {
+      auto newValue = this->replaceImpl(value, depth);
+      changed |= newValue != value;
+      values.push_back(newValue);
+    };
+    value.walkImmediateSubElements(
+        [&](Attribute attr) { walkFn(attr, newAttrs); },
+        [&](Type type) { walkFn(type, newTypes); });
+    return changed ? value.replaceImmediateSubElements(newAttrs, newTypes)
+                   : value;
+  }
+
+  friend class ParameterReplacer<SingletonOriginNormalizer>;
+};
 } // namespace
 
 // Returns true if `fromParam` and `toParam` denote the same parameter value up
@@ -1141,11 +1204,10 @@ isValidUpCastToTypeType(SharedState &shared, ASTType fromType, ASTType toType) {
 /// match is intentionally looser than `getWithoutBodyConstraints()` equality.
 static bool canZeroCostConvertFnTypes(FnTypeGeneratorType from,
                                       FnTypeGeneratorType to) {
-  // If the fn meta data mismatches (different arg conventions, effects, or
-  // origin metadata), return false. Capture origins are excluded from the
-  // comparison (it will be deleted anyway in the near future).
-  if (withoutCaptureOrigins(from.getFnMetadata()) !=
-      withoutCaptureOrigins(to.getFnMetadata()))
+  // Capture origins and refined accesses do not affect representation.
+  // Refined accesses are checked for subtyping below.
+  if (withoutRepresentationOnlyOriginMetadata(from.getFnMetadata()) !=
+      withoutRepresentationOnlyOriginMetadata(to.getFnMetadata()))
     return false;
 
   // Allow signature types to be converted for free if they differ only in
@@ -1159,6 +1221,13 @@ static bool canZeroCostConvertFnTypes(FnTypeGeneratorType from,
 
   for (auto [idx, fromTy, toTy, conv] : llvm::enumerate(
            from.getArguments(), to.getArguments(), from.getArgConventions())) {
+    // Access refinements do not change representation, but conversion must
+    // preserve their semantic promise. For example, `accesses(imm x)` can
+    // convert to an unrestricted `mut x` type, but not the reverse.
+    if (!areArgumentAccessesSubtype(cast<FuncType>(from.getBody()), idx,
+                                    cast<FuncType>(to.getBody()), idx))
+      return false;
+
     Type fromCmpTy = RefType::stripRefConvention(fromTy, conv);
     Type toCmpTy = RefType::stripRefConvention(toTy, conv);
     if (!ASTType(fromCmpTy).isEqualCanon(toCmpTy))
@@ -1184,18 +1253,23 @@ static bool canZeroCostConvertFnTypes(FnTypeGeneratorType from,
 static TriBool
 canZeroCostConvertImpl(ASTType sugaredFromType, ASTType sugaredToType,
                        SharedState &shared, ASTDecl &declScope,
-                       ArrayRef<ConstraintAttr> additionalAssumptions,
+                       TypedAttr additionalAssumptions,
                        SmallVectorImpl<ConstraintAttr> *unprovenConstraints) {
   if (sugaredFromType.isEqualCanon(sugaredToType))
     return TriBool::yes(); // No rebind needed!
+
+  // Types that differ only in how they spell an `Origin` value are the same.
+  SingletonOriginNormalizer originNormalizer;
+  if (originNormalizer.replace(getCanonicalType(sugaredFromType)) ==
+      originNormalizer.replace(getCanonicalType(sugaredToType)))
+    return TriBool::yes();
 
   // A conditional type `A if c else B` is the same type as the arm that the
   // scope's assumptions select, so converting to or from that arm is free.
   if (sugarIsa<ParamType>(sugaredFromType) ||
       sugarIsa<ParamType>(sugaredToType)) {
-    SmallVector<ConstraintAttr> assumptions =
-        ASTDecl::getAssumptionsFromScope(&declScope);
-    llvm::append_range(assumptions, additionalAssumptions);
+    TypedAttr assumptions = conjoinAssumptions(declScope.getScopeAssumptions(),
+                                               additionalAssumptions);
     Type refinedFrom = maybeRefineCondTypeWithAssumptions(
         sugaredFromType.mlirType, assumptions);
     Type refinedTo =
@@ -1218,6 +1292,11 @@ canZeroCostConvertImpl(ASTType sugaredFromType, ASTType sugaredToType,
   // fn type is non-struct type (but should it?)
   if (sugarIsa<FnLiteralTypeGeneratorMetaType>(fromType) &&
       sugarIsa<NonStructTypeType>(toType))
+    return TriBool::yes();
+
+  // Any thin function, parametric or not, upcasts to `!kgen.any_fn_ptr`.
+  if (sugarIsa<AnyFnPtrType>(toType) &&
+      FnOrFnLiteralTypeGeneratorType::tryGet(fromType))
     return TriBool::yes();
 
   // Check for param type conversions.
@@ -1379,10 +1458,10 @@ canZeroCostConvertImpl(ASTType sugaredFromType, ASTType sugaredToType,
                                  additionalAssumptions, unprovenConstraints);
 }
 
-TriBool
-IREmitter::canZeroCostConvert(ASTType sugaredFromType, ASTType sugaredToType,
-                              SharedState &shared, ASTDecl &declScope,
-                              ArrayRef<ConstraintAttr> additionalAssumptions) {
+TriBool IREmitter::canZeroCostConvert(ASTType sugaredFromType,
+                                      ASTType sugaredToType,
+                                      SharedState &shared, ASTDecl &declScope,
+                                      TypedAttr additionalAssumptions) {
   return canZeroCostConvertImpl(sugaredFromType, sugaredToType, shared,
                                 declScope, additionalAssumptions,
                                 /*unprovenConstraints=*/nullptr);
@@ -1489,15 +1568,15 @@ findCommonType(ASTExprAnd<CValue> val1, ASTExprAnd<CValue> val2,
   // If there is one __merge_with__ method, then we use that if the other type
   // converts to the result value.
   if (lhsMWPV) {
-    if (IREmitter::canImplicitlyConvertToType(val2, lhsMPType,
-                                              emitter.declScope))
+    if (IREmitter::canImplicitlyConvertToType(
+            val2, lhsMPType, emitter.declScope, emitter.shared.noAssumptions))
       return succeed(lhsMPType, lhsMWPV, PValue());
     result = lhsMPType;
     return {CTR_MergeWithConvertFail, lhsMWPV, PValue()};
   }
   if (rhsMWPV) {
-    if (IREmitter::canImplicitlyConvertToType(val1, rhsMPType,
-                                              emitter.declScope))
+    if (IREmitter::canImplicitlyConvertToType(
+            val1, rhsMPType, emitter.declScope, emitter.shared.noAssumptions))
       return succeed(rhsMPType, PValue(), rhsMWPV);
     result = rhsMPType;
     return {CTR_MergeWithConvertFail, PValue(), rhsMWPV};
@@ -1507,9 +1586,11 @@ findCommonType(ASTExprAnd<CValue> val1, ASTExprAnd<CValue> val2,
   // type.  If so, convert to that.
   if (contextualType) {
     if (IREmitter::canImplicitlyConvertToType(val1, contextualType,
-                                              emitter.declScope) &&
+                                              emitter.declScope,
+                                              emitter.shared.noAssumptions) &&
         IREmitter::canImplicitlyConvertToType(val2, contextualType,
-                                              emitter.declScope))
+                                              emitter.declScope,
+                                              emitter.shared.noAssumptions))
       return succeed(contextualType);
   }
 
@@ -1518,10 +1599,10 @@ findCommonType(ASTExprAnd<CValue> val1, ASTExprAnd<CValue> val2,
   // If one type implicit converts to the other, then the other is a common
   // type.  Don't do this if both convert to each other, this would be
   // ambiguous.
-  bool isConvertibleToType2 =
-      IREmitter::canImplicitlyConvertToType(val1, type2, emitter.declScope);
-  bool isConvertibleToType1 =
-      IREmitter::canImplicitlyConvertToType(val2, type1, emitter.declScope);
+  bool isConvertibleToType2 = IREmitter::canImplicitlyConvertToType(
+      val1, type2, emitter.declScope, emitter.shared.noAssumptions);
+  bool isConvertibleToType1 = IREmitter::canImplicitlyConvertToType(
+      val2, type1, emitter.declScope, emitter.shared.noAssumptions);
   if (isConvertibleToType2 && !isConvertibleToType1)
     return succeed(type2);
   if (isConvertibleToType1 && !isConvertibleToType2)
@@ -1537,10 +1618,10 @@ findCommonType(ASTExprAnd<CValue> val1, ASTExprAnd<CValue> val2,
   auto type2Nonmat = type2.getNonmaterializableTarget(emitter.shared);
   if (type1Nonmat)
     type2ConvertsToType1Nonmat = IREmitter::canImplicitlyConvertToType(
-        val2, type1Nonmat, emitter.declScope);
+        val2, type1Nonmat, emitter.declScope, emitter.shared.noAssumptions);
   if (type2Nonmat)
     type1ConvertsToType2Nonmat = IREmitter::canImplicitlyConvertToType(
-        val1, type2Nonmat, emitter.declScope);
+        val1, type2Nonmat, emitter.declScope, emitter.shared.noAssumptions);
 
   if (type2ConvertsToType1Nonmat && !type1ConvertsToType2Nonmat)
     return succeed(type1Nonmat);
@@ -1714,8 +1795,12 @@ PValue IREmitter::emitZeroCostConvert(PValue value, ASTType toType,
     return TypeParamAttr::get(ASTType(value), toType);
 
   if (auto actual = sugarDynCast<FnLiteralTypeGeneratorType>(value.getType()))
-    if (auto expected = sugarDynCast<FnTypeGeneratorType>(toType))
-      return ParamOperatorAttr::getRebind(actual.getFuncSymbolAttr(), expected);
+    if (sugarIsa<FnTypeGeneratorType, AnyFnPtrType>(toType))
+      return ParamOperatorAttr::getRebind(actual.getFuncSymbolAttr(), toType);
+
+  if (auto actual = sugarDynCast<FnTypeGeneratorType>(value.getType()))
+    if (sugarIsa<AnyFnPtrType>(toType))
+      return ParamOperatorAttr::getRebind(value, toType);
 
   // Shedding a generator body constraint requires BindParams discharge so the
   // value's own type drops the obligation. Instead of figuring out which subset
@@ -1757,10 +1842,11 @@ static bool checkMLIRTypeConformance(SharedState &shared, SMLoc loc,
                                      TraitType trait) {
   // Use a special wrapper decl in the builtins as stubs.
   ASTType wrapperType = shared.getBuiltinStubsMLIRType(loc);
+  ASTDecl *wrapperDecl = wrapperType.getDecl(shared);
   return wrapperType
-      .doesConformTo(
-          trait, shared,
-          ASTDecl::getAssumptionsFromScope(wrapperType.getDecl(shared)))
+      .doesConformTo(trait, shared,
+                     wrapperDecl ? wrapperDecl->getScopeAssumptions()
+                                 : shared.noAssumptions)
       .isTrue();
 }
 
@@ -1798,7 +1884,8 @@ PValue IREmitter::bindNonStructTypeToTrait(ASTExprAnd<CValue> value,
   // Explicitly check that the wrapper conforms to the trait so that
   // conformances & special functions may be generated.  __MLIRType has only
   // unconditional conformances, so no caller scope is needed.
-  if (!wrapperType.doesConformTo(trait, shared, {}).isTrue()) {
+  if (!wrapperType.doesConformTo(trait, shared, shared.noAssumptions)
+           .isTrue()) {
     MojoInflightDiag diag =
         shared.emitError(value.expr->getLoc(), "cannot bind MLIR type ")
         << mlirType << " to trait " << ASTType(trait);
@@ -1817,6 +1904,18 @@ PValue IREmitter::bindNonStructTypeToTrait(ASTExprAnd<CValue> value,
   return TypeParamAttr::get(boundWrapper, mlirType, trait);
 }
 
+/// Returns whether a closure that conforms to `src` may be rebound to `tgt`.
+///
+/// TODO: implement trait hierarchy
+static bool canRebindClosureConvention(SharedState &shared, TraitSymbolAttr src,
+                                       TraitSymbolAttr tgt) {
+  std::optional<ArgConvention> srcConvention =
+      shared.getClosureTraitConvention(src);
+  std::optional<ArgConvention> tgtConvention =
+      shared.getClosureTraitConvention(tgt);
+  return srcConvention && tgtConvention && *srcConvention == *tgtConvention;
+}
+
 //===----------------------------------------------------------------------===//
 // Generalized Implicit Conversions
 //===----------------------------------------------------------------------===//
@@ -1825,7 +1924,7 @@ PValue IREmitter::bindNonStructTypeToTrait(ASTExprAnd<CValue> value,
 /// which rules out the conversion outright. Otherwise return a TraitType with
 /// the verified closure trait dropped.
 ///
-/// FIXME: this does not handle cond. conf. on closure trait.
+// FIXME: this does not handle cond. conf. on closure trait.
 static FailureOr<TraitType> verifyClosureTrait(SharedState &shared,
                                                ASTType concreteType,
                                                TraitType trait,
@@ -1843,6 +1942,8 @@ static FailureOr<TraitType> verifyClosureTrait(SharedState &shared,
       auto sourceTrait = concreteType.getProvidedTrait(shared);
       if (TraitSymbolAttr src = extractClosureSymbol(shared, sourceTrait);
           src && src != tgt) {
+        if (!canRebindClosureConvention(shared, src, tgt))
+          return failure();
         FnTypeGeneratorType srcSig = shared.getClosureFnSigWithoutSelf(src);
         FnTypeGeneratorType tgtSig = shared.getClosureFnSigWithoutSelf(tgt);
         SyntheticNode node(declScope->getLoc());
@@ -1882,6 +1983,11 @@ IREmitter::emitClosureTraitConversion(ASTExprAnd<CValue> typeVal,
     TraitType srcTrait = ASTType(srcTypeVal).getProvidedTrait(shared);
     if (TraitSymbolAttr src = extractClosureSymbol(shared, srcTrait);
         src && src != tgt) {
+      // NOTE: keep this in sync with `verifyClosureTrait`.
+      if (!canRebindClosureConvention(shared, src, tgt)) {
+        emitError(typeVal.expr->getLoc(), "can not convert");
+        return PValue();
+      }
       FnTypeGeneratorType srcSig = shared.getClosureFnSigWithoutSelf(src);
       FnTypeGeneratorType tgtSig = shared.getClosureFnSigWithoutSelf(tgt);
       if (canZeroCostConvertFnTypes(srcSig, tgtSig))
@@ -1917,10 +2023,9 @@ canMetaTypeUpCastToImpl(SharedState &shared, SMLoc loc, ASTType fromType,
                         bool *scopeDependent,
                         SmallVectorImpl<ConstraintAttr> *unsatConstraints) {
   auto conformanceVerdict = [&](ASTType type, TraitType trait) {
-    // Owned, not an ArrayRef: `getAssumptionsFromScope` returns by value.
-    SmallVector<ConstraintAttr> assumptions =
-        ASTDecl::getAssumptionsFromScope(declScope);
-    if (scopeDependent && !assumptions.empty())
+    TypedAttr assumptions =
+        declScope ? declScope->getScopeAssumptions() : shared.noAssumptions;
+    if (scopeDependent && !isTriviallyTrueProposition(assumptions))
       *scopeDependent = true;
     if (!unsatConstraints)
       return type.doesConformTo(trait, shared, assumptions);
@@ -2095,8 +2200,8 @@ struct ConversionNonYesReason {
 /// CAUTION: This must line up with `IREmitter::emitImplicitConversionToType`!!!
 static TriBool classifyImplicitConversionImpl(
     ASTExprAnd<CValue> value, ASTType requiredType, ASTDecl &declScope,
-    ArrayRef<ConstraintAttr> additionalAssumptions,
-    DeferredTypingContext *deferralCtx, ConversionNonYesReason *reason) {
+    TypedAttr additionalAssumptions, DeferredTypingContext *deferralCtx,
+    ConversionNonYesReason *reason) {
   auto &shared = declScope.getShared();
   assert(value.ir && "Should only query valid values");
   ASTType rvType = value.ir.getRValueType();
@@ -2281,8 +2386,7 @@ static TriBool classifyImplicitConversionImpl(
 
 TriBool IREmitter::classifyImplicitConversion(
     ASTExprAnd<CValue> value, ASTType requiredType, ASTDecl &declScope,
-    ArrayRef<ConstraintAttr> additionalAssumptions,
-    DeferredTypingContext *deferralCtx) {
+    TypedAttr additionalAssumptions, DeferredTypingContext *deferralCtx) {
   return classifyImplicitConversionImpl(value, requiredType, declScope,
                                         additionalAssumptions, deferralCtx,
                                         /*reason=*/nullptr);
@@ -2291,8 +2395,7 @@ TriBool IREmitter::classifyImplicitConversion(
 IREmitter::ImplicitConversionResult
 IREmitter::classifyImplicitConversionWithDetails(
     ASTExprAnd<CValue> value, ASTType requiredType, ASTDecl &declScope,
-    ArrayRef<ConstraintAttr> additionalAssumptions,
-    DeferredTypingContext *deferralCtx) {
+    TypedAttr additionalAssumptions, DeferredTypingContext *deferralCtx) {
   ConversionNonYesReason reason;
   TriBool verdict = classifyImplicitConversionImpl(
       value, requiredType, declScope, additionalAssumptions, deferralCtx,
@@ -2392,8 +2495,7 @@ IREmitter::emitTypeValueUpCastToTrait(ASTExprAnd<CValue> valueExpr,
       }
       // Inapplicable, fails back to the simple case.
       if (concreteType
-              .doesConformTo(traitType, shared,
-                             ASTDecl::getAssumptionsFromScope(&declScope))
+              .doesConformTo(traitType, shared, declScope.getScopeAssumptions())
               .isTrue()) {
         // This is just the trait itself, not a conformance, just upcast.
         return PValue(TypeParamAttr::get(ASTType(typePValue), anyTrait));
@@ -2410,9 +2512,10 @@ IREmitter::emitTypeValueUpCastToTrait(ASTExprAnd<CValue> valueExpr,
 /// implicit promotions like origin conversions.
 ///
 /// CAUTION: This method must line up with `canImplicitlyConvertToType`!!!
-CValue IREmitter::emitImplicitConversionToType(
-    ASTExprAnd<CValue> valueExpr, ASTType requiredType, ExprDest &dest,
-    ArrayRef<ConstraintAttr> additionalAssumptions) {
+CValue
+IREmitter::emitImplicitConversionToType(ASTExprAnd<CValue> valueExpr,
+                                        ASTType requiredType, ExprDest &dest,
+                                        TypedAttr additionalAssumptions) {
   CValue value = valueExpr.ir;
   const ExprNode *expr = valueExpr.expr;
 
@@ -2530,8 +2633,6 @@ CValue IREmitter::emitImplicitConversionToType(
                                      dest, additionalAssumptions);
   }
 
-  assert(llvm::none_of(requiredType.getParamBindings(),
-                       llvm::IsaPred<UnboundAttr>));
   //  We disable implicit conversions to prevent converting T -> S -> U in
   //  one step, and to avoid infinite conversion cycles.
   return emitConstructorCall(requiredType,
@@ -2561,7 +2662,8 @@ TypedAttr IREmitter::emitStringExprAsDataToStr(CValue val, ExprNode *expr,
   // Convert to StringSpan if not already.
   auto stringSpanType = shared.lookupBuiltinType("StringSpan", declScope, loc);
   if (val.getType().getDecl(shared) != stringSpanType.getDecl(shared)) {
-    if (!canImplicitlyConvertToType({val, expr}, stringSpanType, declScope)) {
+    if (!canImplicitlyConvertToType({val, expr}, stringSpanType, declScope,
+                                    shared.noAssumptions)) {
       emitError(expr->getLoc()) << "cannot implicitly convert " << val.getType()
                                 << " to a `StringSpan`";
       return {};

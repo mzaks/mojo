@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import http.client
 import json
@@ -24,7 +25,7 @@ import resource
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from typing import Any, TypeVar
 
 import numpy as np
@@ -37,6 +38,8 @@ from transformers import (
     PreTrainedTokenizerFast,
 )
 
+from .backend_names import SERVER_READY_PATH_MAP
+
 logger = logging.getLogger(__name__)
 
 # Model paths for which the best-effort ``AutoConfig`` architecture probe has
@@ -47,7 +50,7 @@ _reported_autoconfig_failures: set[str] = set()
 
 
 @contextlib.contextmanager
-def _quiet_hf_hub_retries() -> Iterator[None]:
+def _quiet_hf_hub_retries() -> Generator[None]:
     """Silence ``huggingface_hub``'s HTTP-retry warnings for a block.
 
     The best-effort Hub lookups here (revision resolution, the architecture
@@ -83,6 +86,13 @@ def exceeds_deadline(seconds: float, deadline_ns: int | None) -> bool:
     return time.perf_counter_ns() + int(seconds * 1e9) > deadline_ns
 
 
+async def hold_until_deadline(end_time_ns: int | None) -> None:
+    """Sleep until a ``perf_counter_ns`` deadline; return at once if unbounded."""
+    remaining_s = deadline_remaining_s(end_time_ns)
+    if remaining_s:
+        await asyncio.sleep(remaining_s)
+
+
 def deadline_passed(end_time_ns: int | None) -> bool:
     """Return True if the ``perf_counter_ns`` deadline has been reached."""
     return end_time_ns is not None and time.perf_counter_ns() >= end_time_ns
@@ -101,7 +111,7 @@ def openai_bearer_auth_headers() -> Mapping[str, str]:
 def wait_for_server_ready(
     host: str,
     port: int,
-    path: str = "health",
+    path: str | None = None,
     *,
     timeout_s: int = 120 * 60,
     interval_s: float = 5.0,
@@ -110,6 +120,10 @@ def wait_for_server_ready(
     base_url: str | None = None,
 ) -> float:
     """Polls ``http://<host>:<port>/<path>`` until it responds with HTTP 200.
+
+    *path* defaults to the backend's entry in
+    :data:`~max.benchmark.benchmark_shared.backend_names.SERVER_READY_PATH_MAP`,
+    else ``health``.
 
     Always attempts at least one request, even when ``timeout_s == 0``, so
     standalone callers get a fast error on misconfigured ``host``/``port``.
@@ -136,6 +150,8 @@ def wait_for_server_ready(
     # TODO: remove once BENTO-168 is fixed
     if backend == "mcloud":
         return 0.0
+    if path is None:
+        path = SERVER_READY_PATH_MAP.get(backend, "health")
     headers: Mapping[str, str] = {}
     if base_url is not None:
         url = f"{base_url.rstrip('/')}/{path}"

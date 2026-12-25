@@ -1,6 +1,5 @@
 load("@bazel_skylib//rules:build_test.bzl", "build_test")
 load("//bazel:api.bzl", "mojo_test")
-load("//max/kernels/src:deprecations.bzl", "IGNORED_POINTER_DEPRECATIONS_COPTS")
 
 package(default_visibility = ["//max:consumers"])
 
@@ -12,7 +11,6 @@ mojo_test(
         "test_allreduce.mojo",
         "test_multimem_allreduce.mojo",
     ],
-    copts = IGNORED_POINTER_DEPRECATIONS_COPTS,
     exec_properties = {
         "test.resources:gpu-memory": "4",
     },
@@ -41,7 +39,6 @@ mojo_test(
         "test_multimem_reducescatter.mojo",
         "test_reducescatter.mojo",
     ],
-    copts = IGNORED_POINTER_DEPRECATIONS_COPTS,
     exec_properties = {
         "test.resources:gpu-memory": "3",
     },
@@ -71,7 +68,6 @@ _GPU_MEMORY = {
     "test_allreduce.mojo": "4",
     "test_allgather_rmsnorm_mxfp8.mojo": "6",
     "test_allgather.mojo": "3",
-    "test_allgather_rows_slice.mojo": "3",
     "test_allgather_rmsnorm.mojo": "3",
     "test_broadcast.mojo": "3",
     "test_kernel_load_gate_nested.mojo": "2",
@@ -83,11 +79,11 @@ _GPU_MEMORY = {
     "test_scatter.mojo": "3",
     "test_broadcast_subgroup.mojo": "2",
     "test_ep_ord_r_completion.mojo": "2",
-    "test_multicast_window.mojo": "1",
     # MXFP8 rows at 8 ranks x 8,168 tokens need about 2.6 GB.
     "test_ep_dispatch_prefill_send.mojo": "4",
     "test_kernel_load_gate.mojo": "2",
     "test_ep_p2p_small_path.mojo": "2",
+    "test_ep_p2p_small_nv_mxfp8.mojo": "4",
 }
 
 # Platform constraints for tests that do not run on every multi-GPU host; the
@@ -102,26 +98,39 @@ _TARGET_COMPATIBLE_WITH = {
     }),
     # The warp-per-token dispatch it tests is NVIDIA-only, and its NVFP4
     # quantize needs SM100.
-    "test_ep_dispatch_prefill_send.mojo": select({
-        "//:b200_gpu": ["//:has_multi_gpu"],
+    "test_ep_dispatch_prefill_send.mojo": [
+        "//:b200_gpu",
+        "//:has_multi_gpu",
+    ],
+    # The local all-reduce-mode EP kernels serve NVIDIA and AMD GPUs, and the
+    # test needs one with FP8 conversions.
+    "test_ep_local_allreduce.mojo": select({
+        "//:b200_gpu": ["//:has_gpu"],
+        "//:h100_gpu": ["//:has_gpu"],
+        "//:amd_gpu": ["//:has_gpu"],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
     # The P2P small EP path it tests is AMD-only.
-    "test_ep_p2p_small_path.mojo": select({
-        "//:amd_gpu": ["//:has_multi_gpu"],
-        "//conditions:default": ["@platforms//:incompatible"],
-    }),
-    # The multicast window is NVLS memory, which only SM90+ NVIDIA GPUs map.
-    "test_multicast_window.mojo": select({
-        "//:b200_gpu": ["//:has_multi_gpu"],
-        "//:h100_gpu": ["//:has_multi_gpu"],
-        "//conditions:default": ["@platforms//:incompatible"],
-    }),
+    "test_ep_p2p_small_path.mojo": [
+        "//:amd_gpu",
+        "//:has_multi_gpu",
+    ],
+    # The NVIDIA MXFP8 block-scaled P2P small EP path targets B200 (SM100),
+    # and the test runs the 4-rank EP4 layout.
+    "test_ep_p2p_small_nv_mxfp8.mojo": [
+        "//:b200_gpu",
+        "//:has_4_gpus",
+    ],
 }
 
 # Tests where assertions push register usage past hardware limits,
 # causing CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES on NVIDIA GPUs.
 DISABLE_ASSERTIONS_TESTS = []
+
+# They capture device graphs, which the HAL DeviceContext cannot yet (DRIV-309).
+_REQUIRES_DEVICE_GRAPHS = [
+    "test_allreduce_device_graph.mojo",
+]
 
 # Standalone multi-GPU test: allreduce + RMSNorm + FP8 quantization.
 # Needs multi-GPU constraints, disabled assertions, special env vars,
@@ -130,21 +139,12 @@ mojo_test(
     name = "test_allreduce_residual_rmsnorm.mojo.test",
     size = "large",
     srcs = ["test_allreduce_residual_rmsnorm.mojo"],
-    # The multicast arm's branch in `allreduce_residual_rmsnorm` is compiled in
-    # only under this define, so the target that exercises the boundary sets it.
-    copts = IGNORED_POINTER_DEPRECATIONS_COPTS + [
-        "-D",
-        "MODULAR_MULTICAST_ALLREDUCE_RMS_NORM=1",
-    ],
     enable_assertions = False,  # MSTDL-2301: register pressure
     exec_properties = {
         "test.resources:gpu-memory": "3",
     },
     tags = ["gpu"],
-    target_compatible_with = [
-        "//:has_gpu",
-        "//:has_multi_gpu",
-    ],
+    target_compatible_with = ["//:has_multi_gpu"],
     deps = [
         "//max:comm",
         "//max:internal_utils",
@@ -163,15 +163,14 @@ mojo_test(
     name = "test_bundled_allreduce_build_graph.mojo.test",
     size = "large",
     srcs = ["test_bundled_allreduce_build_graph.mojo"],
-    copts = IGNORED_POINTER_DEPRECATIONS_COPTS,
     exec_properties = {
         "test.resources:gpu-memory": "3",
     },
-    tags = ["gpu"],
-    target_compatible_with = [
-        "//:has_gpu",
-        "//:has_multi_gpu",
+    tags = [
+        "gpu",
+        "requires-device-graphs",
     ],
+    target_compatible_with = ["//:has_multi_gpu"],
     deps = [
         "//max:comm",
         "//max:extensibility",
@@ -181,37 +180,25 @@ mojo_test(
     ],
 )
 
-# Standalone test: the multicast residual boundary (allreduce + residual +
-# RMSNorm + 1x128 FP8) against an independent host oracle. The arm exchanges
-# through the team's symmetric window, which needs a device set the fabric can
-# address as one team, so this runs on whatever team the host has: two ranks,
-# and four where four devices exist, which is MiMo-V2's tensor-parallel width.
-# A shape ladder at each of two widths plus five captured-graph replays is a few
-# seconds of GPU time. The arm stores through `multimem`, so it is SM90+ NVIDIA
-# only.
+# The fused allreduce + residual + RMSNorm + FP8 primitive over stable address
+# slots recorded into a collective device graph.
 mojo_test(
-    name = "test_mcast_rmsnorm.mojo.test",
+    name = "test_allreduce_residual_rmsnorm_build_graph.mojo.test",
     size = "large",
-    srcs = ["test_mcast_rmsnorm.mojo"],
-    # The arm these kernels serve is compiled in only under this define, so the
-    # target that owns it sets it.
-    copts = IGNORED_POINTER_DEPRECATIONS_COPTS + [
-        "-D",
-        "MODULAR_MULTICAST_ALLREDUCE_RMS_NORM=1",
-    ],
+    srcs = ["test_allreduce_residual_rmsnorm_build_graph.mojo"],
+    enable_assertions = False,  # MSTDL-2301: register pressure
     exec_properties = {
-        "test.resources:gpu-memory": "2",
+        "test.resources:gpu-memory": "3",
     },
-    main = "test_mcast_rmsnorm.mojo",
-    tags = ["gpu"],
-    target_compatible_with = select({
-        "//:b200_gpu": ["//:has_multi_gpu"],
-        "//:h100_gpu": ["//:has_multi_gpu"],
-        "//conditions:default": ["@platforms//:incompatible"],
-    }),
+    tags = [
+        "gpu",
+        "requires-device-graphs",
+    ],
+    target_compatible_with = ["//:has_multi_gpu"],
     deps = [
         "//max:comm",
-        "//max:internal_utils",
+        "//max:extensibility",
+        "//max:layout",
         "//max:max_mojo",
         "@mojo//:std",
     ],
@@ -223,13 +210,14 @@ mojo_test(
         name = src + ".test",
         size = "medium",  # MI355s only need small
         srcs = [src],
-        copts = IGNORED_POINTER_DEPRECATIONS_COPTS,
         enable_assertions = src not in DISABLE_ASSERTIONS_TESTS,
         exec_properties = {
             "test.resources:gpu-memory": _GPU_MEMORY.get(src, "3"),
         },
         main = src,
-        tags = ["gpu"],
+        tags = ["gpu"] + (
+            ["requires-device-graphs"] if src in _REQUIRES_DEVICE_GRAPHS else []
+        ),
         target_compatible_with = _TARGET_COMPATIBLE_WITH.get(
             src,
             [
@@ -256,13 +244,43 @@ mojo_test(
             "test_allreduce_residual_rmsnorm.mojo",  # Has its own standalone rule above
             "test_enum_like_conformance.mojo",  # Has its own standalone rule below
             "test_allreduce_peer_load_codegen.mojo",  # Host-only rule below
+            "test_lamport_arrive_codegen.mojo",  # Host-only rule below
             "test_bundled_allreduce_build_graph.mojo",  # Has its own standalone rule above
-            "test_mcar_codegen.mojo",  # Host-only codegen rule above
-            "test_mcast_rmsnorm.mojo",  # Has its own standalone rule above
+            "test_allreduce_residual_rmsnorm_build_graph.mojo",  # Has its own standalone rule above
             "test_blocking_driver_calls.mojo",  # One rule per round, below
         ],
     )
 ]
+
+# The two-shot Lamport kernel is the 4xB200 default for large messages, but
+# the glob's target runs on 2 GPUs, so the test's 4-GPU cases run here.
+mojo_test(
+    name = "test_lamport_allreduce_4gpu.mojo.test",
+    size = "medium",
+    srcs = ["test_lamport_allreduce.mojo"],
+    exec_properties = {
+        "test.resources:gpu-memory": "3",
+    },
+    main = "test_lamport_allreduce.mojo",
+    tags = [
+        "gpu",
+        "postsubmit",
+    ],
+    target_compatible_with = [
+        "//:b200_gpu",
+        "//:has_4_gpus",
+    ],
+    deps = [
+        "//max:internal_utils",
+        "//max:kv_cache",
+        "//max:linalg",
+        "//max:max_mojo",
+        "//max:nn",
+        "//max:quantization",
+        "//max:shmem",
+        "@mojo//:std",
+    ],
+)
 
 # One driver call per round, landed in a collective's launch window on the
 # worker a peer's launch is pinned to. The driver does its own blocking, so a
@@ -283,7 +301,6 @@ _BLOCKING_CALL_ROUNDS_HANGING = ["pageable_copy"]
         name = "test_blocking_driver_calls_" + round + ".mojo.test",
         size = "large",
         srcs = ["test_blocking_driver_calls.mojo"],
-        copts = IGNORED_POINTER_DEPRECATIONS_COPTS,
         env = {"BLOCKING_CALL": round},
         exec_properties = {
             "test.resources:gpu-memory": "4",
@@ -330,26 +347,6 @@ mojo_test(
     ],
 )
 
-# Host-only: compiles the multicast boundary's arrival tally for sm_100 and
-# checks the emitted atomic carries acq_rel. No GPU and no device memory: the
-# kernel is built, not run. `_arrive_and_flip` is the one statement whose
-# ordering no correctness test can observe, so it needs a codegen test. Excluded
-# under ASan for the reason its neighbor below is: the instrumented compiler's
-# GPU backend, not host memory, is all ASan would exercise here.
-mojo_test(
-    name = "test_mcar_codegen.mojo.test",
-    srcs = ["test_mcar_codegen.mojo"],
-    target_compatible_with = select({
-        "//:asan": ["@platforms//:incompatible"],
-        "//conditions:default": [],
-    }),
-    deps = [
-        "//max:comm",
-        "//max:max_mojo",
-        "@mojo//:std",
-    ],
-)
-
 # Host-only: compiles the allreduce peer-load helper for gfx950 and checks the
 # asm, so it needs no GPU. Under ASan the test is compiled by the instrumented
 # Mojo compiler, whose gfx950 backend overruns the 900 s compile timeout even
@@ -364,6 +361,19 @@ mojo_test(
         "//:asan": ["@platforms//:incompatible"],
         "//conditions:default": [],
     }),
+    deps = [
+        "//max:comm",
+        "//max:max_mojo",
+        "@mojo//:std",
+    ],
+)
+
+# Host-only: which add the Lamport arrival lowers to for each world size and
+# architecture, by cross-compiling it.
+mojo_test(
+    name = "test_lamport_arrive_codegen.mojo.test",
+    srcs = ["test_lamport_arrive_codegen.mojo"],
+    override_toolchain = "//bazel/internal:nvptx_mojo_toolchain_target",
     deps = [
         "//max:comm",
         "//max:max_mojo",

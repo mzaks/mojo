@@ -90,25 +90,15 @@ public:
   /// refer to an input of the generator.
   ArrayRef<TypedAttr> getParamBindings() const;
 
-  /// Returns true if the parameter binding at `idx` is unresolved, i.e., the
-  /// param value depends on sibling parameters that are unbound.
-  bool isUnresolvedParam(size_t idx) const;
-
-  /// Return true if this type has any unbound parameters.
-  bool hasUnboundParameters() const;
-
   /// Return true if this ASTType is canonically equal (equal ignoring sugar) to
   /// the specified other type.
   bool isEqualCanon(ASTType other) const;
 
-  /// Return true if this is the same as another ASTType are the same, or if
-  /// they match when unbound parameters in the 'this' type are treated as
-  /// the same as the corresponding parameter in the second type.
-  ///    Foo[1] != Foo[2]   but  Bar[?, 1] == Bar[7, 1]
-  bool isEqualAllowingUnbound(ASTType other, SharedState &shared) const;
-
   /// Return true if this is a None type.
   bool isNoneType() const;
+  /// Return true if this type has no values: an `enum` or `union` without
+  /// cases, such as the standard library's `Never`, or `!kgen.never`.
+  bool isUninhabited(SharedState &shared) const;
   /// Return true if this is a TypeCheckError type.
   bool isTypeCheckErrorType() const;
 
@@ -138,21 +128,21 @@ public:
   /// Return the 'kind' of triviality this type possesses for the given
   /// trait: 'Deinitable', 'Copyable', or 'Movable'. Returns `yes` when
   /// provably trivial, `no` when provably non-trivial, and `unknown` when it
-  /// can't be proven (e.g. an unfolded member).
+  /// can't be proven (e.g. an unfolded member). When the member does not fold,
+  /// the assumptions of `scope` can prove it true.
   TriBool isSpecialFunctionTrivial(llvm::SMLoc loc, SpecialFunctionKind kind,
-                                   SharedState &shared) const;
+                                   SharedState &shared, ASTDecl &scope) const;
 
   /// Return true if this type is provably implicitly 'trivially' copyable, as
-  /// defined by its '__copy_ctor_is_trivial' member and whether or not it
-  /// adheres to the ImplicitlyCopyable trait. `scope` is required for the
+  /// defined by its '__unsafe_is_trivially_copyable' member and whether or not
+  /// it adheres to the ImplicitlyCopyable trait. `scope` is required for the
   /// same reason as `isImplicitlyCopyable`'s.
   bool isProvablyImplicitlyTriviallyCopyable(llvm::SMLoc loc,
                                              SharedState &shared,
                                              ASTDecl &scope) const;
 
-  /// Return true if this type is implicitly/explicitly copyable, either because
-  /// it is trivial or conforms to (Implicitly)Copyable trait. Note:
-  /// this resolves the body of a struct type.
+  /// Return true for raw MLIR types and types that conform to the corresponding
+  /// (Implicitly)Copyable trait.
   ///
   /// `scope` is required so where-clause assumptions from the scope are used
   /// to prove conditional conformances (e.g., a synthesized copy ctor's
@@ -172,18 +162,13 @@ public:
   /// to prove conditional conformances.
   bool isMovable(llvm::SMLoc loc, SharedState &shared, ASTDecl &scope) const;
 
-  /// Return true if this type is trivial register passable
-  /// or conforms to TrivialRegisterPassable trait.
-  /// Note: this resolves the body of a struct type.
-  bool isTrivialRegisterType(llvm::SMLoc loc, SharedState &shared) const;
-
   TraitType getProvidedTrait(SharedState &shared);
 
   /// Check whether this type conforms to the specified trait, returning a
   /// 3-state result. This uses the concrete type's parameter bindings to
   /// evaluate any conditional trait conformances.
   ///
-  /// When callerAssumptions is non-empty, where-clause assumptions are used
+  /// The `callerAssumptions` set (see `LIT::buildAssumptions`) is used
   /// to prove unfoldable conformance constraints (e.g., a where clause
   /// `AllWritable[*types]` can prove a Tuple's conditional Writable
   /// conformance).
@@ -194,13 +179,13 @@ public:
   /// - `unknown` if conformance depends on constraints that cannot be
   ///   evaluated statically
   TriBool doesConformTo(TraitType trait, SharedState &shared,
-                        ArrayRef<ConstraintAttr> callerAssumptions) const;
+                        TypedAttr callerAssumptions) const;
 
   /// Same, additionally collecting the problematic constraints so a diagnosing
   /// caller can name them.
-  ConstraintResult
-  doesConformToWithDetails(TraitType trait, SharedState &shared,
-                           ArrayRef<ConstraintAttr> callerAssumptions) const;
+  ConstraintResult doesConformToWithDetails(TraitType trait,
+                                            SharedState &shared,
+                                            TypedAttr callerAssumptions) const;
 
   /// Given a standard trait like Copyable, look up the conformance.  On
   /// success, the ASTDecl of the trait itself is returned, it is otherwise
@@ -208,13 +193,13 @@ public:
   std::pair<TriBool, ASTDecl *>
   conformsToBuiltinTrait(StringRef traitName, llvm::SMLoc loc,
                          SharedState &shared,
-                         ArrayRef<ConstraintAttr> callerAssumptions) const;
+                         TypedAttr callerAssumptions) const;
 
   /// This returns true if the current type unconditionally conforms to the
   /// specified builtin trait, e.g. "Movable".
-  bool provenConformsToBuiltinTrait(
-      StringRef traitName, llvm::SMLoc loc, SharedState &shared,
-      ArrayRef<ConstraintAttr> callerAssumptions) const;
+  bool provenConformsToBuiltinTrait(StringRef traitName, llvm::SMLoc loc,
+                                    SharedState &shared,
+                                    TypedAttr callerAssumptions) const;
 
   /// Given a reference, return the element as an ASTType.  This aborts
   /// if the current type isn't a reference.
@@ -375,12 +360,18 @@ struct ASTTypePrinterContext {
   /// prints `Self` in place of the fully-expanded form.
   ASTType selfType = {};
 
-  /// Set to true when printing a closure trait signature.
-  bool isClosureSignature = false;
+  /// When printing a closure trait signature, the `self` convention the trait
+  /// selects. Null for a `thin` or plain function type, so its presence also
+  /// marks the signature as a closure's.
+  std::optional<KGEN::ArgConvention> closureConvention;
 
   /// When non-null, parameter expressions are deduplicated into this context
   /// while printing.
   DedupContext *dedup = nullptr;
+
+  /// Set to true when printing the body of a struct type generator, so that a
+  /// reference to an input of the generator prints as `_`.
+  bool printGeneratorInputsAsUnbound = false;
 
   ASTTypePrinterContext() {}
   ASTTypePrinterContext(SharedState *shared) : shared(shared) {}

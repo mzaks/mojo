@@ -1024,9 +1024,9 @@ def test_conv_gpu_scale_epilogue[
         input_tt,
         filter_tt,
         out_epilogue_tt,
-        IndexList[2](1, 1),
-        IndexList[2](1, 1),
-        IndexList[4](pad, pad, pad, pad),
+        Coord(1, 1),
+        Coord(1, 1),
+        Coord(pad, pad, pad, pad),
         1,
         ctx,
         compute_fn=scale_compute,
@@ -1040,9 +1040,9 @@ def test_conv_gpu_scale_epilogue[
         input_tt,
         filter_tt,
         out_ref_tt,
-        IndexList[2](1, 1),
-        IndexList[2](1, 1),
-        IndexList[4](pad, pad, pad, pad),
+        Coord(1, 1),
+        Coord(1, 1),
+        Coord(pad, pad, pad, pad),
         1,
         ctx,
     )
@@ -1136,9 +1136,9 @@ def test_conv_gpu_additive_epilogue[
         input_tt,
         filter_tt,
         out_epilogue_tt,
-        IndexList[2](1, 1),
-        IndexList[2](1, 1),
-        IndexList[4](pad, pad, pad, pad),
+        Coord(1, 1),
+        Coord(1, 1),
+        Coord(pad, pad, pad, pad),
         1,
         ctx,
         compute_fn=add_bias_compute,
@@ -1152,9 +1152,9 @@ def test_conv_gpu_additive_epilogue[
         input_tt,
         filter_tt,
         out_ref_tt,
-        IndexList[2](1, 1),
-        IndexList[2](1, 1),
-        IndexList[4](pad, pad, pad, pad),
+        Coord(1, 1),
+        Coord(1, 1),
+        Coord(pad, pad, pad, pad),
         1,
         ctx,
     )
@@ -1248,9 +1248,9 @@ def test_conv_gpu_residual[
         input_tt,
         filter_tt,
         out_residual_tt,
-        IndexList[2](1, 1),
-        IndexList[2](1, 1),
-        IndexList[4](pad, pad, pad, pad),
+        Coord(1, 1),
+        Coord(1, 1),
+        Coord(pad, pad, pad, pad),
         1,
         ctx,
         source_dev.unsafe_ptr().as_unsafe_any_origin(),
@@ -1265,9 +1265,9 @@ def test_conv_gpu_residual[
         input_tt,
         filter_tt,
         out_ref_tt,
-        IndexList[2](1, 1),
-        IndexList[2](1, 1),
-        IndexList[4](pad, pad, pad, pad),
+        Coord(1, 1),
+        Coord(1, 1),
+        Coord(pad, pad, pad, pad),
         1,
         ctx,
     )
@@ -1371,9 +1371,9 @@ def test_conv_gpu_residual_diag_no_lambda[
         input_tt,
         filter_tt,
         out_tt,
-        IndexList[2](1, 1),
-        IndexList[2](1, 1),
-        IndexList[4](pad, pad, pad, pad),
+        Coord(1, 1),
+        Coord(1, 1),
+        Coord(pad, pad, pad, pad),
         1,
         ctx,
         source_dev.unsafe_ptr().as_unsafe_any_origin(),
@@ -1503,9 +1503,9 @@ def test_conv_gpu_residual_with_bias[
         input_tt,
         filter_tt,
         out_tt,
-        IndexList[2](1, 1),
-        IndexList[2](1, 1),
-        IndexList[4](pad, pad, pad, pad),
+        Coord(1, 1),
+        Coord(1, 1),
+        Coord(pad, pad, pad, pad),
         1,
         ctx,
         source_dev.unsafe_ptr().as_unsafe_any_origin(),
@@ -1977,6 +1977,13 @@ def main() raises:
         # ============================================================
         print("\n--- Native TMA Residual Add ---")
         test_conv_gpu_residual[1, 16, 16, 512, 3, 3, 512, 1, "3x3_512_res"](ctx)
+        # Batch 2: the epilogue's (m, n) -> (n, h, w, c) split divides by H*W.
+        test_conv_gpu_scale_epilogue[
+            2, 16, 32, 256, 3, 3, 256, 1, "3x3_batch2"
+        ](ctx)
+        test_conv_gpu_residual[2, 16, 32, 256, 3, 3, 256, 1, "3x3_batch2_res"](
+            ctx
+        )
         test_conv_gpu_residual[
             1, 32, 32, 512, 3, 3, 256, 1, "3x3_512to256_res"
         ](ctx)

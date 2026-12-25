@@ -48,7 +48,7 @@ from layout import (
 from nn.attention.gpu.nvidia.common import (
     OptionalPointer,
 )
-from nn.attention.mha_mask import MHAMask
+from nn.attention.mha_mask import CausalMask, MHAMask, NullMask
 from nn.attention.mha_operand import MHAOperand
 from std.utils.numerics import get_accum_type
 from std.utils.static_tuple import StaticTuple
@@ -254,9 +254,8 @@ struct MLA_SM100_Decode_KV_BF16[
     ):
         # SlidingWindowCausalMask is supported ONLY by the native FP8 backend
         # (MLA_SM100_Decode_QKV_FP8). Reject it here at comptime.
-        comptime _mask_type_name: String = Self.MaskType.get_type_name()
         comptime assert (
-            _mask_type_name == "NullMask" or _mask_type_name == "CausalMask"
+            Self.MaskType == NullMask or Self.MaskType == CausalMask
         ), (
             "MLA_SM100_Decode_KV_BF16 only supports NullMask and CausalMask."
             " Sliding window is supported only by MLA_SM100_Decode_QKV_FP8"
@@ -285,8 +284,8 @@ struct MLA_SM100_Decode_KV_BF16[
             rebind[
                 ImmPointer[
                     Scalar[Self.ValidLengthType.dtype],
-                    ImmutAnyOrigin,
-                    address_space=.GENERIC,
+                    ImmAnyOrigin,
+                    address_space=.generic,
                 ]
             ](valid_length.value()),
             q_max_seq_len,
@@ -331,7 +330,7 @@ struct MLA_SM100_Decode_KV_BF16[
                 return  # This query position doesn't exist for this batch
         var q_smem = external_memory[
             Scalar[Self.q_type],
-            address_space=.SHARED,
+            address_space=.shared,
             alignment=128,
             name="mha_dynamic_shared_memory",
         ]()
@@ -467,7 +466,7 @@ struct MLA_SM100_Decode_KV_BF16[
         if warp_idx < 4:  # softmax warpgroup
             warpgroup_reg_alloc[num_reg_softmax]()
             Self.Common_MLA_Op.Softmax(
-                ptr_tmem_addr[0],
+                ptr_tmem_addr[],
                 s_bars,
                 p_bars,
                 kv_smem.unsafe_bitcast[
@@ -489,7 +488,7 @@ struct MLA_SM100_Decode_KV_BF16[
         elif warp_idx >= 4 and warp_idx < 8:  # correction warpgroup
             warpgroup_reg_alloc[num_reg_correction]()
             Self.Common_MLA_Op.Correction(
-                ptr_tmem_addr[0],
+                ptr_tmem_addr[],
                 o_bars,
                 c_bars,
                 corr_done_bars,
@@ -510,7 +509,7 @@ struct MLA_SM100_Decode_KV_BF16[
                 )
             elif warp_idx == 9:
                 Self.mmaQK(
-                    ptr_tmem_addr[0],
+                    ptr_tmem_addr[],
                     q_smem.as_unsafe_any_origin(),
                     (kv_smem)
                     .unsafe_bitcast[Scalar[Self.q_type]]()
@@ -522,7 +521,7 @@ struct MLA_SM100_Decode_KV_BF16[
                 )
             elif warp_idx == 10:
                 Self.mmaPV(
-                    ptr_tmem_addr[0],
+                    ptr_tmem_addr[],
                     (kv_smem)
                     .unsafe_bitcast[Scalar[Self.q_type]]()
                     .as_unsafe_any_origin(),
@@ -548,7 +547,7 @@ struct MLA_SM100_Decode_KV_BF16[
         if warp_idx == 9:
             tcgen05_release_allocation_lock[Int32(Self.config.cta_group)]()
             tcgen05_dealloc[Int32(Self.config.cta_group)](
-                ptr_tmem_addr[0], Self.config.sm100_tmem_cols
+                ptr_tmem_addr[], Self.config.sm100_tmem_cols
             )
 
     # --------------------------------------------------------------------------

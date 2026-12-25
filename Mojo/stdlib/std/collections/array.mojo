@@ -36,6 +36,7 @@ var filled = Array[Int, 5](fill=42)
 from std.math import max, min, align_down
 from std.builtin._verification import _index_in_bounds
 import std.memory
+from std.memory import MutOpaquePointer
 from std.builtin.builtin_slice import ContiguousSlice
 from std.builtin.device_passable import DevicePassable, DeviceTypeEncoder
 from std.builtin.rebind import downcast
@@ -46,15 +47,15 @@ from std.hash.hasher import Hasher
 from std.sys import size_of
 from std.memory import (
     MaybeUninit,
-    forget_deinit,
+    unsafe_forget_deinit,
     unsafe_destroy_n,
     unsafe_uninit_move_n,
     unsafe_uninit_copy_n,
 )
 from std.traits import (
-    IsTriviallyCopyable,
-    IsTriviallyDeinitable,
-    IsTriviallyMovable,
+    is_trivially_copyable,
+    is_trivially_deinitable,
+    is_trivially_movable,
 )
 
 # ===-----------------------------------------------------------------------===#
@@ -189,7 +190,7 @@ struct _ArrayIterOwned[T: Movable & Deinitable, length: Int](
 
         # Mark the array as destroyed so Array.__deinit__ doesn't
         # double-destroy the elements we already handled.
-        forget_deinit(array^)
+        unsafe_forget_deinit(array^)
 
     @inline(.always)
     def __iter__(var self) -> Self.IteratorOwnedType:
@@ -273,12 +274,16 @@ struct Array[T: AnyType, length: Int](
     # Exposes the generic parameters so `test_utils.cabi_check` can recover
     # an array field's element type and length from a reflected field type,
     # see `_ArrayMarker` there.
-    comptime _cabi_element_type: AnyType = Self.T
+    comptime _CABIElementType: AnyType = Self.T
     comptime _cabi_length: Int = Self.length
 
-    comptime __del__is_trivial: Bool = IsTriviallyDeinitable[Self.T]
-    comptime __copy_ctor_is_trivial: Bool = IsTriviallyCopyable[Self.T]
-    comptime __move_ctor_is_trivial: Bool = IsTriviallyMovable[Self.T]
+    comptime __unsafe_is_trivially_deinitable: Bool = is_trivially_deinitable[
+        Self.T
+    ]
+    comptime __unsafe_is_trivially_copyable: Bool = is_trivially_copyable[
+        Self.T
+    ]
+    comptime __unsafe_is_trivially_movable: Bool = is_trivially_movable[Self.T]
 
     # Fields
     comptime type = __mlir_type[
@@ -358,9 +363,55 @@ struct Array[T: AnyType, length: Int](
     # Life cycle methods
     # ===------------------------------------------------------------------===#
 
+    @staticmethod
     @inline(.always)
-    def __init__(out self, *, uninitialized: Bool):
-        """Create an Array with uninitialized memory.
+    def uninitialized[
+        address_space: AddressSpace, //
+    ](out[address_space] result: Array[MaybeUninit[Self.T], Self.length]):
+        """Creates an array of `length` uninitialized `MaybeUninit[T]`
+        elements.
+
+        Initialize the elements through a `Span` over the returned array or
+        through each `MaybeUninit`, then use `unsafe_assume_init()` on the
+        array, a span of it, or a pointer to it, to read them as `T`.
+
+        Parameters:
+            address_space: The address space of the array, inferred from the
+                variable that receives it.
+
+        Returns:
+            An array whose elements are all uninitialized.
+
+        Examples:
+
+        ```mojo
+        var storage = Array[Int, 4].uninitialized()
+        var squares = Span(storage).unsafe_init_with(
+            lambda (i: Int) -> Int: i * i
+        )
+        print(squares)  # [0, 1, 4, 9]
+        ```
+
+        Declare the variable in another address space to put the array there:
+
+        ```mojo
+        @__address_space(.shared)
+        var scratch = Array[Float32, 256].uninitialized()
+        ```
+        """
+        _array_construction_checks[Self.length]()
+        __mlir_op.`lit.ownership.mark_initialized`(
+            __get_mvalue_as_litref(result)
+        )
+
+    @inline(.always)
+    def __init__[
+        address_space: AddressSpace, //
+    ](out[address_space] self, *, uninitialized: Bool):
+        """Creates an Array with uninitialized memory.
+
+        Parameters:
+            address_space: The address space of the array.
 
         Args:
             uninitialized: A boolean to indicate if the array should be
@@ -409,7 +460,7 @@ struct Array[T: AnyType, length: Int](
             self.unsafe_ptr().unsafe_offset(i).unsafe_write_move_from(
                 unsafe_assume_initialized[i].unsafe_ptr()
             )
-        std.memory.forget_deinit(unsafe_assume_initialized^)
+        std.memory.unsafe_forget_deinit(unsafe_assume_initialized^)
 
     @inline(.always)
     def __init__(
@@ -427,9 +478,7 @@ struct Array[T: AnyType, length: Int](
         self = Self(uninitialized=True)
         var ptr = self.unsafe_ptr()
         for i in range(Self.length):
-            ptr.unsafe_offset(i).unsafe_write(
-                init_with=lambda () -> Self.T: Self.T()
-            )
+            ptr.unsafe_offset(i).unsafe_write(init_with=lambda (): Self.T())
 
     @inline(.always)
     def __init__(out self, *, fill: Self.T) where conforms_to(Self.T, Copyable):
@@ -445,7 +494,7 @@ struct Array[T: AnyType, length: Int](
         var filled = Array[Int, 5](fill=42)  # [42, 42, 42, 42, 42]
         ```
         """
-        self = Self(fill_with=lambda (_i: Int) -> Self.T: fill.copy())
+        self = Self(fill_with=lambda _i: fill.copy())
 
     @inline(.always)
     def __init__(out self, *, fill_with_unrolled: Some[def[Int]() -> Self.T]):
@@ -475,7 +524,7 @@ struct Array[T: AnyType, length: Int](
 
         comptime for i in range(Self.length):
             ptr.unsafe_offset(i).unsafe_write(
-                init_with=lambda () {ref} -> Self.T: fill_with_unrolled[i]()
+                init_with=lambda () {ref}: fill_with_unrolled[i]()
             )
 
     @inline(.always)
@@ -509,11 +558,7 @@ struct Array[T: AnyType, length: Int](
         comptime full_unroll_max = min(MAX_UNROLL_ELEMENTS, 2 * batch_size)
 
         comptime if Self.length <= full_unroll_max:
-            self = {
-                fill_with_unrolled = lambda [i: Int]() {
-                    ref
-                } -> Self.T: fill_with(i)
-            }
+            self = {fill_with_unrolled = lambda [i]() {ref}: fill_with(i)}
         else:
             comptime unroll_end = align_down(Self.length, batch_size)
 
@@ -528,16 +573,67 @@ struct Array[T: AnyType, length: Int](
                     comptime for i in range(batch_size):
                         var idx = batch_start + i
                         ptr.unsafe_write(
-                            init_with=lambda () {ref} -> Self.T: fill_with(idx)
+                            init_with=lambda () {ref}: fill_with(idx)
                         )
                         ptr = ptr.unsafe_offset(1)
 
             # Fill the remainder
             comptime for i in range(unroll_end, Self.length):
-                ptr.unsafe_write(
-                    init_with=lambda () {ref} -> Self.T: fill_with(i)
-                )
+                ptr.unsafe_write(init_with=lambda () {ref}: fill_with(i))
                 ptr = ptr.unsafe_offset(1)
+
+    # TODO: Merge into the non-raising overload above once a call that
+    # `raises Never` counts as non-raising. Until then, a merged overload
+    # can't run in a comptime initializer, which the `SIMD` shuffles need,
+    # and its cleanup on error requires `T: Deinitable` even when `E` is
+    # `Never`.
+    @inline(.always)
+    def __init__[
+        E: Movable, //
+    ](
+        out self, *, fill_with: Some[def(Int) raises E -> Self.T]
+    ) raises E where conforms_to(Self.T, Deinitable):
+        """Constructs an array by calling `fill_with(i)` for each index `i`,
+        where `fill_with` can raise.
+
+        `T` does not need to be `Movable`. If `fill_with` raises, the array
+        destroys the elements it already holds and propagates the error.
+
+        Parameters:
+            E: The type of error that `fill_with` raises.
+
+        Args:
+            fill_with: A function called with each index in `[0, length)`,
+                whose result is written to that position.
+
+        Raises:
+            E: If `fill_with` raises for any index.
+
+        Examples:
+
+        ```mojo
+        def num(i: Int) raises -> Int:
+            raise "error"
+
+        try:
+            var numbers = Array[Int, 3](fill_with=num)
+        except e:
+            print(e)  # error
+        ```
+        """
+        self = {uninitialized = True}
+        var ptr = self.unsafe_ptr()
+        var initialized = 0
+        try:
+            for i in range(Self.length):
+                ptr.unsafe_offset(i).unsafe_write(
+                    init_with=lambda () raises E {ref}: fill_with(i)
+                )
+                initialized += 1
+        except e:
+            unsafe_destroy_n(ptr, initialized)
+            unsafe_forget_deinit(self^)
+            raise e^
 
     def __init__[
         *, __literal_size__: Int
@@ -565,22 +661,10 @@ struct Array[T: AnyType, length: Int](
         self = {uninitialized = True}
         var ptr = self.unsafe_ptr()
 
-        # Move each element into the array storage.
-        comptime for i in range(__literal_size__):
-            # Safety: We own the elements in the variadic list.
-            # The `where conforms_to(Self.T, Movable)` clause narrows the
-            # `elems` pack element to `T(Movable)`, but `self.unsafe_ptr()`
-            # keeps the struct's `T` bound, so the two views don't unify at
-            # `unsafe_write_move_from`. Reconcile the source pointer's element
-            # view. (MOCO-4058 fixed the `where`-evidence gap for parametric
-            # overloads, but not this pack-element-vs-field-type case.)
-            ptr.unsafe_offset(i).unsafe_write_move_from(
-                Pointer(to=elems[i]).unsafe_bitcast[Self.T]()
-            )
+        def init_elt(idx: Int, var elt: Self.T) {ptr}:
+            ptr.unsafe_offset(idx).unsafe_write(elt^)
 
-        # Do not destroy the elements when their backing storage goes away.
-        # FIXME: Why doesn't consume_elements work here?
-        elems^._annihilate()
+        elems^.consume_elements(init_elt)
 
     @staticmethod
     def _byte_size_favors_field_copy() -> Bool:
@@ -611,7 +695,7 @@ struct Array[T: AnyType, length: Int](
         var copy = arr.copy()  # Creates new array [1, 2, 3]
         ```
         """
-        comptime if IsTriviallyCopyable[
+        comptime if is_trivially_copyable[
             Self.T
         ] and Self._byte_size_favors_field_copy():
             self._array = copy._array
@@ -633,7 +717,7 @@ struct Array[T: AnyType, length: Int](
         Notes:
             Moves the elements from the source array into this array.
         """
-        comptime if IsTriviallyMovable[
+        comptime if is_trivially_movable[
             Self.T
         ] and Self._byte_size_favors_field_copy():
             self._array = move._array
@@ -668,10 +752,56 @@ struct Array[T: AnyType, length: Int](
             # `Pointer.unsafe_deinit_pointee_with` since `Pointer` is
             # bound on `T: AnyType` but `Array` has `T: Movable`.
             deinit_func(
-                __get_address_as_owned_value(
-                    self.unsafe_ptr().unsafe_offset(idx)._get_kgen_pointer()
-                )
+                __unsafe_assume_referent_lifetime[
+                    __mlir_attr.`#lit.referent_lifetime_mode<take_ownership>`
+                ](self.unsafe_ptr().unsafe_offset(idx)._mlir_value)
             )
+
+    @inline(.always)
+    @__allow_legacy_custom_self_type
+    def unsafe_assume_init[
+        U: Movable
+    ](
+        deinit self: Array[MaybeUninit[U], Self.length],
+        out result: Array[U, Self.length],
+    ):
+        """Consumes this array of `MaybeUninit[U]` and returns its elements as
+        an array of `U`.
+
+        The array moves as a whole, so for a trivially movable `U` this is a
+        single copy of its bytes.
+
+        Parameters:
+            U: The type held by this array's `MaybeUninit` elements.
+
+        Returns:
+            An array of `U` holding the elements of this array.
+
+        Safety:
+
+        - Every element must hold a live `U`. Using an element that was never
+          initialized is undefined behavior.
+
+        Examples:
+
+        ```mojo
+        var storage = Array[String, 2].uninitialized()
+        storage[0].unsafe_write("hello")
+        storage[1].unsafe_write("world")
+
+        # SAFETY: both elements were written above.
+        var words = storage^.unsafe_assume_init()
+        print(words[0], words[1])  # hello world
+        ```
+        """
+        # SAFETY: `MaybeUninit[U]` has the layout of `U`, and the caller
+        # guarantees every element holds a live `U`. `self` is `deinit`, so
+        # nothing destroys the elements again after the take.
+        result = (
+            Pointer(to=self)
+            .unsafe_bitcast[Array[U, Self.length]]()
+            .unsafe_take_pointee()
+        )
 
     # ===------------------------------------------------------------------===#
     # Operator dunders
@@ -680,16 +810,24 @@ struct Array[T: AnyType, length: Int](
     @stable(since="1.0")
     @inline(.always)
     @__checked_preconditions
-    def __getitem__(ref self, idx: Int, /) -> ref[self] Self.T
-        requires _index_in_bounds(idx, len(self)) else (
+    def __getitem__[
+        origin: Origin, address_space: AddressSpace, //
+    ](ref[origin, address_space] self, idx: Int, /) -> ref[
+        origin, address_space
+    ] Self.T
+        requires _index_in_bounds(idx, Self.length) else (
             "index ",
             idx,
             " is out of bounds, valid range is 0 to ",
-            len(self) - 1,
+            Self.length - 1,
         ):
         """Gets a reference to the element at the given index.
 
         Subscripting calls this method: `arr[3]` invokes `arr.__getitem__(3)`.
+
+        Parameters:
+            origin: The origin of the reference to self.
+            address_space: The address space of the array.
 
         Args:
             idx: The index to access (0 to len-1).
@@ -716,16 +854,24 @@ struct Array[T: AnyType, length: Int](
 
     @inline(.always)
     @__checked_preconditions
-    def __getitem__(ref self, idx: Some[Indexer]) -> ref[self] Self.T
-        requires _index_in_bounds(index(idx), len(self)) else (
+    def __getitem__[
+        origin: Origin, address_space: AddressSpace, //
+    ](ref[origin, address_space] self, idx: Some[Indexer]) -> ref[
+        origin, address_space
+    ] Self.T
+        requires _index_in_bounds(index(idx), Self.length) else (
             "index ",
             index(idx),
             " is out of bounds, valid range is 0 to ",
-            len(self) - 1,
+            Self.length - 1,
         ):
         """Gets a reference to the element at the given index.
 
         Subscripting calls this method: `arr[3]` invokes `arr.__getitem__(3)`.
+
+        Parameters:
+            origin: The origin of the reference to self.
+            address_space: The address space of the array.
 
         Args:
             idx: The index to access (0 to len-1).
@@ -750,27 +896,27 @@ struct Array[T: AnyType, length: Int](
 
     @inline(.always)
     def __getitem__(
-        ref self, slc: ContiguousSlice, /
+        ref self, slice: ContiguousSlice, /
     ) -> Span[Self.T, origin_of(self)]
         requires (
-            0 <= slc.start.or_else(0)
-            and slc.start.or_else(0) <= slc.end.or_else(len(self))
-            and slc.end.or_else(len(self)) <= len(self)
+            0 <= slice.start.or_else(0)
+            and slice.start.or_else(0) <= slice.end.or_else(len(self))
+            and slice.end.or_else(len(self)) <= len(self)
         )
-        ensures len(result) == slc.end.or_else(len(self)) - slc.start.or_else(
-            0
-        ):
+        ensures len(result) == slice.end.or_else(
+            len(self)
+        ) - slice.start.or_else(0):
         """Gets a span over the elements at the specified slice positions.
 
         Subscripting calls this method: `arr[1:5]` is `arr.__getitem__()`.
 
-        Aborts if `slc`'s start or end index is out of bounds (valid range is
+        Aborts if `slice`'s start or end index is out of bounds (valid range is
         `0` to `len(self)`, inclusive). Negative indices are not supported:
         they abort when bounds checking is enabled (the default on CPU) and
         cause undefined behavior otherwise.
 
         Args:
-            slc: The slice specifying the range of elements.
+            slice: The slice specifying the range of elements.
 
         Returns:
             A span over the specified slice of the array.
@@ -783,7 +929,7 @@ struct Array[T: AnyType, length: Int](
         print(middle[0], middle[1])  # Prints 2 3
         ```
         """
-        var start, end = check_slice_bounds(slc, len(self))
+        var start, end = check_slice_bounds(slice, len(self))
         return {
             unsafe_ptr = self.unsafe_ptr().unsafe_offset(start),
             length = end - start,
@@ -791,11 +937,17 @@ struct Array[T: AnyType, length: Int](
 
     @stable(since="1.0")
     @inline(.always)
-    def __getitem_param__[idx: Int, /](ref self) -> ref[self] Self.T:
+    def __getitem_param__[
+        origin: Origin, address_space: AddressSpace, //, idx: Int, /
+    ](ref[origin, address_space] self) -> ref[
+        origin._get_element[idx], address_space
+    ] Self.T:
         """Gets a reference to the element at the given index with compile-time
         bounds checking.
 
         Parameters:
+            origin: The origin of the reference to self.
+            address_space: The address space of the array.
             idx: The compile-time constant index to access (0 to len-1).
 
         Returns:
@@ -818,16 +970,25 @@ struct Array[T: AnyType, length: Int](
             index(idx) >= 0
         ), "negative indexing is not supported, use e.g. `x[len(x) - 1]`"
         comptime assert index(idx) < Self.length, "index is out of bounds"
-        return self._unchecked_get(materialize[idx]())
+        return Pointer(to=self._unchecked_get(idx)).unsafe_origin_cast[
+            origin._get_element[idx]
+        ]()[]
 
     @inline(.always)
     def __getitem_param__[
-        idx: Some[Indexer & Deinitable]
-    ](ref self) -> ref[self] Self.T:
+        origin: Origin,
+        address_space: AddressSpace,
+        //,
+        idx: Some[Indexer & Deinitable],
+    ](ref[origin, address_space] self) -> ref[
+        origin._get_element[index(idx)], address_space
+    ] Self.T:
         """Gets a reference to the element at the given index with compile-time
         bounds checking.
 
         Parameters:
+            origin: The origin of the reference to self.
+            address_space: The address space of the array.
             idx: The compile-time constant index to access (0 to len-1).
 
         Returns:
@@ -852,15 +1013,18 @@ struct Array[T: AnyType, length: Int](
             index(idx) >= 0
         ), "negative indexing is not supported, use e.g. `x[len(x) - 1]`"
         comptime assert index(idx) < Self.length, "index is out of bounds"
-        return self._unchecked_get(materialize[idx]())
+        return Pointer(
+            to=self._unchecked_get(materialize[idx]())
+        ).unsafe_origin_cast[origin._get_element[index(idx)]]()[]
 
     @inline(.always)
-    def _unchecked_get(ref self, idx: Some[Indexer]) -> ref[self] Self.T:
-        var ptr = __mlir_op.`pop.array.gep`(
-            Pointer(to=self._array)._get_kgen_pointer(),
-            index(idx)._mlir_value,
-        )
-        return Pointer[_, origin_of(self)](_mlir_value=ptr)[]
+    def _unchecked_get[
+        origin: Origin, address_space: AddressSpace, //
+    ](ref[origin, address_space] self, idx: Some[Indexer]) -> ref[
+        origin, address_space
+    ] Self.T:
+        var ptr = Pointer(to=self._array).unsafe_bitcast[Self.T]()
+        return ptr.unsafe_offset(index(idx))[]
 
     @inline(.always)
     def concat(
@@ -1053,14 +1217,22 @@ struct Array[T: AnyType, length: Int](
 
     @inline(.always)
     @__checked_preconditions("all")
-    def unsafe_get(ref self, idx: Some[Indexer]) -> ref[self] Self.T
-        requires _index_in_bounds(index(idx), len(self)) else (
+    def unsafe_get[
+        origin: Origin, address_space: AddressSpace, //
+    ](ref[origin, address_space] self, idx: Some[Indexer]) -> ref[
+        origin, address_space
+    ] Self.T
+        requires _index_in_bounds(index(idx), Self.length) else (
             "index ",
             index(idx),
             " is out of bounds, valid range is 0 to ",
-            len(self) - 1,
+            Self.length - 1,
         ):
         """Gets a reference to an element without bounds checking.
+
+        Parameters:
+            origin: The origin of the reference to self.
+            address_space: The address space of the array.
 
         Args:
             idx: The index of the element to get. Must be non-negative and in
@@ -1128,6 +1300,41 @@ struct Array[T: AnyType, length: Int](
             .unsafe_bitcast[Self.T]()
             .unsafe_origin_cast[origin]()
         )
+
+    @inline(.always)
+    def ptr[
+        origin: Origin, address_space: AddressSpace, //
+    ](ref[origin, address_space] self) -> Pointer[
+        Self.T, origin, address_space=address_space
+    ] where (Self.length > 0) else "`ptr()` requires a non-empty `Array`":
+        """Gets a pointer to the first element of the array.
+
+        Unlike `unsafe_ptr()`, this requires the array to have at least one
+        element, so the returned pointer always points to a live element and
+        dereferencing it is safe.
+
+        Parameters:
+            origin: The origin of the reference to self.
+            address_space: The address space of the array.
+
+        Returns:
+            A `Pointer` to the first element, in the same address space as the
+            array. The pointer's mutability matches that of the array
+            reference.
+
+        Constraints:
+            The array must have at least one element.
+
+        Examples:
+
+        ```mojo
+        var arr = [1, 2, 3]
+        var ptr = arr.ptr()
+        ptr[] = 10
+        print(arr[0])  # Prints 10
+        ```
+        """
+        return self.unsafe_ptr()
 
     @inline(.always)
     @stable(since="1.0")
@@ -1225,7 +1432,7 @@ struct Array[T: AnyType, length: Int](
         return Self.IteratorOwnedType(self^)
 
     def __iter__(ref self) -> Self.IteratorType[origin_of(self)]:
-        """Iterate over elements of the array, returning immutable references.
+        """Iterates over elements of the array, returning immutable references.
 
         Returns:
             An iterator of immutable references to the array elements.
@@ -1245,7 +1452,7 @@ struct Array[T: AnyType, length: Int](
         origin_of(self),
         False,
     ] where conforms_to(Self.T, Copyable):
-        """Iterate over elements of the array in reverse order, returning
+        """Iterates over elements of the array in reverse order, returning
         immutable references.
 
         Returns:

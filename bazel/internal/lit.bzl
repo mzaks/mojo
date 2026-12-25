@@ -1,7 +1,7 @@
 """Helpers for running lit tests in bazel"""
 
 load("@rules_python//python/private:py_test_rule.bzl", upstream_py_test = "py_test")  # buildifier: disable=bzl-visibility
-load("//bazel/internal:config.bzl", "GPU_TEST_ENV", "RUNTIME_SANITIZER_DATA", "env_for_available_tools", "get_default_exec_properties", "get_default_test_env", "runtime_sanitizer_env", "validate_gpu_tags")  # buildifier: disable=bzl-visibility
+load("//bazel/internal:config.bzl", "GPU_TEST_ENV", "HAL_DRIVER_PLUGINS_ENV", "RUNTIME_SANITIZER_DATA", "env_for_available_tools", "get_default_exec_properties", "get_default_test_env", "runtime_sanitizer_env", "validate_gpu_tags")  # buildifier: disable=bzl-visibility
 load(":mojo_test_environment.bzl", "mojo_test_environment")  # buildifier: disable=bzl-visibility
 
 _HEADER_PATH_ADDITIONS = """
@@ -52,7 +52,7 @@ def _lit_test(name, srcs, args = None, data = None, deps = None, **kwargs):
         args = args + ["-v"] + ["$(execpath %s)" % src for src in srcs],
         data = data + srcs,
         deps = deps + [Label("@llvm-project//llvm:lit")],
-        **kwargs
+        **kwargs,
     )
 
 def _generate_site_cfg_impl(ctx):
@@ -168,7 +168,8 @@ def lit_tests(
         size = None,
         force_strip = False,
         exec_properties = {},
-        site_cfg_extensions = []):
+        site_cfg_extensions = [],
+        extra_lit_features = []):
     """Create test rules for all lit tests in the current directory.
 
     Args:
@@ -190,19 +191,10 @@ def lit_tests(
         force_strip: Whether binaries should be stripped via a transition, do not use, just here to workaround a bug
         exec_properties: Remote exec resources https://www.buildbuddy.io/docs/rbe-platforms/#runner-resource-allocation
         site_cfg_extensions: Python files appended to the generated site config, for lit features that a plugin detects when the test runs
+        extra_lit_features: Lit features these tests may name that the feature validator does not know, such as the ones `site_cfg_extensions` adds
     """
 
     validate_gpu_tags(tags, target_compatible_with + gpu_constraints)
-
-    tool_names = []
-    tool_paths = []
-
-    for tool in tools:
-        separator = "/"
-        if ":" in tool:
-            separator = ":"
-        tool_names.append('"{}"'.format(tool.split(separator)[-1]))
-        tool_paths.append('"{}"'.format(Label(tool).package))
 
     tools = list(tools)
     tools.append("@llvm-project//llvm:llvm-symbolizer")
@@ -253,9 +245,13 @@ EOF
 
     mojo_test_deps = []
     mojo_test_env = {}
+    plugin_env = {}
     extra_tool_paths = []
     if mojo_deps:
         mojo_test_deps.append(name + "_mojo_deps")
+        plugin_env = {
+            "MODULAR_COMPILER_PLUGINS": "$(MODULAR_COMPILER_PLUGINS)",
+        } | HAL_DRIVER_PLUGINS_ENV
         mojo_test_env = {
             "MODULAR_MOJO_MAX_COMPILERRT_PATH": "$(COMPILER_RT_PATH)",
             "MODULAR_MOJO_MAX_DRIVER_PATH": "$(MOJO_BINARY_PATH)",
@@ -288,11 +284,13 @@ EOF
         toolchains = ["//bazel/internal:current_gpu_toolchain"] + mojo_test_deps,
     )
 
+    all_exec_properties = get_default_exec_properties(tags, gpu_constraints) | exec_properties
+    default_test_env = get_default_test_env(name, all_exec_properties, target_compatible_with + gpu_constraints)
     default_env = {
         "LIT_PRESERVES_TMP": "1",
         "MODULAR_LIT_TEST": "1",
         "ZERO_AR_DATE": "1",
-    } | GPU_TEST_ENV | runtime_sanitizer_env(preload = False) | get_default_test_env(exec_properties)
+    } | GPU_TEST_ENV | runtime_sanitizer_env(preload = False) | default_test_env.env
 
     extra_data = RUNTIME_SANITIZER_DATA
     default_args = ["--config-prefix=" + name]
@@ -303,7 +301,7 @@ EOF
         ],
         "toolchains": mojo_test_deps + [
             "//bazel/internal:current_gpu_toolchain",
-        ],
+        ] + default_test_env.toolchains,
         "data": data + tools + extra_data + mojo_test_deps + [
             litcfg,
             ":{}_lit_site_cfg_py".format(name),
@@ -312,10 +310,12 @@ EOF
             "@llvm-project//llvm:FileCheck",
             "@llvm-project//llvm:not",
         ],
-        "env": env_for_available_tools() | default_env | env | mojo_test_env,
+        # A suite that names its own plugins in `env` overrides the
+        # toolchain's.
+        "env": env_for_available_tools() | default_env | plugin_env | env | mojo_test_env,
         "env_inherit": env_inherit,
         "size": size,
-        "exec_properties": get_default_exec_properties(tags, gpu_constraints) | exec_properties,
+        "exec_properties": all_exec_properties,
         "force_strip": force_strip,
     }
 
@@ -326,7 +326,7 @@ EOF
             target_compatible_with = target_compatible_with + gpu_constraints,
             tags = tags + ["no-mypy", "lit", "enable-sanitizers"],
             args = default_args + ["-a"],
-            **kwargs
+            **kwargs,
         )
 
     upstream_py_test(
@@ -334,11 +334,12 @@ EOF
         data = srcs + extra_data,
         srcs = ["//bazel/internal/llvm-lit:validate_lit_features.py"],
         main = "//bazel/internal/llvm-lit:validate_lit_features.py",
-        args = [native.package_name()] + srcs,
+        args = ["--feature=" + feature for feature in extra_lit_features] +
+               [native.package_name()] + srcs,
         env = default_env | {"RUNS_ON_GPU": str("gpu" in tags)},
         toolchains = [
             "//bazel/internal:current_gpu_toolchain",
-        ],
+        ] + default_test_env.toolchains,
         tags = [
             "no-mypy",
             "validate-lit-features",
@@ -355,5 +356,5 @@ EOF
         tags = tags + ["manual", "no-mypy"],
         target_compatible_with = target_compatible_with + gpu_constraints,
         args = default_args + ["-sv"],
-        **kwargs
+        **kwargs,
     )

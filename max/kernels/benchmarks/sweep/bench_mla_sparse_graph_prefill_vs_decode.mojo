@@ -100,7 +100,6 @@ from nn.attention.gpu.nvidia.sm100.mla_decode_dispatch import (
 )
 from nn.attention.mha_utils import NonNullPointer
 from std.benchmark import BenchId
-from std.utils import IndexList
 from nn.attention.gpu.mla_graph import SM100MLAGraph
 
 comptime fp8 = DType.float8_e4m3fn
@@ -174,7 +173,7 @@ def _fill_periodic[
     and nonzero, so no output is identically zero."""
     var i = Int(global_idx.x)
     if i < Int(count):
-        output[unsafe_offset=i] = (
+        output.unsafe_offset(i)[] = (
             Float32(i % period - period // 2) * amplitude
         ).cast[dtype]()
 
@@ -191,7 +190,7 @@ def _fill_kv_in(output: Pointer[BFloat16, MutAnyOrigin], count: Int64):
             value = 1.0 if uniform_bits(7, i) & 1 == 0 else -1.0
         else:
             value = Float32(i % 61 - 30) * 0.03
-        output[unsafe_offset=i] = value.cast[DType.bfloat16]()
+        output.unsafe_offset(i)[] = value.cast[DType.bfloat16]()
 
 
 def _fill_gamma(output: Pointer[BFloat16, MutAnyOrigin]):
@@ -203,7 +202,7 @@ def _fill_gamma(output: Pointer[BFloat16, MutAnyOrigin]):
     if c < KV_LATENT_DIM:
         var pick = 3 if c % 16 == 0 else Int(uniform_bits(11, c) & 3)
         var value = SIMD[DType.float32, 4](1.0, 1.5, 2.0, 3.0)[pick]
-        output[unsafe_offset=c] = value.cast[DType.bfloat16]()
+        output.unsafe_offset(c)[] = value.cast[DType.bfloat16]()
 
 
 def fill_kv_in(
@@ -220,7 +219,9 @@ def fill_kv_in(
 def _fill_freqs(output: Pointer[Float32, MutAnyOrigin], count: Int64):
     var i = Int(global_idx.x)
     if i < Int(count):
-        output[unsafe_offset=i] = Float32(0.5) if i % 2 == 0 else Float32(0.25)
+        output.unsafe_offset(i)[] = Float32(0.5) if i % 2 == 0 else Float32(
+            0.25
+        )
 
 
 def fill_periodic[
@@ -492,8 +493,8 @@ def run_dense[
         kv_params,
         PAGE_SIZE,
         MutAnyOrigin,
-        ImmutAnyOrigin,
-        ImmutAnyOrigin,
+        ImmAnyOrigin,
+        ImmAnyOrigin,
         MutAnyOrigin,
     ]
     comptime blocks_layout = Collection.blocks_tt_layout
@@ -573,9 +574,9 @@ def run_dense[
     @inline(.always)
     def kv_input_fn[
         width: Int
-    ](coords: IndexList[2]) {var kv_in_tt} -> SIMD[bf16, width]:
+    ](coords: Coord[Int, Int]) {var kv_in_tt} -> SIMD[bf16, width]:
         comptime assert type_of(kv_in_tt).flat_rank == 2
-        return kv_in_tt.load[width=width](Coord(coords))
+        return kv_in_tt.load[width=width](coords)
 
     @inline(.always)
     def prefill_launch(launch_ctx: DeviceContext[]) raises {mut ref_tt, imm}:
@@ -703,8 +704,8 @@ def prime_packed(
         packed_params,
         PAGE_SIZE,
         MutAnyOrigin,
-        ImmutAnyOrigin,
-        ImmutAnyOrigin,
+        ImmAnyOrigin,
+        ImmAnyOrigin,
         MutAnyOrigin,
         scale_dtype_=fp8,
         quantization_granularity_=QUANT_GRANULARITY,
@@ -767,8 +768,8 @@ def prime_packed(
     @inline(.always)
     def kv_fn[
         width: Int
-    ](coords: IndexList[2]) {var kv_in_tt} -> SIMD[bf16, width]:
-        return kv_in_tt.load[width=width](Coord(coords))
+    ](coords: Coord[Int, Int]) {var kv_in_tt} -> SIMD[bf16, width]:
+        return kv_in_tt.load[width=width](coords)
 
     var done = 0
     while done < rows:
@@ -827,8 +828,8 @@ def run_nvfp4[
         packed_params,
         PAGE_SIZE,
         MutAnyOrigin,
-        ImmutAnyOrigin,
-        ImmutAnyOrigin,
+        ImmAnyOrigin,
+        ImmAnyOrigin,
         MutAnyOrigin,
         scale_dtype_=fp8,
         quantization_granularity_=QUANT_GRANULARITY,
@@ -838,8 +839,8 @@ def run_nvfp4[
         mirror_params,
         PAGE_SIZE,
         MutAnyOrigin,
-        ImmutAnyOrigin,
-        ImmutAnyOrigin,
+        ImmAnyOrigin,
+        ImmAnyOrigin,
         MutAnyOrigin,
     ]
     var lut = table.copy_lut(ctx, 0, cell.batch_size, cell.pages)
@@ -985,9 +986,9 @@ def run_nvfp4[
     @inline(.always)
     def kv_input_fn[
         width: Int
-    ](coords: IndexList[2]) {var kv_in_tt} -> SIMD[bf16, width]:
+    ](coords: Coord[Int, Int]) {var kv_in_tt} -> SIMD[bf16, width]:
         comptime assert type_of(kv_in_tt).flat_rank == 2
-        return kv_in_tt.load[width=width](Coord(coords))
+        return kv_in_tt.load[width=width](coords)
 
     @inline(.always)
     def mirror_launch(launch_ctx: DeviceContext[]) raises {mut mirror_tt, imm}:

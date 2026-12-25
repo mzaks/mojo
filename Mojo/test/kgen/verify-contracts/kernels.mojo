@@ -32,7 +32,7 @@ from max.gpu import (
     thread_idx,
     warp_id,
 )
-from max.gpu.host import DeviceContext, default_accelerator, get_gpu_target
+from max.gpu.host import DeviceContext, default_accelerator
 from max.gpu.memory import external_memory
 import max.gpu.primitives.warp as warp
 from std.math import ceildiv
@@ -413,13 +413,13 @@ def ok_shared_kernel(t: TileTensor[DType.float32, L88, MutAnyOrigin])
     requires (
         external_memory[
             UInt8,
-            address_space=.SHARED,
+            address_space=.shared,
             alignment=16,
         ]()._extent()
         >= 64
     ):
     # The launch's dynamic shared memory: what `shared_mem_bytes=` gives.
-    var smem = external_memory[UInt8, address_space=.SHARED, alignment=16]()
+    var smem = external_memory[UInt8, address_space=.shared, alignment=16]()
     smem[unsafe_offset=63] = 0
 
 
@@ -432,14 +432,14 @@ def ok_launch_shared(
 
 
 def ok_gpu_simd_width(xs: List[Int]) -> Int:
-    comptime w = simd_width_of[DType.float32, target=get_gpu_target()]()
+    comptime w = simd_width_of[DType.float32, target=default_accelerator()]()
     if len(xs) == 5:
         return xs[w]  # 4: every GPU target has 128-bit vectors
     return 0
 
 
 def ok_gpu_simd_width_any[dt: DType](xs: List[Int]) -> Int:
-    comptime w = simd_width_of[dt, target=get_gpu_target()]()
+    comptime w = simd_width_of[dt, target=default_accelerator()]()
     if len(xs) == 17:
         return xs[w]  # at most 16, for a one-byte dtype
     return 0
@@ -449,7 +449,7 @@ def ok_linear_offset[
     L: TensorLayout
 ](t: TileTensor[DType.float32, L, MutAnyOrigin], i: Int, j: Int) -> Float32
     requires 0 <= i < Int(t.dim[0]()) and 0 <= j <= Int(t.dim[1]()) - 4:
-    # The element's offset from `t.ptr`: with contiguous rows, the rest of
+    # The element's offset from `t.unsafe_ptr()`: with contiguous rows, the rest of
     # the row follows it.
     comptime assert (
         L.rank == 2 and L.flat_rank == 2 and L.static_stride[1] == 1
@@ -457,7 +457,7 @@ def ok_linear_offset[
     var offset = t.layout[linear_idx_type=type_of(t).linear_idx_type](
         Coord(i, j)
     )
-    return t.ptr.unsafe_offset(Int(offset))[unsafe_offset=3]
+    return t.unsafe_ptr().unsafe_offset(Int(offset))[unsafe_offset=3]
 
 
 def _same(a: Int, b: Int) -> Int requires a == b:
@@ -599,7 +599,10 @@ def bad_launch_host_arg(
 
     if Int(c.dim[1]()) > 0:
         ctx.enqueue_function[ok_host_kernel[type_of(value)]](
-            c, host_args=(value,), grid_dim=m + 1, block_dim=1  # one block too many
+            c,
+            host_args=(value,),
+            grid_dim=m + 1,
+            block_dim=1,  # one block too many
         )
 
 
@@ -789,12 +792,12 @@ def bad_shared_kernel(t: TileTensor[DType.float32, L88, MutAnyOrigin])
     requires (
         external_memory[
             UInt8,
-            address_space=.SHARED,
+            address_space=.shared,
             alignment=16,
         ]()._extent()
         >= 64
     ):
-    var smem = external_memory[UInt8, address_space=.SHARED, alignment=16]()
+    var smem = external_memory[UInt8, address_space=.shared, alignment=16]()
     smem[unsafe_offset=64] = 0  # one past what the clause asks for
 
 
@@ -815,7 +818,7 @@ def bad_launch_shared_short(
 
 
 def bad_gpu_simd_width_any[dt: DType](xs: List[Int]) -> Int:
-    comptime w = simd_width_of[dt, target=get_gpu_target()]()
+    comptime w = simd_width_of[dt, target=default_accelerator()]()
     if len(xs) == 17:
         return xs[w - 1]  # the width is 0 for a 256-bit dtype
     return 0
@@ -831,7 +834,9 @@ def bad_linear_offset[
     var offset = t.layout[linear_idx_type=type_of(t).linear_idx_type](
         Coord(i, j)
     )
-    return t.ptr.unsafe_offset(Int(offset))[unsafe_offset=4]  # past the row
+    return t.unsafe_ptr().unsafe_offset(Int(offset))[
+        unsafe_offset=4
+    ]  # past the row
 
 
 def bad_linear_offset_strided[
@@ -842,7 +847,7 @@ def bad_linear_offset_strided[
     var offset = t.layout[linear_idx_type=type_of(t).linear_idx_type](
         Coord(i, j)
     )
-    return t.ptr.unsafe_offset(Int(offset))[unsafe_offset=3]
+    return t.unsafe_ptr().unsafe_offset(Int(offset))[unsafe_offset=3]
 
 
 def bad_batched_view[

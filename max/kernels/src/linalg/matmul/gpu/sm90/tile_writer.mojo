@@ -104,7 +104,7 @@ struct ThreadInfo(TrivialRegisterPassable):
         return ThreadInfo(warp_id, lid, lane_row, lane_col)
 
 
-struct TileCoordinates(TrivialRegisterPassable):
+struct TileCoordinates(ImplicitlyCopyable, RegisterPassable):
     """Helper struct for managing tile coordinate offsets.
 
     This struct encapsulates corner and split coordinates used in epilogue
@@ -145,7 +145,7 @@ struct TileCoordinates(TrivialRegisterPassable):
         )
 
 
-trait SMemTileWriter(TrivialRegisterPassable):
+trait SMemTileWriter(Deinitable, ImplicitlyCopyable, RegisterPassable):
     """Base trait for tile writing mechanisms in matrix multiplication.
 
     This trait defines the interface for writing tiles from shared memory to global memory,
@@ -157,7 +157,7 @@ trait SMemTileWriter(TrivialRegisterPassable):
     @inline(.always)
     def write_tile(
         self,
-        src: TileTensor[mut=True, Self._dtype, address_space=.SHARED, ...],
+        src: TileTensor[mut=True, Self._dtype, address_space=.shared, ...],
         coords: Tuple[Int, Int],
     ):
         """Write a tile from shared memory to global memory.
@@ -211,7 +211,7 @@ struct TileWriterTMA[
     @inline(.always)
     def write_tile(
         self,
-        src: TileTensor[mut=True, Self._dtype, address_space=.SHARED, ...],
+        src: TileTensor[mut=True, Self._dtype, address_space=.shared, ...],
         coords: Tuple[Int, Int],
     ):
         """Write a tile using TMA hardware acceleration.
@@ -248,7 +248,7 @@ struct TileWriterThreadwise[
     simd_size: Int,
     half_tile: Bool = False,  # Handle masked x2 case,
     swapAB: Bool = False,
-](SMemTileWriter, TrivialRegisterPassable):
+](ImplicitlyCopyable, RegisterPassable, SMemTileWriter):
     """Writes shared-memory tiles to global memory using per-thread vectorized stores.
 
     Implements `SMemTileWriter` without hardware TMA: each thread reads a
@@ -280,7 +280,7 @@ struct TileWriterThreadwise[
         LayoutType=Self.dst_layout,
         origin=Self.dst_origin,
         Engine=Self.dst_engine,
-        address_space=.GENERIC,
+        address_space=.generic,
         linear_idx_type=Self.dst_linear_idx_type,
     ]
     var dst: Self.DstType
@@ -304,7 +304,7 @@ struct TileWriterThreadwise[
     @inline(.always)
     def write_tile(
         self,
-        src: TileTensor[mut=True, Self._dtype, address_space=.SHARED, ...],
+        src: TileTensor[mut=True, Self._dtype, address_space=.shared, ...],
         coords: Tuple[Int, Int],
     ):
         """Write a tile using thread-distributed stores.
@@ -399,7 +399,7 @@ struct TileWriterThreadwise[
             )
 
 
-trait RegTileWriter(TrivialRegisterPassable):
+trait RegTileWriter(Deinitable, ImplicitlyCopyable, RegisterPassable):
     """Base trait for tile writing mechanisms in matrix multiplication.
 
     This trait defines the interface for writing register tiles to memory
@@ -409,7 +409,7 @@ trait RegTileWriter(TrivialRegisterPassable):
     @inline(.always)
     def write_tile(
         self,
-        c_reg_tile: TileTensor[address_space=.LOCAL, ...],
+        c_reg_tile: TileTensor[address_space=.local, ...],
         coords: Tuple[Int, Int],
     ) -> None:
         """Write a register tile to memory.
@@ -479,7 +479,7 @@ struct FragmentToSMemWriter[
         Self.c_type,
         LayoutType=Self.c_tile_layout,
         origin=MutAnyOrigin,
-        address_space=.SHARED,
+        address_space=.shared,
     ]
     var warp_group_thread_idx: Int
     var local_warp_group_idx: Int
@@ -492,7 +492,7 @@ struct FragmentToSMemWriter[
             Self.c_type,
             LayoutType=Self.c_tile_layout,
             origin=MutAnyOrigin,
-            address_space=.SHARED,
+            address_space=.shared,
         ],
         warp_group_thread_idx: Int,
         local_warp_group_idx: Int,
@@ -545,7 +545,7 @@ struct FragmentToSMemWriter[
             mut=True,
             Self.c_type,
             origin=MutAnyOrigin,
-            address_space=.SHARED,
+            address_space=.shared,
             Engine=DefaultEngine[element_width=1],
             ...,
         ],
@@ -578,7 +578,7 @@ struct FragmentToSMemWriter[
     @inline(.always)
     def write_tile(
         self,
-        c_reg_tile: TileTensor[address_space=.LOCAL, ...],
+        c_reg_tile: TileTensor[address_space=.local, ...],
         coords: Tuple[Int, Int],
     ) -> None:
         """Write accumulator tile from registers to shared memory.
@@ -603,7 +603,7 @@ struct FragmentToSMemWriter[
             Self.c_type,
             LayoutType=type_of(flat_tile_layout),
             origin=MutAnyOrigin,
-            address_space=.SHARED,
+            address_space=.shared,
         ](
             self.c_tile._storage.unsafe_offset(
                 tile_linear_idx * elements_per_tile
@@ -717,12 +717,12 @@ struct RegisterToGMemWriter[
         LayoutType=Self.dst_layout,
         origin=Self.dst_origin,
         Engine=Self.dst_engine,
-        address_space=.GENERIC,
+        address_space=.generic,
         linear_idx_type=Self.dst_linear_idx_type,
     ]
     var dst: Self.DstType
     var num_m_mmas: Int
-    var tile_coords: OptionalReg[TileCoordinates]
+    var tile_coords: Optional[TileCoordinates]
     var max_row: OptionalReg[UInt32]
 
     @inline(.always)
@@ -731,7 +731,7 @@ struct RegisterToGMemWriter[
         dst: Self.DstType,
         warp_group_thread_idx: Int,
         num_m_mmas: Int,
-        tile_coords: OptionalReg[TileCoordinates] = None,
+        tile_coords: Optional[TileCoordinates] = None,
         max_row: OptionalReg[UInt32] = None,
     ):
         """Initialize the register-to-global-memory writer.
@@ -768,7 +768,7 @@ struct RegisterToGMemWriter[
     @inline(.always)
     def write_tile(
         self,
-        c_reg_tile: TileTensor[address_space=.LOCAL, ...],
+        c_reg_tile: TileTensor[address_space=.local, ...],
         coords: Tuple[Int, Int],
     ) -> None:
         """Write a single MMA tile from registers to global memory.
@@ -791,7 +791,7 @@ struct RegisterToGMemWriter[
         has_compute_fn: Bool = False,
     ](
         self,
-        c_reg_tile: TileTensor[address_space=.LOCAL, ...],
+        c_reg_tile: TileTensor[address_space=.local, ...],
         coords: Tuple[Int, Int],
         value_epilogue_fn: EpilogueFnType,
         value_compute_fn: ComputeFnType = no_compute_fn,
@@ -831,7 +831,7 @@ struct RegisterToGMemWriter[
     @inline(.always)
     def _write_direct_vectorized(
         self,
-        c_reg_tile: TileTensor[address_space=.LOCAL, ...],
+        c_reg_tile: TileTensor[address_space=.local, ...],
         m_mma: Int,
         n_mma: Int,
         mma_id: Int,
@@ -861,7 +861,7 @@ struct RegisterToGMemWriter[
         has_compute_fn: Bool,
     ](
         self,
-        c_reg_tile: TileTensor[address_space=.LOCAL, ...],
+        c_reg_tile: TileTensor[address_space=.local, ...],
         m_mma: Int,
         n_mma: Int,
         mma_id: Int,
@@ -878,7 +878,9 @@ struct RegisterToGMemWriter[
         var warp_coords_base = Coord(
             Int(warp_tile_coords[0]), Int(warp_tile_coords[1])
         )
-        var warp_coords = self.tile_coords.value().adjust(warp_coords_base)
+        var warp_coords = self.tile_coords.unsafe_value().adjust(
+            warp_coords_base
+        )
 
         # Distribute fragments across threads
         var c_reg_frag = c_reg_tile.vectorize[1, 2]()
@@ -935,7 +937,7 @@ struct RegisterToGMemWriter[
         has_compute_fn: Bool,
     ](
         gmem_frag: TileTensor[mut=True, Self.c_type, ...],
-        c_reg_frag: TileTensor[address_space=.LOCAL, ...],
+        c_reg_frag: TileTensor[address_space=.local, ...],
         mma_id: Int,
         m: Int,
         n: Int,
@@ -966,7 +968,7 @@ struct RegisterToGMemWriter[
         has_compute_fn: Bool,
     ](
         self,
-        c_reg_tile: TileTensor[address_space=.LOCAL, ...],
+        c_reg_tile: TileTensor[address_space=.local, ...],
         m_mma: Int,
         n_mma: Int,
         mma_id: Int,
@@ -1019,7 +1021,7 @@ struct RegisterToGMemWriter[
         var warp_tile_coords = Coord(
             Int(warp_tile_coords_raw[0]), Int(warp_tile_coords_raw[1])
         )
-        if case .Some(tile_coords) = self.tile_coords:
+        if case .some(tile_coords) = self.tile_coords:
             warp_tile_coords = tile_coords.adjust(warp_tile_coords)
 
         # Process fragment matrices

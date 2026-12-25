@@ -74,26 +74,26 @@ def packed_fp4_load_kernel[
     and the host undoes both.
     """
     var smem_tile = stack_allocation[
-        dtype=DType.uint8, address_space=.SHARED, alignment=1024
+        dtype=DType.uint8, address_space=.shared, alignment=1024
     ](row_major[tile_rows, FP4_BOX_SMEM_BYTES]())
 
     var mbar = unsafe_stack_allocation[
         1,
         SharedMemBarrier,
-        address_space=.SHARED,
+        address_space=.shared,
         alignment=8,
     ]()
 
     if thread_idx.x == 0:
-        mbar[0].init()
-        mbar[0].expect_bytes(Int32(tile_rows * FP4_BOX_GMEM_BYTES))
+        mbar[].init()
+        mbar[].expect_bytes(Int32(tile_rows * FP4_BOX_GMEM_BYTES))
         tma_tile.async_copy(
             smem_tile,
-            mbar[0],
+            mbar[],
             (block_idx.x * FP4_BOX_ELEMS, block_idx.y * tile_rows),
         )
     barrier()
-    mbar[0].wait()
+    mbar[].wait()
 
     var row0 = Int(block_idx.y) * tile_rows
     var col0 = Int(block_idx.x) * FP4_BOX_SMEM_BYTES

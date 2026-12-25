@@ -17,11 +17,13 @@
 #include "GraphCompiler/MOGGDialect/MOGGInterfaces.h" // IWYU: needed for type declarations used via MOGG::
 #include "GraphCompiler/MOGGDialect/MOGGOps.h"
 #include "GraphCompiler/MOGGDialect/MOGGPasses.h"
+#include "GraphCompiler/MOGGDialect/Support/MojoStubCompiler.h"
 #include "GraphCompiler/MOSHDialect/MOSHAttrs.h"
 #include "Support/CommonCLOptions.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/Support/ToolOutputFile.h"
 
+#include "mlir/Analysis/SymbolTableAnalysis.h"
 #include "mlir/Dialect/Index/IR/IndexOps.h"
 
 #include <filesystem>
@@ -150,9 +152,11 @@ struct EmitMojo : public impl::EmitMojoBase<EmitMojo> {
     auto loc = moduleOp->getLoc();
     OpBuilder builder(ctx);
     MojoRegistry registry(moduleOp);
-    MOGG::EmitMojoState state(registry, enableOpTraceComments,
-                              enableComputeLambdas,
-                              moggDebugDumpFusedTensorSpecs);
+    MOGG::EmitMojoState state(
+        registry,
+        getAnalysis<mlir::SymbolTableAnalysis>().getTopLevelSymbolTable(),
+        enableOpTraceComments, enableComputeLambdas,
+        moggDebugDumpFusedTensorSpecs);
 
     // Import mojo stdlib packages and compiler directives.
     for (auto [package, as] : MOGG::kPackagesToImport) {
@@ -161,10 +165,26 @@ struct EmitMojo : public impl::EmitMojoBase<EmitMojo> {
       else
         state.file->importAs(package, as);
     }
-    if (moduleOp
-            ->walk([](MOGG::GraphBlobOp) { return WalkResult::interrupt(); })
-            .wasInterrupted())
-      state.file->importAs(MOGG::kGraphBlobModule, MOGG::kGraphBlobModuleAlias);
+
+    // The built-in kernel packages the registry was built from, under their own
+    // names so a kernel's fully-qualified path resolves. `mogg-import-packages`
+    // recorded them: `builtin_kernels` is a namespace, so importing it alone
+    // reaches nothing inside it, and the packages under it are whatever that
+    // pass found rather than a list this file carries. A name the loop above
+    // already imported is skipped, because a second import redefines it.
+    if (auto packages = moduleOp->getAttrOfType<mlir::ArrayAttr>(
+            MOGG::kBuiltInKernelPackagesAttrName)) {
+      for (mlir::Attribute attr : packages) {
+        llvm::StringRef package = llvm::cast<mlir::StringAttr>(attr).getValue();
+        bool alreadyImported = false;
+        for (const auto &entry : MOGG::kPackagesToImport)
+          alreadyImported |= entry.first == package;
+        // Plain, not aliased: the name a dotted import binds is its first
+        // component, which several of these share.
+        if (!alreadyImported)
+          state.file->import(package);
+      }
+    }
 
     // Import mojo packages for the custom kernel libraries.
     for (const auto &kernelLibraryPath : kernelLibraryPaths) {
@@ -184,6 +204,29 @@ struct EmitMojo : public impl::EmitMojoBase<EmitMojo> {
         continue;
       if (importedKernelModules.insert(moduleName).second)
         state.file->import(moduleName.str());
+    }
+
+    // The Mojo function that each device's driver plugin names as its target,
+    // which `AsyncUnpackOp` emits a call to. Resolve it once per device here,
+    // and import the function's module.
+    if (auto deviceInfos = moduleOp->getAttrOfType<mlir::DictionaryAttr>(
+            MO::DeviceInfoMapping::kAttrName)) {
+      for (auto entry : deviceInfos) {
+        auto info = llvm::dyn_cast<DeviceInfoAttr>(entry.getValue());
+        if (!info)
+          continue;
+        std::string target = MOGG::getMojoTargetForApi(info.getApi());
+        if (target.empty())
+          continue;
+        // For a Mojo target function located at:
+        //     my_plugin.target.default_foo_accelerator()
+        // add `my_plugin.target` to the imported modules list.
+        auto [moduleName, functionName] = llvm::StringRef(target).rsplit('.');
+        if (!functionName.empty() &&
+            importedKernelModules.insert(moduleName).second)
+          state.file->import(moduleName.str());
+        state.deviceMojoTargets[entry.getName().getValue()] = std::move(target);
+      }
     }
 
     state.file->newline();

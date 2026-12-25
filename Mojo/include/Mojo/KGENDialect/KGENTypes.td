@@ -127,6 +127,10 @@ def KGEN_TypeType : KGENType<"Type", "type", [
   }];
 
   let assemblyFormat = "";
+
+  let extraClassDeclaration = [{
+    bool isMetaType() { return true; }
+  }];
 }
 
 //===----------------------------------------------------------------------===//
@@ -157,6 +161,8 @@ def KGEN_NonStructTypeType : KGENType<"NonStructType", "non_struct_type", [
   let assemblyFormat = "";
 
   let extraClassDeclaration = [{
+    bool isMetaType() { return true; }
+
     // If it is a non_struct_type, its has a kgen.type for metatype.
     Type getMetaType() { return TypeType::get(getContext()); }
   }];
@@ -235,11 +241,11 @@ def KGEN_GeneratorType : KGENType<"Generator", "generator", [
       PartiallySpecializedInputParams &specialization,
       function_ref<InFlightDiagnostic()> emitErrorFn = {});
     GeneratorType getSpecializedGenerator(
-      ArrayRef<TypedAttr> paramBindings,
+      ParamsBindingArrayAttr paramBindings,
       ParameterEvaluationContext *evaluationContext,
       function_ref<InFlightDiagnostic()> emitErrorFn = {});
     GeneratorType getSpecializedGenerator(
-      ArrayRef<TypedAttr> paramBindings,
+      ParamsBindingArrayAttr paramBindings,
       ParameterEvaluationContext *evaluationContext,
       Location location);
 
@@ -457,9 +463,6 @@ def KGEN_FuncType : KGENType<"Func", "func", [
     /// Get the origin set of the capture lifetimes.
     TypedAttr getCaptureOrigins();
 
-    /// Get whether nested lifetimes are excluded from exclusivity checking.
-    bool getIsNestedOriginsReadOnly();
-
     /// Get whether the function establishes new interior origins.
     bool getDefinesInteriorOrigins();
 
@@ -480,6 +483,9 @@ def KGEN_FuncType : KGENType<"Func", "func", [
 
     /// Returns true if the argument at this index is a positional vararg.
     bool isPosVarArg(size_t index);
+
+    /// Returns the index of the positional vararg, or std::nullopt if none.
+    std::optional<size_t> findPosVarArgIndex();
 
     /// For a PosVarArg/PackVarArg, return the declared ArgConvention of the
     /// elements. For example: def x(mut *args: Int) is declared 'mut'.
@@ -882,10 +888,6 @@ def KGEN_StructType : KGENType<"Struct", "struct", [
     DefaultValuedParameter<"TypedAttr",
                            "$_builder.getIndexAttr(1)">:$minAlignment,
 
-    // This is true when this corresponds to a variadic parameter pack. This is
-    // looked at by ArgConvention lowering to know when it can flatten a pack.
-    "bool":$isParamPack,
-
     // Whether the struct is a memory layout (the type domain), a value
     // representation (the value domain), or undecided.
     "StructDomain":$domain
@@ -903,22 +905,18 @@ def KGEN_StructType : KGENType<"Struct", "struct", [
     // explicit alignment) when TypedAttr{} is passed.
     TypeBuilder<(ins "TypedAttr":$variadic,
                      CArg<"TypedAttr", "{}">:$isMemoryOnly,
-                     CArg<"TypedAttr", "{}">:$minAlignment,
-                     CArg<"bool", "false">:$isParamPack), [{}]>,
+                     CArg<"TypedAttr", "{}">:$minAlignment), [{}]>,
     // Builder that takes every flag, for rebuilding an existing struct.
     TypeBuilder<(ins "TypedAttr":$variadic,
                      "TypedAttr":$isMemoryOnly,
                      "TypedAttr":$minAlignment,
-                     "bool":$isParamPack,
                      "StructDomain":$domain), [{}]>,
     // Convenience builder with bool isMemoryOnly (wraps in BoolAttr).
     TypeBuilder<(ins "TypedAttr":$variadic,
                      "bool":$isMemoryOnly,
-                     CArg<"TypedAttr", "{}">:$minAlignment,
-                     CArg<"bool", "false">:$isParamPack), [{
+                     CArg<"TypedAttr", "{}">:$minAlignment), [{
       return get($_ctxt, variadic,
-                 BoolAttr::get($_ctxt, isMemoryOnly), minAlignment,
-                 isParamPack);
+                 BoolAttr::get($_ctxt, isMemoryOnly), minAlignment);
     }]>,
     // Builder with TypedAttr variadic (infers context from variadic).
     TypeBuilderWithInferredContext<(ins "TypedAttr":$variadic,
@@ -968,14 +966,12 @@ def KGEN_StructType : KGENType<"Struct", "struct", [
     /// Builds a layout struct, which reduces each element to its layout half.
     static StructType getLayoutDomain(MLIRContext *context, TypedAttr variadic,
                                       TypedAttr isMemoryOnly = {},
-                                      TypedAttr minAlignment = {},
-                                      bool isParamPack = false);
+                                      TypedAttr minAlignment = {});
 
     /// Builds a value struct, which keeps each element whole.
     static StructType getValueDomain(MLIRContext *context, TypedAttr variadic,
                                      TypedAttr isMemoryOnly = {},
-                                     TypedAttr minAlignment = {},
-                                     bool isParamPack = false);
+                                     TypedAttr minAlignment = {});
 
     bool isLayoutDomain() const { return getDomain() == StructDomain::Layout; }
     bool isValueDomain() const { return getDomain() == StructDomain::Value; }
@@ -1069,6 +1065,33 @@ def KGEN_StructInstanceType : KGENType<"StructInstance", "struct_inst"> {
   let genVerifyDecl = 1;
 
   let extraClassDeclaration = [{
+    void print(AsmPrinter &p, KGENParamPrinter &printer) const;
+  }];
+}
+
+//===----------------------------------------------------------------------===//
+// UntaggedUnionType
+//===----------------------------------------------------------------------===//
+
+def KGEN_UntaggedUnionType : KGENType<"UntaggedUnion", "untagged_union", [
+    DeclareTypeInterfaceMethods<DataLayoutInterface>,
+    DeclareTypeInterfaceMethods<MemoryableTypeInterface>
+]> {
+  let summary = "Overlapping storage without a tag or lifecycle";
+  let description = [{
+    Members share offset zero. The alignment is the strictest member
+    alignment. The size is the largest member's allocation size, rounded up
+    to the alignment. An empty union has size zero and alignment one.
+    Enclosing storage supplies any tag and lifecycle.
+  }];
+  let parameters = (ins "TypedAttr":$variadic);
+  let hasCustomAssemblyFormat = 1;
+  let skipDefaultBuilders = 1;
+  let builders = [TypeBuilder<(ins "TypedAttr":$variadic)>];
+  let genVerifyDecl = 1;
+  let extraClassDeclaration = [{
+    static UntaggedUnionType getFromBytecode(TypedAttr variadic);
+
     void print(AsmPrinter &p, KGENParamPrinter &printer) const;
   }];
 }
@@ -1372,5 +1395,27 @@ class BoolSIMDOfSameSize<string operand, string value> : TypesMatchWith<
     "KGEN::SIMDType::get(llvm::cast<SIMDType>($_self).getSize(), "
     "DTypeConstantAttr::get($_self.getContext(), KGEN::KGENDType::kBool)) "
     ": Type()">;
+
+//===----------------------------------------------------------------------===//
+// AnyFnPtrType
+//===----------------------------------------------------------------------===//
+
+def KGEN_AnyFnPtrType : KGENType<"AnyFnPtr", "any_fn_ptr"> {
+  let summary = "Experimental: the type of any thin function.";
+  let description = [{
+    A `!kgen.any_fn_ptr` is the type-erased type of a thin (non-capturing)
+    function. Any thin function, including a parametric one, converts to it
+    for free with a rebind, so its value keeps the original function.
+
+    Example:
+    ```mlir
+    kgen.generator @launch<f: !kgen.any_fn_ptr>() {
+      ...
+    }
+    ```
+  }];
+
+  let assemblyFormat = "";
+}
 
 #endif // KGEN_KGENDIALECT_KGENTYPES_TD

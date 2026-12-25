@@ -61,7 +61,7 @@ struct Counter(Movable)
 struct Ring
     invariant self.size > 0 and self.data._extent() >= self.size
     invariant 0 <= self.at and self.at < self.size:
-    var data: Pointer[Int, MutUntrackedOrigin]
+    var data: Pointer[Int, MutUnsafeUntrackedOrigin]
     var size: Int
     var at: Int
 

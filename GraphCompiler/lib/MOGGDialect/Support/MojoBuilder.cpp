@@ -153,16 +153,19 @@ void MojoBuilder::def(const MojoValue &name, ArrayRef<NamedMojoDef> parameters,
   funcBody(body);
 }
 
-MojoValue
-MojoBuilder::lambda(StringRef lambdaName, ArrayRef<NamedMojoDef> parameters,
-                    ArrayRef<NamedMojoDef> arguments,
-                    std::optional<MojoValue> returnType,
-                    LambdaInline inlineKind, bool isAsync, bool raises,
-                    llvm::StringRef captureConvention,
-                    std::function<void(const FunctionBody &)> &&lambdaBody) {
+MojoValue MojoBuilder::lambda(
+    StringRef lambdaName, ArrayRef<NamedMojoDef> parameters,
+    ArrayRef<NamedMojoDef> arguments, std::optional<MojoValue> returnType,
+    LambdaInline inlineKind, bool raises, llvm::StringRef captureConvention,
+    std::function<void(const FunctionBody &)> &&lambdaBody) {
   MojoValue lambdaParam = newVar(lambdaName.str());
   FunctionBody body;
 
+  // The Mojo parser warns on a capture whose type exposes AnyOrigin (e.g.
+  // Pointer[..., MutAnyOrigin]) unless the closure opts in with this
+  // decorator.
+  if (!captureConvention.empty())
+    statement("@__allow_legacy_any_origin_fields");
   if (inlineKind == LambdaInline::kAlways)
     statement(kDecoratorAlwaysInline);
   else if (inlineKind == LambdaInline::kNever)
@@ -179,7 +182,7 @@ MojoBuilder::lambda(StringRef lambdaName, ArrayRef<NamedMojoDef> parameters,
     effects += llvm::formatv("{{{0}}", captureConvention).str();
   }
 
-  statement(isAsync ? "__async def " : "def ", lambdaParam,
+  statement("def ", lambdaParam,
             funcDefBase(parameters, arguments, returnType, effects, body));
 
   MojoBuilderScopeGuard guard(this);
@@ -286,6 +289,32 @@ MojoValue MojoBuilder::listLiteral(ArrayRef<MojoValue> values) {
   os << "[";
   llvm::interleaveComma(values, os);
   os << "]";
+
+  return MojoValue(std::move(str));
+}
+MojoValue MojoBuilder::arrayVar(llvm::StringRef elementType,
+                                ArrayRef<MojoValue> values) {
+  auto name = newVar("var");
+  statement("var ",
+            createTypedVar(name, makeMojoArrayType(elementType, values.size())),
+            " = ", listLiteral(values));
+  return name;
+}
+MojoValue MojoBuilder::tupleType(ArrayRef<MojoValue> elements) {
+  std::string str;
+  llvm::raw_string_ostream os(str);
+  os << "Tuple[";
+  llvm::interleaveComma(elements, os);
+  os << "]";
+
+  return MojoValue(std::move(str));
+}
+MojoValue MojoBuilder::tupleLiteral(ArrayRef<MojoValue> elements) {
+  std::string str;
+  llvm::raw_string_ostream os(str);
+  os << "(";
+  llvm::interleaveComma(elements, os);
+  os << ")";
 
   return MojoValue(std::move(str));
 }

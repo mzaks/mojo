@@ -47,9 +47,9 @@ from max.graph import DeviceRef, Graph
 from max.graph.weights import SafetensorWeights, WeightData
 from max.nn import Module
 from max.nn import _graph_ops as kernels
+from max.nn.ep.init import payload_types
 from max.nn.ep_config import EPConfig
-from max.nn.legacy.comm.ep import EPBatchManager
-from max.nn.outputs import ReturnHiddenStates, ReturnLogits
+from max.nn.outputs import LogitRows, TapSpec
 from max.pipelines.architectures.mimo_v2_modulev3.mimo_v2 import (
     MiMoV2Decoder,
 )
@@ -78,7 +78,7 @@ from replica_probe import (
     assert_allreduce_form,
     fused_allreduces,
 )
-from transformers.configuration_utils import PretrainedConfig
+from transformers import PreTrainedConfig
 
 NUM_DEVICES = 4
 _BROADCAST_OP = re.compile(r"= mo\.distributed\.broadcast\([^)]+")
@@ -92,7 +92,7 @@ def _device_mesh(num_devices: int = NUM_DEVICES) -> DeviceMesh:
     )
 
 
-def _ep_manager(config: MiMoV2Config) -> EPBatchManager:
+def _set_ep_config(config: MiMoV2Config) -> EPConfig:
     config.ep_config = EPConfig(
         dispatch_dtype=DType.float8_e4m3fn,
         dispatch_quant_config=MXFP8_DISPATCH_QUANT_CONFIG,
@@ -105,7 +105,7 @@ def _ep_manager(config: MiMoV2Config) -> EPBatchManager:
         n_nodes=1,
         use_allreduce=True,
     )
-    return EPBatchManager(config.ep_config)
+    return config.ep_config
 
 
 def _post_fusion_ir(
@@ -118,7 +118,7 @@ def _post_fusion_ir(
 ) -> tuple[str, MiMoV2Config]:
     """Stages the requested tiny four-device graph and reads post-MO IR."""
     monkeypatch.setattr(kernels, "_is_sm10x_gpu", lambda: True)
-    hf = PretrainedConfig(
+    hf = PreTrainedConfig(
         **json.loads((checkpoint / "config.json").read_text())
     )
     refs = [DeviceRef.GPU(i) for i in range(NUM_DEVICES)]
@@ -128,11 +128,10 @@ def _post_fusion_ir(
         kv_params=kv_params(hf, refs, 128),
         max_seq_len=256,
     )
-    config.return_logits = ReturnLogits.LAST_TOKEN
     if verify:
-        config.return_hidden_states = ReturnHiddenStates.SELECTED_LAYERS
+        config.taps = (TapSpec((1, 3), rows=LogitRows.ALL),)
         config.target_layer_ids = [1, 3]
-    ep_batch_manager = _ep_manager(config) if layout == "tp_ep" else None
+    ep_config = _set_ep_config(config) if layout == "tp_ep" else None
     weights = SafetensorWeights(sorted(checkpoint.glob("*.safetensors")))
     adapted = convert_safetensor_state_dict(dict(weights.items()))
     mesh = _device_mesh()
@@ -150,14 +149,15 @@ def _post_fusion_ir(
             inputs = decoder_input_types(
                 config.kv_params,
                 refs[0],
+                derived_rows=LogitRows.LAST,
                 ep=(
-                    ep_batch_manager.input_tree()
-                    if ep_batch_manager is not None
-                    else None
+                    payload_types(ep_config) if ep_config is not None else None
                 ),
                 input_layout=MiMoV2Decoder.input_layout,
             )
-            forward_graph, registry = _DecoderGraph(model).stage(
+            forward_graph, registry = _DecoderGraph(
+                model, ep_mesh=mesh, derived_rows=LogitRows.LAST
+            ).stage(
                 inputs,
                 weights=adapted,
                 name=MiMoV2Decoder.graph_name,
@@ -188,12 +188,13 @@ class _VerifyGraph(Module[..., tuple[Tensor, list[Tensor]]]):
         sliding, full = self.target.kv_params.unflatten_basic_kv_tree(
             iter(x._graph_value for x in kv_inputs)
         )
-        return self.target.verify(
+        out = self.target.verify(
             tokens,
             return_n_logits,
             input_row_offsets,
             {"sliding_attention": list(sliding), "full_attention": list(full)},
         )
+        return out.logits, list(out.hidden_states)
 
 
 def _stage_verify(
@@ -245,15 +246,17 @@ def test_four_device_forward_ir_reduces_on_every_device(
         post_fusion, len(config.layer_types)
     )
     if layout == "tp_tp":
-        # Every layer's attention boundary fuses: the norm in front of the MLP
-        # or MoE is the composite's epilogue. Only the dense layer's boundary
-        # takes the FP8 quantize that norm feeds along with it; a MoE layer's
-        # quantize runs inside the shared MoE subgraph, behind its own
-        # reductions, so those composites are the reduction, the residual add
-        # and the norm alone.
-        assert len(fused_allreduces(post_fusion)) == len(config.layer_types)
-    # Two non-router broadcasts carry the graph inputs. The shared MoE
-    # subgraph must not contain its two router-result broadcasts.
+        # The composite writes one scale a row, so it takes only a per-token
+        # quantize. The dense layer's MLP takes a 1x128 one, narrower than the
+        # row, so that layer's whole boundary stays unfused. A MoE layer's
+        # quantize runs inside the shared MoE subgraph, the norm's only reader,
+        # so that composite is the reduction, the residual add and the norm
+        # alone.
+        assert len(fused_allreduces(post_fusion)) == len(config.moe_layers)
+    # Two non-router broadcasts carry the graph inputs: the tokens and their
+    # row offsets. The LAST rows are cut on each device from its own offsets,
+    # so no rows broadcast remains. The shared MoE subgraph must not contain
+    # its two router-result broadcasts.
     assert len(treatment_broadcasts) == 2, treatment_broadcasts
 
 
@@ -266,8 +269,9 @@ def test_four_device_verify_ir_reduces_on_every_device(
     treatment_broadcasts = _assert_local_routing_ir(
         post_fusion, len(config.layer_types)
     )
-    assert len(fused_allreduces(post_fusion)) == len(config.layer_types)
-    # The verify graph carries the same two non-router input broadcasts.
+    assert len(fused_allreduces(post_fusion)) == len(config.moe_layers)
+    # The verify graph carries the same two non-router input broadcasts as
+    # main: its symbolic count adds none.
     assert len(treatment_broadcasts) == 2, treatment_broadcasts
 
 
@@ -279,7 +283,7 @@ def test_route_on_every_device_gate_covers_the_device_count(
 ) -> None:
     """Both widths route locally: a two-way sum is order-independent too."""
     monkeypatch.setattr(kernels, "_is_sm10x_gpu", lambda: True)
-    hf = PretrainedConfig(
+    hf = PreTrainedConfig(
         **json.loads((checkpoint / "config.json").read_text())
     )
     refs = [DeviceRef.GPU(i) for i in range(num_devices)]

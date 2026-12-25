@@ -25,9 +25,9 @@ trait Counter:
         ...
 
     # Two clauses: a precondition (it only reads `self` on entry) and a
-    # postcondition. Without the first, `n += 1` could wrap at `Int.MAX`.
+    # postcondition. Without the first, `n += 1` could wrap at `Int.max`.
     def bump(mut self)
-        requires self.count() < Int.MAX
+        requires self.count() < Int.max
         ensures self.count() == old(self.count()) + 1:
         ...
 
@@ -216,7 +216,7 @@ def bad_sized_index[T: Sized](x: T, xs: List[Int]) -> Int:
 
 
 def bad_bump[T: Counter](mut t: T):
-    t.bump()  # `count()` may be `Int.MAX`
+    t.bump()  # `count()` may be `Int.max`
 
 
 def bad_get[T: Counter](t: T) -> Int:

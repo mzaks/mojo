@@ -70,8 +70,8 @@ mo.graph @sliceReshapeTransposeIntoPrologue(
       index   (%k: !map.index<2>)
       -> !mo.tensor<[6, 16], f32>
   {
-    %ti = map.index.transpose<#map.index.transpose.spec<[16, 6] -> [6, 16], perm = [1, 0]>> (%k, %perm)
-        : (!map.index<2>, !mo.tensor<[2], si64>) -> !map.index<2>
+    %ti = map.index.transpose<#map.index.transpose.spec<[16, 6] -> [6, 16], perm = [1, 0]>> (%k)
+        : (!map.index<2>) -> !map.index<2>
     %v = map.load %reshaped[%ti] : !mo.tensor<[16, 6], f32>
     map.store %to[%k] = %v : !mo.tensor<[6, 16], f32>
   }
@@ -135,8 +135,8 @@ mo.graph @viewAndReshapeFuseIntoAdd(
   {
     %lv = map.load %sliced[%k] : !mo.tensor<[3, 32], f32>
     %rv = map.load %reshaped[%k] : !mo.tensor<[3, 32], f32>
-    %s = map.call.elementwise @builtin_kernels.elementwise.Add(%k, %lv, %rv)
-            : !map.index<2>, f32, f32 -> f32
+    %s = map.call.elementwise @builtin_kernels.elementwise.Add(%lv, %rv)
+            : f32, f32 -> f32
     map.store %ao[%k] = %s : !mo.tensor<[3, 32], f32>
   }
   mo.output %sum : !mo.tensor<[3, 32], f32>

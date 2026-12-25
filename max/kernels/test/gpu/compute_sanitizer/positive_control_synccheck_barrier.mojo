@@ -26,8 +26,6 @@
 #
 # Tagged `manual`, so it never runs in the normal suite.
 
-from std.memory import unsafe_stack_allocation
-
 from max.gpu import thread_idx
 from max.gpu.globals import WARPGROUP_SIZE
 from max.gpu.host import DeviceContext
@@ -42,21 +40,21 @@ def two_warpgroup_barrier[
     var tid = Int(thread_idx.x)
     var wg = tid // WARPGROUP_SIZE
     var slot = tid % WARPGROUP_SIZE
-    var published = unsafe_stack_allocation[
-        WARPGROUP_SIZE, Int32, address_space=.SHARED
-    ]()
+    @__address_space(.shared)
+    var published_storage = Array[Int32, WARPGROUP_SIZE](uninitialized=True)
+    var published = published_storage.unsafe_ptr()
 
     if wg == 1:
-        published[unsafe_offset=slot] = Int32(slot + 1)
+        published.unsafe_offset(slot)[] = Int32(slot + 1)
         barrier()
-        dst[unsafe_offset=tid] = Int32(slot + 1)
+        dst.unsafe_offset(tid)[] = Int32(slot + 1)
         return
 
     var acc = Int32(0)
     for i in range(slot + 1):
         acc += Int32(i)
     barrier()
-    dst[unsafe_offset=tid] = published[unsafe_offset=slot] + acc
+    dst.unsafe_offset(tid)[] = published.unsafe_offset(slot)[] + acc
 
 
 def main() raises:

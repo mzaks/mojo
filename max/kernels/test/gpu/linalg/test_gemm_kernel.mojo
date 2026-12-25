@@ -55,9 +55,9 @@ def gemm_kernel[
     TM: Int,
     TN: Int,
 ](
-    mat_c: TileTensor[c_dtype, CLayoutType, MutUntrackedOrigin],
-    mat_a: TileTensor[a_dtype, ALayoutType, ImmUntrackedOrigin],
-    mat_b: TileTensor[b_dtype, BLayoutType, ImmUntrackedOrigin],
+    mat_c: TileTensor[c_dtype, CLayoutType, MutUnsafeUntrackedOrigin],
+    mat_a: TileTensor[a_dtype, ALayoutType, ImmUnsafeUntrackedOrigin],
+    mat_b: TileTensor[b_dtype, BLayoutType, ImmUnsafeUntrackedOrigin],
 ):
     comptime assert mat_a.rank == 2 and mat_b.rank == 2 and mat_c.rank == 2
     comptime assert (
@@ -68,12 +68,12 @@ def gemm_kernel[
 
     var a_tile_sram = stack_allocation[
         dtype=mat_a.dtype,
-        address_space=.SHARED,
+        address_space=.shared,
     ](row_major[BM, BK]())
 
     var b_tile_sram = stack_allocation[
         dtype=mat_b.dtype,
-        address_space=.SHARED,
+        address_space=.shared,
     ](row_major[BK, BN]())
 
     var n_warp_n = BN // WN
@@ -82,15 +82,15 @@ def gemm_kernel[
     # Register tiles: TM rows of A, TN columns of B, and the TMxTN accumulator.
     var a_reg = stack_allocation[
         dtype=mat_a.dtype,
-        address_space=.LOCAL,
+        address_space=.local,
     ](row_major[TM]())
     var b_reg = stack_allocation[
         dtype=mat_b.dtype,
-        address_space=.LOCAL,
+        address_space=.local,
     ](row_major[TN]())
     var c_reg = stack_allocation[
         dtype=mat_c.dtype,
-        address_space=.LOCAL,
+        address_space=.local,
     ](
         row_major[TM, TN]()
     ).fill(0)
@@ -455,9 +455,9 @@ def matmul_kernel_naive[
     transpose_b: Bool = False,
     s_type: DType = get_accum_type[c_dtype](),
 ](
-    c: TileTensor[c_dtype, CLayoutType, MutUntrackedOrigin],
-    a: TileTensor[a_dtype, ALayoutType, ImmUntrackedOrigin],
-    b: TileTensor[b_dtype, BLayoutType, ImmUntrackedOrigin],
+    c: TileTensor[c_dtype, CLayoutType, MutUnsafeUntrackedOrigin],
+    a: TileTensor[a_dtype, ALayoutType, ImmUnsafeUntrackedOrigin],
+    b: TileTensor[b_dtype, BLayoutType, ImmUnsafeUntrackedOrigin],
     m_dev: Int32,
     n_dev: Int32,
     k_dev: Int32,

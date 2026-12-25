@@ -44,6 +44,7 @@ from max.gpu.primitives.cluster import cluster_sync, elect_one_sync
 from max.gpu.sync import syncwarp
 from max.gpu.host.nvidia.tma import TMADescriptor, TensorMapSwizzle
 from std.sys import inlined_assembly
+from algorithm.bisect import bisect_right
 from layout import (
     Coord,
     ComptimeInt,
@@ -111,7 +112,7 @@ from .grouped_tile_scheduler import (
 
 
 comptime _GroupPtrLayout[max_groups: Int] = RowMajorLayout[
-    *Coord[ComptimeInt[max_groups], ComptimeInt[1]].element_types
+    *Coord[ComptimeInt[max_groups], ComptimeInt[1]].Ts
 ]
 comptime _GroupPtrTile[
     max_groups: Int,
@@ -120,7 +121,7 @@ comptime _GroupPtrTile[
     .uint64, _GroupPtrLayout[max_groups], MutAnyOrigin, Engine=Engine
 ]
 comptime _ProblemSizesLayout[max_groups: Int] = RowMajorLayout[
-    *Coord[ComptimeInt[max_groups], ComptimeInt[4]].element_types
+    *Coord[ComptimeInt[max_groups], ComptimeInt[4]].Ts
 ]
 comptime _ProblemSizesTile[
     max_groups: Int,
@@ -148,28 +149,28 @@ struct GroupedTensormapSmem(TrivialRegisterPassable):
     """
 
     @__allow_legacy_any_origin_fields
-    var desc_a: MutPointer[TMADescriptor, MutAnyOrigin, address_space=.SHARED]
+    var desc_a: MutPointer[TMADescriptor, MutAnyOrigin, address_space=.shared]
 
     @__allow_legacy_any_origin_fields
-    var desc_b: MutPointer[TMADescriptor, MutAnyOrigin, address_space=.SHARED]
+    var desc_b: MutPointer[TMADescriptor, MutAnyOrigin, address_space=.shared]
 
     @__allow_legacy_any_origin_fields
-    var desc_sfa: MutPointer[TMADescriptor, MutAnyOrigin, address_space=.SHARED]
+    var desc_sfa: MutPointer[TMADescriptor, MutAnyOrigin, address_space=.shared]
 
     @__allow_legacy_any_origin_fields
-    var desc_sfb: MutPointer[TMADescriptor, MutAnyOrigin, address_space=.SHARED]
+    var desc_sfb: MutPointer[TMADescriptor, MutAnyOrigin, address_space=.shared]
 
     @__allow_legacy_any_origin_fields
-    var desc_c: MutPointer[TMADescriptor, MutAnyOrigin, address_space=.SHARED]
+    var desc_c: MutPointer[TMADescriptor, MutAnyOrigin, address_space=.shared]
 
     @staticmethod
     @inline(.always)
     def from_smem(
-        ptr_a: MutPointer[TMADescriptor, MutAnyOrigin, address_space=.SHARED],
-        ptr_b: MutPointer[TMADescriptor, MutAnyOrigin, address_space=.SHARED],
-        ptr_sfa: MutPointer[TMADescriptor, MutAnyOrigin, address_space=.SHARED],
-        ptr_sfb: MutPointer[TMADescriptor, MutAnyOrigin, address_space=.SHARED],
-        ptr_c: MutPointer[TMADescriptor, MutAnyOrigin, address_space=.SHARED],
+        ptr_a: MutPointer[TMADescriptor, MutAnyOrigin, address_space=.shared],
+        ptr_b: MutPointer[TMADescriptor, MutAnyOrigin, address_space=.shared],
+        ptr_sfa: MutPointer[TMADescriptor, MutAnyOrigin, address_space=.shared],
+        ptr_sfb: MutPointer[TMADescriptor, MutAnyOrigin, address_space=.shared],
+        ptr_c: MutPointer[TMADescriptor, MutAnyOrigin, address_space=.shared],
     ) -> Self:
         """Create tensormap pointers from explicit SMEM pointers.
 
@@ -1164,7 +1165,7 @@ struct GroupedBlockScaledMatmulKernel[
 
             # Custom throttle pattern for 2SM grouped kernel
             comptime for i in range(Self.num_clc_pipeline_stages_2sm * 2):
-                clc_throttle.ptr[i].init(
+                clc_throttle.ptr.unsafe_offset(i)[].init(
                     Int32(
                         Self.clc_throttle_producer_arv_count if i
                         < Self.num_clc_pipeline_stages_2sm else Self.clc_throttle_consumer_arv_count
@@ -1275,7 +1276,7 @@ struct GroupedBlockScaledMatmulKernel[
         # ===== Shared Memory Setup =====
         ref smem = external_memory[
             UInt8,
-            address_space=.SHARED,
+            address_space=.shared,
             alignment=128,
         ]().unsafe_bitcast[Self.SmemType]()[]
 
@@ -1651,13 +1652,13 @@ struct GroupedBlockScaledMatmulKernel[
                 # TileTensor directly to TMA (uses TileTensor overload)
                 a_tma_op.async_multicast_load_3d[Self.cta_group](
                     a_peer_tile,
-                    barrier[0],
+                    barrier[],
                     (k_coord, a_gmem_m_coord, batch_coord),
                     a_multicast_mask,
                 )
                 b_tma_op.async_multicast_load_3d[Self.cta_group](
                     b_peer_tile,
-                    barrier[0],
+                    barrier[],
                     (k_coord, b_gmem_n_coord, batch_coord),
                     b_multicast_mask,
                 )
@@ -1665,7 +1666,7 @@ struct GroupedBlockScaledMatmulKernel[
                 # TMA 5D now has TileTensor overload - pass tiles directly
                 sfa_tma_op.async_copy_5d[Self.cta_group](
                     sfa_tile,
-                    barrier[0],
+                    barrier[],
                     (
                         0,
                         0,
@@ -1678,7 +1679,7 @@ struct GroupedBlockScaledMatmulKernel[
                 )
                 sfb_tma_op.async_copy_5d[Self.cta_group](
                     sfb_tile,
-                    barrier[0],
+                    barrier[],
                     (
                         0,
                         0,
@@ -1931,7 +1932,7 @@ struct GroupedBlockScaledMatmulKernel[
         # ===== Shared Memory Setup =====
         ref smem = external_memory[
             UInt8,
-            address_space=.SHARED,
+            address_space=.shared,
             alignment=128,
         ]().unsafe_bitcast[Self.SmemType]()[]
 
@@ -2307,15 +2308,13 @@ struct GroupedBlockScaledMatmulKernel[
             return GroupedWorkInfo()
 
         # Binary search for group
-        var lo: UInt32 = 0
-        var hi: UInt32 = UInt32(_num_groups)
-        while lo < hi:
-            var mid = (lo + hi) / 2
-            if linear_idx < cumulative[Int(mid + 1)]:
-                hi = mid
-            else:
-                lo = mid + 1
-        var group_idx = lo
+        var group_idx = UInt32(
+            bisect_right(
+                _num_groups,
+                linear_idx,
+                lambda g {cumulative}: cumulative[g + 1],
+            )
+        )
 
         var local_idx = linear_idx - cumulative[Int(group_idx)]
         var m = UInt32(Int(problem_sizes[Int(group_idx), 0]))

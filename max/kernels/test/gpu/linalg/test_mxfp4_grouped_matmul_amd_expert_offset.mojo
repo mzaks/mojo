@@ -79,7 +79,7 @@ def test_expert_offset_beyond_int32[
 
     Args:
         expert_ids_list: Expert ids to route, at least one below and one at or
-            above the first id whose byte offset exceeds `Int32.MAX`.
+            above the first id whose byte offset exceeds `Int32.max`.
         ctx: Device context.
     """
     comptime assert (
@@ -378,7 +378,7 @@ def main() raises:
         print("-- decode tile (BM=64, BK_ELEMS=512) --")
         test_expert_offset_beyond_int32[64](routed, ctx)
 
-        comptime if ctx.default_device_info == MI355X:
+        comptime if ctx.default_device_info == MI355X.gpu_info():
             print("-- preshuffled B, persistent kernel --")
             test_expert_offset_beyond_int32[
                 128, preshuffled=True, persistent=True

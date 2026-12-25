@@ -79,6 +79,7 @@ def tma_umma_kernel_pair_cta[
     a_tile_shape: Coord,
     b_tile_shape: Coord,
     c_layout: TensorLayout,
+    c_origin: MutOrigin,
     a_desc_shape: Coord,
     b_desc_shape: Coord,
     block_tile_shape: Coord[Int, Int, Int],
@@ -91,7 +92,7 @@ def tma_umma_kernel_pair_cta[
 ](
     a_tma_op: TMATensorTile[a_type, a_tile_shape, a_desc_shape],
     b_tma_op: TMATensorTile[b_type, b_tile_shape, b_desc_shape],
-    c: TileTensor[c_type, c_layout, MutAnyOrigin],
+    c: TileTensor[c_type, c_layout, c_origin],
     num_iters_dev: Int32,
 ):
     var num_iters = Int(num_iters_dev)
@@ -111,12 +112,10 @@ def tma_umma_kernel_pair_cta[
 
     comptime a_tma_load_size = _idx_product[a_desc_shape]()
     comptime b_tma_load_size = _idx_product[b_desc_shape]()
-    comptime a_tma_rows = a_desc_shape.element_types[0].static_value
-    comptime b_tma_rows = b_desc_shape.element_types[
+    comptime a_tma_rows = a_desc_shape.Ts[0].static_value
+    comptime b_tma_rows = b_desc_shape.Ts[
         0
-    ].static_value if transpose_b else b_desc_shape.element_types[
-        1
-    ].static_value
+    ].static_value if transpose_b else b_desc_shape.Ts[1].static_value
 
     comptime a_smem_layout = tile_layout_k_major_typed[
         a_type, BM, BK, a_swizzle
@@ -131,7 +130,7 @@ def tma_umma_kernel_pair_cta[
         stride_types=BSmemLayout._stride_types,
     ]()
 
-    var smem = external_memory[UInt8, address_space=.SHARED, alignment=8]()
+    var smem = external_memory[UInt8, address_space=.shared, alignment=8]()
 
     comptime a_smem_bytes = BM * BK * size_of[a_type]()
     comptime b_smem_bytes = BN * BK * size_of[b_type]()
@@ -180,8 +179,8 @@ def tma_umma_kernel_pair_cta[
     barrier()
 
     if elect_one_warp and elect_one_thread:
-        tma_mbar[0].init()
-        mma_mbar[0].init(
+        tma_mbar[].init()
+        mma_mbar[].init(
             Int32(cluster_shape[0] // cta_group + cluster_shape[1] - 1)
         )
 
@@ -190,7 +189,7 @@ def tma_umma_kernel_pair_cta[
     var tma_phase: UInt32 = 0
     var mma_phase: UInt32 = 0
 
-    var tmem_addr = ptr_tmem_addr[0]
+    var tmem_addr = ptr_tmem_addr[]
 
     # The typed tile layout is ((8, MN/8), (sw, K/sw)) for K-major and its
     # transpose for MN-major, so the two descriptor strides are the outer
@@ -251,7 +250,7 @@ def tma_umma_kernel_pair_cta[
     for i in range(num_iters):
         if elect_one_warp and elect_one_thread:
             if elect_one_cta:
-                tma_mbar[0].expect_bytes(Int32(expected_bytes))
+                tma_mbar[].expect_bytes(Int32(expected_bytes))
 
             var a_gmem_slice_coord = (
                 peer_cta_coord[2] * a_tma_rows + block_idx.x * BM
@@ -265,28 +264,28 @@ def tma_umma_kernel_pair_cta[
             var a_smem_slice = TileTensor(
                 a_smem.unsafe_offset(peer_cta_coord[2] * a_tma_load_size),
                 row_major[
-                    a_tile_shape.element_types[0].static_value,
-                    a_tile_shape.element_types[1].static_value,
+                    a_tile_shape.Ts[0].static_value,
+                    a_tile_shape.Ts[1].static_value,
                 ](),
             )
             var b_smem_slice = TileTensor(
                 b_smem.unsafe_offset(peer_cta_coord[1] * b_tma_load_size),
                 row_major[
-                    b_tile_shape.element_types[0].static_value,
-                    b_tile_shape.element_types[1].static_value,
+                    b_tile_shape.Ts[0].static_value,
+                    b_tile_shape.Ts[1].static_value,
                 ](),
             )
 
             a_tma_op.async_multicast_load[cta_group](
                 a_smem_slice,
-                tma_mbar[0],
+                tma_mbar[],
                 (i * BK, a_gmem_slice_coord),
                 a_multicast_mask,
             )
 
             b_tma_op.async_multicast_load[cta_group](
                 b_smem_slice,
-                tma_mbar[0],
+                tma_mbar[],
                 (i * BK, b_gmem_slice_coord) if transpose_b else (
                     b_gmem_slice_coord,
                     i * BK,
@@ -295,7 +294,7 @@ def tma_umma_kernel_pair_cta[
             )
 
         if elect_one_cta:
-            tma_mbar[0].wait(tma_phase)
+            tma_mbar[].wait(tma_phase)
             tma_phase ^= 1
 
             if elect_one_warp:
@@ -337,7 +336,7 @@ def tma_umma_kernel_pair_cta[
 
                 if elect_one_thread:
                     mma_arrive_multicast[cta_group](mma_mbar, c_mma_mask)
-        mma_mbar[0].wait(mma_phase)
+        mma_mbar[].wait(mma_phase)
         mma_phase ^= 1
 
     comptime total_repeat = BN if MMA_M == 128 else MMA_N
@@ -511,6 +510,7 @@ def test_tma_umma_pair_cta[
         type_of(a_tma_op).tile_shape,
         type_of(b_tma_op).tile_shape,
         type_of(c_dev).LayoutType,
+        c_dev.origin,
         type_of(a_tma_op).desc_shape,
         type_of(b_tma_op).desc_shape,
         block_tile_shape,

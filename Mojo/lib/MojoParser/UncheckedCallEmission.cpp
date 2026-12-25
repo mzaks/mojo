@@ -32,13 +32,13 @@
 #include "Mojo/KGENDialect/ParameterReplacer.h"
 #include "Mojo/LITDialect/LITOps.h"
 #include "Mojo/LITDialect/LITUtils.h"
+#include "Mojo/LITDialect/OriginTrackable.h"
 #include "Mojo/POPDialect/POPAttrs.h"
 #include "Mojo/POPDialect/POPOps.h"
 
 #include "Support/Compiler/OperationUtils.h"
 
 #include "mlir/IR/AttrTypeSubElements.h"
-#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Support/SaveAndRestore.h"
 
 using namespace M;
@@ -73,7 +73,7 @@ public:
   /// Emit IR for a single argument, according to its convention.
   /// For a pack argument, `packEltType` replaces the element type at
   /// `sequenceIndex` in the resolved list of the pack.
-  AnyValue emitOneArgVal(ASTExprAnd<AnyValue> operand, unsigned argIdx,
+  AnyValue emitOneArgVal(ASTExprAnd<AnyValue> operand, size_t argIdx,
                          ArgConvention convention, Type expectedType,
                          size_t sequenceIndex = 0, TypedAttr packEltType = {});
 
@@ -119,6 +119,12 @@ public:
   /// Emit any after-call actions collected during call emission.
   void emitAfterCallActions() { afterCallActions.emit(); }
 
+  /// Keep memory-backed register borrows live through the call.
+  void emitRegisterBorrowUses() {
+    for (Value source : registerBorrowSources)
+      OwnershipUseOp::create(*emitter.builder, loc, source);
+  }
+
   /// Emit warnings about incorrect code in a direct call.
   void emitDirectCallWarnings(LIT::CallOp call,
                               const CallOperands &callOperands);
@@ -151,6 +157,8 @@ public:
   FnTypeGeneratorType calleeSig;
 
 private:
+  SmallVector<Value> registerBorrowSources;
+
   /// This struct accumulates information about IR to emit after the call, e.g.
   /// writebacks for computed mut lvalues, and origin markers.
   struct AfterCallActions {
@@ -284,9 +292,9 @@ AnyValue CallEmitter::emitWholePackForward(ASTExprAnd<AnyValue> operand,
   return CValue::getMValueForRef(refValue);
 }
 
-AnyValue CallEmitter::emitOneArgVal(ASTExprAnd<AnyValue> operand,
-                                    unsigned argIdx, ArgConvention convention,
-                                    Type expectedType, size_t sequenceIndex,
+AnyValue CallEmitter::emitOneArgVal(ASTExprAnd<AnyValue> operand, size_t argIdx,
+                                    ArgConvention convention, Type expectedType,
+                                    size_t sequenceIndex,
                                     TypedAttr packEltType) {
   // Convert to the element type of a variadic list or pack.
   if (calleeSig.isPosVarArg(argIdx)) {
@@ -310,11 +318,13 @@ AnyValue CallEmitter::emitOneArgVal(ASTExprAnd<AnyValue> operand,
   }
 
   switch (convention) {
+  case ArgConvention::DeinitReg:
   case ArgConvention::OwnedReg:
+    return emitter.emitRValue(operand, EC_CallArgValue, expectedType);
   case ArgConvention::PackImmMem:
   case ArgConvention::PackMut:
   case ArgConvention::PackOwnedMem:
-    llvm_unreachable("not used by the mojo parser");
+    llvm_unreachable("pack elements use the element convention");
   case ArgConvention::Mut:
   case ArgConvention::ByRefResult:
   case ArgConvention::ByRefError:
@@ -378,7 +388,10 @@ AnyValue CallEmitter::emitOneArgVal(ASTExprAnd<AnyValue> operand,
     [[fallthrough]];
   case ArgConvention::ImmReg:
     return emitter.emitBValue(operand, EC_CallArgValue, expectedType);
+  case ArgConvention::Unresolved:
+    llvm_unreachable("unknown argument convention");
   }
+
   llvm_unreachable("unknown argument convention");
 }
 
@@ -738,6 +751,12 @@ CallEmitter::emitArgValues(const CallOperands &operands) {
       assert(calleeSig.hasMemoryOnlyResult() ||
              (calleeSig.isThrows() &&
               pogAttr.getPassingKind() == PassingKind::Implicit));
+      // Overload resolution can already have made the result temporary. It is
+      // new, so it cannot alias an argument.
+      if (convention == ArgConvention::ByRefResult && operands.resultSlot) {
+        argumentValues.push_back({operands.resultSlot, callExpr});
+        continue;
+      }
       argumentValues.push_back({AnyValue(), callExpr});
       continue;
 
@@ -874,6 +893,19 @@ CallEmitter::emitArgValues(const CallOperands &operands) {
   return std::make_pair(std::move(argumentValues), std::move(isDefaultMask));
 }
 
+/// Return the source reference if this owned register operand comes from a
+/// consuming load, looking through rebinds. Other conventions and values that
+/// arrive in a register without a consuming load (such as constructor results
+/// or forwarded block arguments) return null. Null is not an error: keep the
+/// normal operand checks and skip the additional check of the source origin.
+static Value getOwnedRegisterSource(Value value, ArgConvention convention) {
+  if (isOwnedRegisterArgument(convention))
+    if (auto load =
+            RefImmutOp::stripRebinds(value).getDefiningOp<LoadConsumeOp>())
+      return load.getRef();
+  return {};
+}
+
 /// Given a call to a function with a memory only result and the desired value
 /// destination, decide if it is safe to directly emit into the slot.  Doing so
 /// requires a form of alias analysis to determine whether any input arguments
@@ -946,10 +978,16 @@ bool CallEmitter::isSafeToUseValueDestForDirectResult(
         return false;
     }
 
-    // We also cannot assign to values that must be live-out from the function
-    // on an error return.  This includes (for example) by-ref arguments.
-    if (trackable.endInitState == OriginTrackable::ExitInitState::EndsInit)
-      return false;
+    // A throwing call must not destroy a value that the caller expects to
+    // remain live. A raw-pointer destination marked start_uninit has no
+    // previous value to preserve.
+    if (trackable.endInitState == OriginTrackable::ExitInitState::EndsInit) {
+      auto refFromPtr = underlyingDest.getDefiningOp<RefFromPointerOp>();
+      auto assume = underlyingDest.getDefiningOp<RefAssumeReferentLifetimeOp>();
+      if ((!refFromPtr || !refFromPtr.getStartUninit()) &&
+          (!assume || assume.getMode() != ReferentLifetimeMode::Initialize))
+        return false;
+    }
 
     // If the type is movable, then always use a temporary result.  The reason
     // is that we need to support things like:
@@ -978,57 +1016,38 @@ bool CallEmitter::isSafeToUseValueDestForDirectResult(
       continue;
 
     argTypes.push_back(value.getType());
+    // The register type no longer carries the source storage's origin. Include
+    // it so a direct result slot cannot alias storage consumed by this call.
+    if (Value source = getOwnedRegisterSource(value, convention))
+      argTypes.push_back(source.getType());
   }
 
-  // We're doing field sensitive comparisons below, so we record a destination
-  // "x.y" as a full "x.y" path, to make sure it doesn't conflict with reads of
-  // "x.z".  We do want "x.y.q" and "x" to conflict with "x.y" though.  Keep
-  // track of the fully field sensitive origin, and the containing origins.
-  SmallPtrSet<Attribute, 2> destOrigins, destContainerOrigins;
-
-  // processOriginUnionElts takes apart origin unions for us.
+  // A movable result can use a temporary if the destination might alias an
+  // input, as in `x = f(x)`. A non-movable result must be constructed in
+  // place, so leave conflicting argument accesses to the call diagnostics.
+  SmallVector<OriginPath, 1> destinations;
   auto refOrigin = sugarCast<RefType>(destBuffer.getType()).getOrigin();
-  processOriginUnionElts(getCanonicalAttr(refOrigin), [&](TypedAttr origin) {
-    // AnyOrigin is assumed to be ok since it is used for
-    // Pointer etc.  We don't want to track it.
+  processOriginUnionElts(refOrigin, [&](TypedAttr origin) {
     if (sugarIsa<AnyOriginAttr>(origin))
       return;
-    // We want to track the fully field sensitive origin, and
-    // the containing origins.
-    destOrigins.insert(origin);
-    while (auto fieldAttr = dyn_cast<OriginFieldAttr>(origin)) {
-      origin = fieldAttr.getBase();
-      destContainerOrigins.insert(origin);
-    }
+    destinations.emplace_back(origin);
   });
 
-  // Check to see if any of the the origins they may be accessing are the
-  // origin in question.  If any of them is a possible reference to the
-  // destination slot, then we must fail.
   CachedOriginFinder &finder = emitter.shared.cachedOriginFinder;
   for (TypedAttr origin :
        finder.findOriginsIn(argTypes, calleeSig.getCaptureOrigins())) {
-    // Look through any immcasts.
-    origin = OriginType::stripMutCastAndRebind(origin);
-
-    // If this is accessing any container origins directly, then we have a store
-    // to "x.y" and another use of "x" which can't be allowed.
-    if (destContainerOrigins.contains(origin))
-      return false;
-
-    // Otherwise, check to see if this is descended from the specific
-    // destination, e.g. the dest is "x.y" and this is "x.y.z".
-    while (1) {
-      if (destOrigins.contains(origin))
-        return false;
-      if (auto fieldAttr = dyn_cast<OriginFieldAttr>(origin))
-        origin = fieldAttr.getBase();
-      else
-        break;
+    OriginPath argument(origin);
+    for (const auto &destination : destinations) {
+      if (!argument.mayOverlap(destination, OriginPath::Comparison::Access))
+        continue;
+      // The in-place fallback relies on the call checker seeing the conflict.
+      // It cannot do that for a closure that captures `x` in `x = f()`
+      // (MOCO-3241).
+      return finder.findOriginsIn({}, calleeSig.getCaptureOrigins()).empty() &&
+             !destRValueType.isMovable(callExpr->getLoc(), emitter.shared,
+                                       emitter.declScope);
     }
   }
-
-  // If no problems are found, it is safe!
   return true;
 }
 
@@ -1060,23 +1079,11 @@ Value CallEmitter::emitPreemittedArgumentAsDynamicValue(
 
     if (!refType.isDefaultAddrSpace()) {
       auto *expr = argValAndExpr.expr;
-      // Non-trivially copyable types cannot be copied from a non-default
-      // address space, because copyinit doesn't allow 'ref'.
-      if (!ASTType(refType.getElementType())
-               .isProvablyImplicitlyTriviallyCopyable(
-                   expr->getLoc(), emitter.shared, emitter.declScope)) {
-        emitter.emitError(
-            expr->getLoc(),
-            "non-implicitly trivially copyable value cannot be copied from a "
-            "non-default address space")
-            << expr->getRange();
+      RValue copy =
+          emitter.emitCopyFromNonDefaultAddressSpace({someMValue, expr}, ctx);
+      if (!copy)
         return {};
-      }
-
-      // If this is a trivially copyable value, then we can do a copy by doing a
-      // load.
-      auto srVal = emitter.emitSRValue({someMValue, expr}, ctx);
-      someMValue = emitter.emitMRValue({srVal, expr}, ctx);
+      someMValue = emitter.emitMRValue({copy, expr}, ctx);
       if (!someMValue)
         return {};
     }
@@ -1084,24 +1091,43 @@ Value CallEmitter::emitPreemittedArgumentAsDynamicValue(
   };
 
   switch (convention) {
+  case ArgConvention::Unresolved:
+    llvm_unreachable("unresolved convention in a resolved signature");
+  case ArgConvention::DeinitReg:
   case ArgConvention::OwnedReg:
-  case ArgConvention::PackImmMem:
-  case ArgConvention::PackMut:
-  case ArgConvention::PackOwnedMem:
-    llvm_unreachable("not used by the mojo parser");
+    if (argValAndExpr.ir.isMValue() &&
+        !argValAndExpr.ir.getMValueType().isDefaultAddrSpace()) {
+      RValue copy =
+          emitter.emitCopyFromNonDefaultAddressSpace(argValAndExpr, ctx);
+      if (!copy)
+        return {};
+      argValAndExpr.ir = copy;
+    }
+    return emitter.emitSRValue(argValAndExpr, ctx);
   case ArgConvention::OwnedMem:
   case ArgConvention::DeinitMem:
+  case ArgConvention::PackOwnedMem:
     // Promote PValue's if needed.
     return checkMValueAddrSpace(emitter.emitMRValue(argValAndExpr, ctx));
   case ArgConvention::ImmReg:
-    // If this is already an SValue, then use it.
     if (argValAndExpr.ir.isSValue())
       return argValAndExpr.ir.getSValueRegister();
 
-    // Otherwise, materialize or load the value.
+    // Loading for a borrow does not require the type to be copyable.
+    if (argValAndExpr.ir.isMValue()) {
+      Value source = argValAndExpr.ir.getMValueReference();
+      ASTType sourceType(argValAndExpr.ir.getMValueType().getElementType());
+      if (!sourceType.isTrivial(argValAndExpr.expr->getLoc(), emitter.shared))
+        registerBorrowSources.push_back(source);
+      return RefLoadOp::create(
+          *emitter.builder, argValAndExpr.expr->getLocation(emitter), source);
+    }
+
     return emitter.emitSRValue(argValAndExpr, ctx);
 
-  case ArgConvention::ImmMem: {
+  case ArgConvention::ImmMem:
+  case ArgConvention::PackImmMem:
+  case ArgConvention::PackMut: {
     // Promote PValue's if needed.
     Value result =
         checkMValueAddrSpace(emitter.emitMBValue(argValAndExpr, ctx));
@@ -1123,7 +1149,7 @@ Value CallEmitter::emitPreemittedArgumentAsDynamicValue(
     // If the error type is Never, just emit a temporary and use it
     // unconditionally.
     auto errorType = ASTType(cast<RefType>(declaredArgType).getElementType());
-    if (sugarIsa<NeverType>(errorType)) {
+    if (errorType.isUninhabited(emitter.shared)) {
       auto loc = argValAndExpr.expr->getLocation(emitter);
       auto tmp = emitter.emitVarDecl("__never_error__", errorType, loc,
                                      VarDeclKind::Synthesized);
@@ -1218,8 +1244,10 @@ Value CallEmitter::emitPreemittedArgumentAsDynamicValue(
     } else {
       loadVal = emitter.emitRValue({lv, argValAndExpr.expr}, tmpValueDest);
     }
-    if (!loadVal)
+    if (!loadVal) {
+      tmpValueDest.resetForError(emitter);
       return {};
+    }
 
     // One interesting case to watch for are types like Dict.  These types have
     // both a getter and a setter, but the getter will return a mutable
@@ -1284,10 +1312,6 @@ TypedAttr CallEmitter::emitCallInParamContext(
   if (calleeSig.isThrows()) {
     return emitter.emitErrorForDynamicValueInParameter(
         callExpr, "cannot call raising function");
-  }
-  if (calleeSig.isAsync()) {
-    return emitter.emitErrorForDynamicValueInParameter(
-        callExpr, "cannot call async function");
   }
 
   // Emitting a call in a parameter context. Generate an apply operator.
@@ -1421,85 +1445,56 @@ void CallEmitter::emitDirectCallWarnings(LIT::CallOp call,
   }
 }
 
-// As we emit the arguments, we check to see if there are any exclusivity
-// violations provided by the argument.
+// Check a fully emitted call for exclusivity violations among its arguments.
 namespace {
 struct ExclusivityChecker : public SharedStateUser {
-  ExclusivityChecker(RValue callee, const ExprNode *callExpr, CallSyntax syntax,
+  /// Use the emitted call for effective accesses and the original expressions
+  /// to point diagnostics at the corresponding source arguments.
+  ExclusivityChecker(Operation &call, RValue callee, const ExprNode *callExpr,
+                     CallSyntax syntax,
                      ArrayRef<ASTExprAnd<AnyValue>> argumentValues,
                      IREmitter &emitter)
-      : SharedStateUser(emitter.shared), callee(callee), callExpr(callExpr),
-        syntax(syntax), argumentValues(argumentValues),
-        builder(emitter.builder), declScope(emitter.declScope) {
+      : SharedStateUser(emitter.shared), call(call), callee(callee),
+        callExpr(callExpr), syntax(syntax), argumentValues(argumentValues),
+        declScope(emitter.declScope), calleeType(LIT::getCalleeType(&call)) {}
 
-    // Handle __unsafe_nested_origins_read_only.
-    originsAccessesAreReadOnly = getCalleeType().getIsNestedOriginsReadOnly();
+  void checkCall();
 
-    // Check capture origins first so we know if argument values may overlap.
-    checkCaptureOrigins();
-  }
-
-  /// As each argument is emitted, check against previous arguments for
-  /// exclusivity violations.
-  void checkArgument(Value val, unsigned argIdx, FnTypeGeneratorType signature);
-
-  /// This method takes a look at the origins accessed by the call.  If any of
-  /// them might be to the current caller's stack frame, it returns true. This
-  /// allows us to set the LLVM tailcall marker.
+  /// After checkCall(), can an accessed origin refer to the caller's frame?
   bool mayAccessCallerStack() const;
 
-  /// Return the type of the callee.
-  FnTypeGeneratorType getCalleeType() const {
-    return sugarCast<FnTypeGeneratorType>(callee.getRValueType());
-  }
-
 private:
+  Operation &call;
   RValue callee;
   const ExprNode *callExpr;
   CallSyntax syntax;
   /// These are the arguments that are being emitted.
   ArrayRef<ASTExprAnd<AnyValue>> argumentValues;
-  std::optional<OpBuilder> builder;
   ASTDecl &declScope;
+  FnTypeGeneratorType calleeType;
 
-  /// True if the __unsafe_nested_origins_read_only decorator is
-  /// on the callee. Nested type-embedded origins are treated as read-only.
-  bool originsAccessesAreReadOnly = false;
-  /// True if the call accesses AnyOriginAttr.
+  /// A capture or an untracked origin could refer to the caller's frame.
   bool hasAnyOriginAccess = false;
 
-  /// For each origin that is referenced, we keep track of what argIdx it came
-  /// from, and whether it was potentially mutated.
-  struct OriginInfo {
-    /// The argument that accessed this origin, or the capture set if null.
-    std::optional<unsigned> argIdx;
+  /// Only accesses with the same root can conflict. Keep the argument and
+  /// mutability of each path together for diagnostics.
+  struct Access {
+    OriginPath path;
+    size_t argIdx;
     bool isImmut;
-    /// True if this is the leaf of a nested access (e.g. "a.x.y.z"), false if
-    /// this is the parent origin of a leaf access (e.g. "a.x" from that
-    /// reference).
-    bool isLeaf;
   };
-  SmallDenseMap<TypedAttr, OriginInfo, 8> originAccesses;
+  SmallDenseMap<TypedAttr, SmallVector<Access, 1>, 4> accessesByRoot;
 
-  /// Look at the capture origin set on the callee and register uses of them.
-  /// The capture origins are considered accessed as a single unit, so they
-  /// never conflict with themselves, but they may conflict with argument
-  /// accesses.
-  void checkCaptureOrigins();
+  void checkOriginAccess(Value val, size_t argIdx, TypedAttr origin);
 
-  void checkOriginAccess(Value val, std::optional<unsigned> argIdx,
-                         TypedAttr origin);
-
-  void diagViolation(Value val, unsigned argIdx, TypedAttr origin,
-                     const OriginInfo &previousAccess);
+  void diagViolation(Value val, size_t argIdx, TypedAttr origin,
+                     const Access &previousAccess);
 };
 } // end anonymous namespace
 
-/// This method takes a look at the origins accessed by the call.  If any of
-/// them might be to the current caller's stack frame, it returns true. This
-/// allows us to set the LLVM tailcall marker.
+/// A tail call can discard the caller's frame. Passing a local's field
+/// prevents that just like passing the local itself; both have the same root.
 bool ExclusivityChecker::mayAccessCallerStack() const {
-  // Conservatively handle AnyOriginAttr.
   if (hasAnyOriginAccess)
     return true;
 
@@ -1539,20 +1534,12 @@ bool ExclusivityChecker::mayAccessCallerStack() const {
     return false;
   };
 
-  // At this point all the origins have been collected, just see if any are
-  // local references. When an access to "x.y" happens we'll see both "x" and
-  // "x.y" here.
-  for (const auto &[origin, info] : originAccesses) {
-    assert(!isa<UnboundAttr>(origin)); // should not see any unbound origin
-    // Static origins and subfields are ignorable.  Fields will have their bases
-    // included.
-    if (isa<StaticOriginAttr, OriginFieldAttr, ComptimeOriginAttr,
-            InteriorOriginAttr, OriginSubtreeAttr>(origin))
+  for (const auto &[origin, accesses] : accessesByRoot) {
+    if (isa<StaticOriginAttr, ComptimeOriginAttr>(origin))
       continue;
 
-    // Scan up our decl hierarchy to see if this parameter is defined on a
-    // function or struct.  If so, it can't be local to this function.
-    // This seems unfortunate, there should be a better way to do this.
+    // A signature origin, such as the origin of an incoming `mut` argument,
+    // comes from outside the current frame.
     auto paramDecl = dyn_cast<ParamDeclRefAttr>(origin);
     if (!paramDecl)
       llvm::errs() << origin << "\n";
@@ -1564,228 +1551,77 @@ bool ExclusivityChecker::mayAccessCallerStack() const {
   return false;
 }
 
-void ExclusivityChecker::checkCaptureOrigins() {
-  TypedAttr captureOrigins = getCalleeType().getCaptureOrigins();
-  for (TypedAttr origin : shared.cachedOriginFinder.findOriginsIn(
-           /*types=*/{}, captureOrigins)) {
-    // If we are to treat all these as read-only, then strip the mutability.
-    if (originsAccessesAreReadOnly)
-      origin = OriginMutCastAttr::get(origin, false);
-    checkOriginAccess(Value(), /*argIdx=*/{}, origin);
-  }
+/// A mutable access requires disjoint storage for every specialization allowed
+/// by the enclosing scope.
+void ExclusivityChecker::checkOriginAccess(Value val, size_t argIdx,
+                                           TypedAttr origin) {
+  processOriginUnionElts(origin, [&](TypedAttr member) {
+    OriginPath path(member);
+    if (isa<AnyOriginAttr>(path.getRoot())) {
+      hasAnyOriginAccess = true;
+      return;
+    }
+
+    bool isImmut = OriginType::isMutableKnown(member, false);
+    auto &accesses = accessesByRoot[path.getRoot()];
+    for (const Access &previous : accesses) {
+      if (isImmut && previous.isImmut)
+        continue;
+      TypedAttr disjointIf;
+      if (!path.mayOverlap(previous.path, OriginPath::Comparison::Access,
+                           &disjointIf))
+        continue;
+      // Different expressions need not select different elements. Accept
+      // `mutate(t[i], t[j])` only if a fact such as `where i != j` proves it.
+      if (disjointIf &&
+          isImplicationProven(disjointIf, declScope.getScopeAssumptions()))
+        continue;
+      return diagViolation(val, argIdx, member, previous);
+    }
+    accesses.push_back({std::move(path), argIdx, isImmut});
+  });
 }
 
-/// Given an argument value being passed with a specified convention, check to
-/// see if the following origin (which may be part of the argument convention,
-/// or buried in the type) is a legal access given the other things we've
-/// already seen.
-void ExclusivityChecker::checkOriginAccess(Value val,
-                                           std::optional<unsigned> argIdx,
-                                           TypedAttr rawOrigin) {
+/// Check accesses in the caller's origin space after argument binding. Keep
+/// their roots for the tail-call decision; the callee's formal origins cannot
+/// tell whether the storage is local to this frame.
+void ExclusivityChecker::checkCall() {
+  // FIXME(MOCO-3241): Closures capture too aggressively for exclusivity
+  // diagnostics, but captures can still prevent a tail call.
+  if (calleeType.getFnOriginMetadata().getNestedOriginAccess() !=
+      NestedOriginAccess::ReadNone)
+    hasAnyOriginAccess = !shared.cachedOriginFinder
+                              .findOriginsIn({}, calleeType.getCaptureOrigins())
+                              .empty();
 
-  // Accesses to an origin union is an access to each of the members.
-  if (auto unionAttr = sugarDynCast<OriginUnionAttr>(rawOrigin)) {
-    for (auto elt : unionAttr.getOperands())
-      checkOriginAccess(val, argIdx, elt);
-    return;
-  }
-
-  // FIXME(MOCO-3241): Closures are capturing things too aggressively causing
-  // false exclusivity errors.
-  if (!argIdx) {
-    hasAnyOriginAccess = true;
-    return;
-  }
-
-  // Determine whether the access was immutable.
-  bool isImmut = OriginType::isMutableKnown(rawOrigin, false);
-
-  // Look through immcasts to determine the accessed origin.
-  TypedAttr origin = OriginMutCastAttr::strip(rawOrigin);
-
-  // Accesses to the global origin never conflict.
-  if (sugarIsa<AnyOriginAttr>(origin)) {
-    hasAnyOriginAccess = true;
-    return;
-  }
-
-  assert(!sugarIsa<ParamIndexRefAttr>(origin) &&
-         "unexpected ParamIndexRefAttr reached checkOriginAccess");
-
-  // Process each level of the origin hierarchy, checking to see if we have a
-  // conflict at any level.
-  bool isLeaf = true; // First level is considered a leaf access.
-  while (1) {
-    assert(!isa<OriginUnionAttr>(origin) && !isa<OriginMutCastAttr>(origin) &&
-           "union/mutcast are canonicalized to the outside");
-
-    // Determine whether we've seen this origin before.
-    auto [it, isNew] =
-        originAccesses.insert({origin, {argIdx, isImmut, isLeaf}});
-    if (!isNew) {
-      assert(val && "capture origins cannot self-conflict");
-      // If we've seen this origin before, check to see if either access is
-      // potentially mutating.  Read/read aliasing is fine, but
-      // write/write and read/write are not.
-      if ((!isImmut || !it->second.isImmut) &&
-          // Only diagnose leaf field conflicts. It's fine to mutate "a.x" and
-          // "a.y" independently.
-          (isLeaf || it->second.isLeaf)) {
-        // If not, we have a problem!
-        diagViolation(val, *argIdx, rawOrigin, it->second);
-        return;
-      }
-
-      // Otherwise we have a non-conflicting access.  This can be because we
-      // have a read of a subfield of another read, or because we have a
-      // write/write or read/write of different subfields (e.g. 'a.x' vs 'a.y').
-
-      // Ok, this is a read/read.  If this origin was previously seen
-      // as a non-leaf, upgrade it to a leaf access, so any subsequent subfield
-      // modifications are known to conflict.
-      it->second.isLeaf |= isLeaf;
-
-      // Upgrade the inner access to a write if our access is a write.
-      it->second.isImmut &= isImmut;
-    }
-
-    // Only the first level is considered a leaf access.
-    isLeaf = false;
-
-    // See if this is field access, process the base next.
-    if (auto fieldAttr = dyn_cast<OriginFieldAttr>(origin)) {
-      origin = fieldAttr.getBase();
-      continue;
-    }
-
-    // If this is derived from an interior origin, process the base as an
-    // immutable access.
-    if (auto interior = dyn_cast<InteriorOriginAttr>(origin)) {
-      origin = interior.getBase();
-      // This is going to read the base.
-      isImmut = true;
-      continue;
-    }
-
-    // If this is derived from an subtree origin, process the base as an
-    // immutable access.
-    if (auto subtree = dyn_cast<OriginSubtreeAttr>(origin)) {
-      origin = subtree.getBase();
-      // Don't set isImmut; this could mutate the base if it's a mutable origin.
-      isLeaf = true;
-      continue;
-    }
-
-    // We're done.
-    break;
-  }
-}
-
-/// As each argument is emitted, check against previous arguments for
-/// exclusivity violations. This handles normal scalar arguments as well as
-/// unpacking the elements passed to variadic lists and packs and processing
-/// each independently.
-void ExclusivityChecker::checkArgument(Value argVal, unsigned argIdx,
-                                       FnTypeGeneratorType signature) {
-  ArgConvention convention = signature.getArgConvention(argIdx);
-
-  // If this is a result argument, then we only look at the origin of the
-  // destination that we're storing into, not any nested references that may
-  // be in the result. This returned value is derived from the other arguments
-  // passed to the function, it doesn't conflict with them.
-  if (convention == ArgConvention::ByRefResult ||
-      convention == ArgConvention::ByRefError) {
-    argVal = RebindOp::strip(argVal);
-    checkOriginAccess(argVal, argIdx,
-                      sugarCast<RefType>(argVal.getType()).getOrigin());
-    return;
-  }
-
-  // We get passed the MLIR representation for the dynamic argument, which
-  // includes variadic and pack constructions.  Make sure to handle each
-  // variadic argument separately.
-  auto checkArg = [&](Value argVal) {
-    // We sometimes get rebinds for downcasts of origins or for sugar alignment.
-    // Ignore those so we can see the actual incoming value's origin.
-    argVal = RefImmutOp::stripRebinds(argVal);
-
-    // Return true if this is the origin of the argument itself. An unpacked
-    // `!lit.ref.pack` segment is a register value, not a reference. The
-    // access to its origin has the mutability of the pack.
-    auto isArgOrigin = [&](TypedAttr origin) -> bool {
-      auto refType = dyn_cast<RefType>(argVal.getType());
-      return refType && hasAddress(convention) &&
-             isEqualCanon(refType.getOrigin(), origin);
-    };
-
-    // Find all the of the origins that are buried in the specified type.
-    for (TypedAttr origin :
-         shared.cachedOriginFinder.findOriginsIn(argVal.getType())) {
-      // We may have looked through a rebind and got to a mutable origin. If
-      // we are only reading, force the origin back to immutable so we don't
-      // get confused.
-      bool forceToImmutOrigin = false;
-      if (isArgOrigin(origin) && hasAddress(convention) &&
-          convention != ArgConvention::Mut &&
-          cast<RefType>(signature.getArgument(argIdx)).isMutableKnown(false))
-        forceToImmutOrigin = true;
-
-      // The callee mutates an unpacked pack segment only through a `mut`
-      // pack. This is also true when the pack of the caller is mutable.
-      if (isa<RefPackType>(argVal.getType()) &&
-          convention != ArgConvention::Mut)
-        forceToImmutOrigin = true;
-
-      // Callees marked `@__unsafe_nested_origins_read_only` promise
-      // not to mutate origins of 'ref' arguments or nested arguments, but still
-      // affect 'mut' and result slots.
-      if (originsAccessesAreReadOnly) {
-        if (!isArgOrigin(origin) || convention == ArgConvention::Ref)
-          forceToImmutOrigin = true;
-      }
-
-      if (forceToImmutOrigin)
-        origin = OriginMutCastAttr::get(origin, false);
-      checkOriginAccess(argVal, argIdx, origin);
-    }
-  };
-
-  // Normal arguments.
-  if (!signature.isPack(argIdx) && !signature.isPosVarArg(argIdx)) {
-    checkArg(argVal);
-    return;
-  }
-
-  // Handle VariadicList and VariadicPack.  They are constructed objects dumped
-  // into a VarDecl because they need to be passed to the callee with ownership.
-  convention = signature.getVariadicConvention(argIdx);
-  TypedAttr extraOrigin; // Unused here.
-  for (auto elt :
-       OriginTrackable::decodeIndividualVariadicArguments(argVal, extraOrigin))
-    checkArg(elt);
+  EffectiveCallAccesses effectiveAccesses(call, shared.cachedOriginFinder);
+  // Check a moved-from slot against the other arguments' accesses just as for
+  // an OwnedMem operand. Otherwise a sibling argument could borrow the same
+  // slot without conflicting with the ownership transfer into the register.
+  for (auto [index, argument] : llvm::enumerate(LIT::getCalleeArguments(&call)))
+    if (Value source = getOwnedRegisterSource(
+            argument, calleeType.getArgConvention(index)))
+      checkOriginAccess(source, index,
+                        cast<RefType>(source.getType()).getOrigin());
+  for (const EffectiveCallAccess &access : effectiveAccesses.getAccesses())
+    checkOriginAccess(access.value, access.argumentIndex, access.origin);
 }
 
 /// Emit an error about an access to a conflicting origin after a previous
 /// access was seen.
-void ExclusivityChecker::diagViolation(Value val, unsigned argIdx,
+void ExclusivityChecker::diagViolation(Value val, size_t argIdx,
                                        TypedAttr origin,
-                                       const OriginInfo &previousAccess) {
+                                       const Access &previousAccess) {
   bool isImmut = OriginType::isMutableKnown(origin, false);
   origin = OriginMutCastAttr::strip(origin);
 
-  FnTypeGeneratorType calleeType = getCalleeType();
   MojoInflightDiag diag = emitError(callExpr->getLoc());
   ArgConvention convention = calleeType.getArgConvention(argIdx);
 
   diag << "aliasing values passed ";
   diag << (previousAccess.isImmut ? "immutably" : "mutably");
-  if (std::optional<unsigned> prevIdx = previousAccess.argIdx) {
-    diag << " to " << calleeType.getArgName(*prevIdx) << " argument";
-    diag << argumentValues[*prevIdx].expr->getRange();
-  } else {
-    // TODO: Dig into the closure to get better error messages.
-    diag << " as an implicit closure capture";
-  }
+  diag << " to " << calleeType.getArgName(previousAccess.argIdx) << " argument";
+  diag << argumentValues[previousAccess.argIdx].expr->getRange();
 
   diag << " and ";
   if (convention != ArgConvention::ByRefResult) {
@@ -1859,9 +1695,9 @@ void ExclusivityChecker::diagViolation(Value val, unsigned argIdx,
     return;
   }
 
-  if (hasAddress(convention) &&
-      OriginMutCastAttr::strip(sugarCast<RefType>(val.getType()).getOrigin()) ==
-          origin) {
+  auto refType = sugarDynCast<RefType>(val.getType());
+  if ((hasAddress(convention) || isOwnedRegisterArgument(convention)) &&
+      refType && OriginMutCastAttr::strip(refType.getOrigin()) == origin) {
     diag << "'" << ASTType::getOriginAsString(origin, &shared)
          << "' value is passed through aliasing '" << getUserSyntax(convention)
          << "' argument " << calleeType.getArgName(argIdx)
@@ -1880,17 +1716,11 @@ void ExclusivityChecker::diagViolation(Value val, unsigned argIdx,
   // Diagnostics can be very confusing when generated by synthesized functions
   // like trait stubs.  Generate a note when this happens to make it more
   // obvious what is going on.
-  if (builder && builder->getBlock()) {
-    Block &block = *builder->getBlock();
-    FnOp parentFunc = dyn_cast<FnOp>(block.getParentOp());
-    if (!parentFunc)
-      parentFunc = block.getParentOp()->getParentOfType<FnOp>();
-    if (parentFunc && parentFunc.isSynthetic()) {
-      // sourceName
-      diag.attachNote(parentFunc.getLoc()) << "in synthesized method";
-      if (auto sourceName = parentFunc.getSourceNameAttr())
-        diag << ' ' << sourceName;
-    }
+  if (auto parentFunc = call.getParentOfType<FnOp>();
+      parentFunc && parentFunc.isSynthetic()) {
+    diag.attachNote(parentFunc.getLoc()) << "in synthesized method";
+    if (auto sourceName = parentFunc.getSourceNameAttr())
+      diag << ' ' << sourceName;
   }
 }
 
@@ -2009,7 +1839,7 @@ CValue IREmitter::emitCallUnchecked(RValue callee,
   // custom error message with a nice fixit that pulls a "comptime" around the
   // call.
   auto isPValue = [](ASTExprAnd<AnyValue> arg) { return arg.ir.getIfPValue(); };
-  if (llvm::all_of(argumentValues, isPValue) &&
+  if (!isSpeculativeEmitting && llvm::all_of(argumentValues, isPValue) &&
       !ASTType(calleeSig.getUserResultType()).isNoneType()) {
     for (auto [argIdx, argValAndExpr] : llvm::enumerate(argumentValues)) {
       auto argType = argValAndExpr.ir.getIfPValue().getRValueType();
@@ -2038,11 +1868,6 @@ CValue IREmitter::emitCallUnchecked(RValue callee,
   // Otherwise, materialize PValue and DLValue's as SSA values for emission.
   Location loc = translateLocation(callExpr->getLoc());
 
-  // As we emit the arguments, we check to see if there are any exclusivity
-  // violations provided by the argument.
-  ExclusivityChecker exclusivityChecker(callee, callExpr, callOperands.syntax,
-                                        argumentValues, *this);
-
   SmallVector<Value> callArgs;
   SmallVector<TypedAttr> implicitOrigins;
   ArrayRef<ArgConvention> conventions = calleeSig.getArgConventions();
@@ -2058,15 +1883,6 @@ CValue IREmitter::emitCallUnchecked(RValue callee,
         isa<ImplicitOriginRefAttr>(cast<RefType>(declaredArgType).getOrigin());
 
     if (isResultSlot(convention)) {
-      // Async function signatures have results slots even though they are not
-      // actually provided.
-      // TODO: Why are these in the signature, why do they take implicit
-      // origins for these things?
-      if (calleeSig.isAsync()) {
-        implicitOrigins.push_back(OriginUnionAttr::get(getContext()));
-        continue;
-      }
-
       // 'ref' results and typed errors can have origins derived from implicit
       // origins of earlier arguments.  Make sure to remap the implicit origins
       // into place.  This works because both result slots are at the end of the
@@ -2094,10 +1910,6 @@ CValue IREmitter::emitCallUnchecked(RValue callee,
     // If we need an implicit origin, add it to the list.
     if (needsImplicitOrigin)
       implicitOrigins.push_back(cast<RefType>(arg.getType()).getOrigin());
-
-    // The argument looks good on its own, check to see if it is an exclusivity
-    // violation with a previous argument.
-    exclusivityChecker.checkArgument(arg, argIdx, calleeSig);
 
     // All looks good!
     callArgs.push_back(arg);
@@ -2130,58 +1942,39 @@ CValue IREmitter::emitCallUnchecked(RValue callee,
   assert(expectedCalleeType.getResults().size() == 1 &&
          "All mojo functions return one value");
   Type resultType = expectedCalleeType.getResults()[0];
-  CValue callResult;
-  Operation *callOp = nullptr;
+
+  // Check the canonical arguments attached to the call. LLVM can use a tail
+  // call only if none of them refer to the caller's stack frame.
+  auto checkCall = [&](auto call) {
+    ExclusivityChecker checker(*call, callee, callExpr, callOperands.syntax,
+                               argumentValues, *this);
+    checker.checkCall();
+    if (!checker.mayAccessCallerStack())
+      call.setTailKind(TailKind::Tail);
+  };
+
+  Operation *callOp;
   if (auto target = callee.getIfPValue()) {
-    if (calleeSig.isAsync()) {
-      // If the callee is an async function, emit an async call. Then wrap the
-      // `!co.routine<T>` result in a `Coroutine[T]` object.
-      auto call = AsyncCallOp::create(*builder, loc, target.get(),
-                                      implicitOrigins, callArgs);
-      // Emit the implicit conversion to Coroutine[T]. We emit into the call's
-      // destination to avoid an extra copy/move of the Coroutine object.
-      callResult = materializeAsyncCallAsCoroutine(
-          *this, call, callExpr, calleeSig, callOperands.dest);
-      if (!callResult)
-        return {};
-    } else {
-      auto call = CallOp::create(*builder, loc, resultType, target.get(),
-                                 implicitOrigins, callArgs);
-      callOp = call;
-      callResult = SRValue(call.getResult(0));
-
-      // Set the LLVM "tail" marker if the call may not access the caller's
-      // stack.  This flag doesn't force a tail call, it says the call is
-      // eligible because it doesn't access the current stack frame.
-      if (!exclusivityChecker.mayAccessCallerStack())
-        call.setTailKind(TailKind::Tail);
-
-      // If there are any callee-specific warnings to emit, do so after
-      // successfully emitting the call.
-      callEmitter.emitDirectCallWarnings(call, callOperands);
-    }
+    auto call = CallOp::create(*builder, loc, resultType, target.get(),
+                               implicitOrigins, callArgs);
+    callOp = call;
+    checkCall(call);
+    callEmitter.emitDirectCallWarnings(call, callOperands);
   } else {
-    // TODO(MOCO-788): We need a `lit.async.call_indirect` to model indirect
-    // async calls.
-    if (calleeSig.isAsync()) {
-      emitError(callExpr->getLoc())
-          << "TODO: indirect calls to async functions not yet supported";
-      return {};
-    }
     // If the callee isn't a PValue, it must be a dynamic callee.
     Value calleeVal = emitSRValue({callee, callExpr}, EC_CallCalleeValue);
     assert(calleeVal && "don't have a callee of expected type");
     auto call = CallIndirectOp::create(*builder, loc, resultType, calleeVal,
                                        implicitOrigins, callArgs);
     callOp = call;
-    callResult = SRValue(call.getResult(0));
-
-    if (!exclusivityChecker.mayAccessCallerStack())
-      call.setTailKind(TailKind::Tail);
+    checkCall(call);
   }
 
-  if (callOp)
-    emitCallControlFlow(*callOp, calleeSig.getBodyFnType(), callExpr);
+  CValue callResult = SRValue(callOp->getResult(0));
+  // Both the success and error paths must keep the source alive through
+  // the call.
+  callEmitter.emitRegisterBorrowUses();
+  emitCallControlFlow(*callOp, calleeSig.getBodyFnType(), callExpr);
 
   // If there were any writebacks to handle, emit them before handling raised
   // errors.
@@ -2189,7 +1982,7 @@ CValue IREmitter::emitCallUnchecked(RValue callee,
 
   // If there is a memory result slot, the value we filled in is our MRValue
   // result and we've already handled the ExprDest by emitting into it.
-  if (calleeSig.hasMemoryOnlyResult() && !calleeSig.isAsync()) {
+  if (calleeSig.hasMemoryOnlyResult()) {
     callResult = MRValue(callArgs.back());
   }
 

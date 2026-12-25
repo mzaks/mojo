@@ -55,7 +55,7 @@ def use(b: Bounds) -> Int:
     return b.hi - b.lo
 
 
-def reads(p: Pointer[Bounds, MutUntrackedOrigin]) -> Int
+def reads(p: Pointer[Bounds, MutUnsafeUntrackedOrigin]) -> Int
     requires p._extent() >= 1:
     return p[].lo
 
@@ -64,11 +64,11 @@ def use_nat(n: Nat) -> Int:
     return n.value
 
 
-def address_of(ref b: Bounds) -> Pointer[Bounds, MutUntrackedOrigin]:
+def address_of(ref b: Bounds) -> Pointer[Bounds, MutUnsafeUntrackedOrigin]:
     return (
         Pointer(to=b)
         .unsafe_mut_cast[True]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
 
 
@@ -91,7 +91,7 @@ def ok_two_steps_computed(mut b: Bounds, a: Int):
         b.hi = a + 1
 
 
-def ok_two_steps_pointer(p: Pointer[Bounds, MutUntrackedOrigin])
+def ok_two_steps_pointer(p: Pointer[Bounds, MutUnsafeUntrackedOrigin])
     requires p._extent() >= 1:
     p[].lo = 10
     p[].hi = 20
@@ -163,14 +163,14 @@ def ok_each_iteration(mut b: Bounds, n: Int):
             b.hi = i + 1
 
 
-def ok_pointer_one_arm(p: Pointer[Bounds, MutUntrackedOrigin], c: Bool)
+def ok_pointer_one_arm(p: Pointer[Bounds, MutUnsafeUntrackedOrigin], c: Bool)
     requires p._extent() >= 1:
     if c:
         p[].lo = 10
         p[].hi = 20
 
 
-def ok_pointer_both_arms(p: Pointer[Bounds, MutUntrackedOrigin], c: Bool)
+def ok_pointer_both_arms(p: Pointer[Bounds, MutUnsafeUntrackedOrigin], c: Bool)
     requires p._extent() >= 1:
     p[].lo = 10
     if c:
@@ -211,8 +211,8 @@ def bad_branch_between(mut b: Bounds, c: Bool):
 
 
 def bad_read_between(
-    p: Pointer[Bounds, MutUntrackedOrigin],
-    q: Pointer[Bounds, MutUntrackedOrigin],
+    p: Pointer[Bounds, MutUnsafeUntrackedOrigin],
+    q: Pointer[Bounds, MutUnsafeUntrackedOrigin],
 ) -> Int
     requires p._extent() >= 1 and q._extent() >= 1:
     p[].lo = 10
@@ -221,7 +221,7 @@ def bad_read_between(
     return t
 
 
-def bad_call_reads_between(p: Pointer[Bounds, MutUntrackedOrigin]) -> Int
+def bad_call_reads_between(p: Pointer[Bounds, MutUnsafeUntrackedOrigin]) -> Int
     requires p._extent() >= 1:
     p[].lo = 10
     var t = reads(p)
@@ -264,7 +264,7 @@ def bad_part_used(mut nb: NatBounds) -> Int:
     return t
 
 
-def bad_pointer_left_broken(p: Pointer[Bounds, MutUntrackedOrigin])
+def bad_pointer_left_broken(p: Pointer[Bounds, MutUnsafeUntrackedOrigin])
     requires p._extent() >= 1:
     p[].lo = 10
 
@@ -307,13 +307,15 @@ def bad_used_in_loop(mut b: Bounds, n: Int) -> Int:
     return t
 
 
-def bad_pointer_arm(p: Pointer[Bounds, MutUntrackedOrigin], c: Bool)
+def bad_pointer_arm(p: Pointer[Bounds, MutUnsafeUntrackedOrigin], c: Bool)
     requires p._extent() >= 1:
     if c:
         p[].lo = 10
 
 
-def bad_pointer_one_arm_only(p: Pointer[Bounds, MutUntrackedOrigin], c: Bool)
+def bad_pointer_one_arm_only(
+    p: Pointer[Bounds, MutUnsafeUntrackedOrigin], c: Bool
+)
     requires p._extent() >= 1:
     p[].lo = 10
     if c:
@@ -321,8 +323,8 @@ def bad_pointer_one_arm_only(p: Pointer[Bounds, MutUntrackedOrigin], c: Bool)
 
 
 def bad_pointer_other_in_arm(
-    p: Pointer[Bounds, MutUntrackedOrigin],
-    q: Pointer[Bounds, MutUntrackedOrigin],
+    p: Pointer[Bounds, MutUnsafeUntrackedOrigin],
+    q: Pointer[Bounds, MutUnsafeUntrackedOrigin],
     c: Bool,
 )
     requires p._extent() >= 1 and q._extent() >= 1:

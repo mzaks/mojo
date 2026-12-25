@@ -272,55 +272,6 @@ MULTIMODAL_PROMPT = (
 
 MULTIMODAL_IMAGE = "s3://modular-bazel-artifacts-public/artifacts/model_testdata/multimodal_image.jpg"
 
-PIXTRAL_PROMPT = "<s>[INST]Describe the images.\n[IMG][/INST]"
-PIXTRAL_MESSAGES = [
-    {
-        "role": "user",
-        "content": [
-            {"type": "text", "text": "Describe the images."},
-            {"type": "image"},
-        ],
-    }
-]
-PIXTRAL_IMAGE = "s3://modular-bazel-artifacts-public/artifacts/model_testdata/pixtral_image.jpg"
-
-INTERNVL_INSTRUCT_PROMPT = "<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n<|im_start|>user\n<|image|> Describe the image; where are these people and what are they doing?<|im_end|>\n<|im_start|>assistant\n"
-INTERNVL_INSTRUCT_MESSAGES = [
-    {
-        "role": "system",
-        "content": [
-            {
-                "type": "text",
-                "text": "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.",
-            }
-        ],
-    },
-    {
-        "role": "user",
-        "content": [
-            {"type": "image"},
-            {
-                "type": "text",
-                "text": "Describe the image; where are these people and what are they doing?",
-            },
-        ],
-    },
-]
-INTERNVL_INSTRUCT_IMAGE = "s3://modular-bazel-artifacts-public/artifacts/model_testdata/internvl_instruct_image.jpg"
-
-IDEFICS3_INSTRUCT_PROMPT = "<|begin_of_text|>User:<image>Describe the image:<end_of_utterance>\nAssistant:"
-IDEFICS3_INSTRUCT_MESSAGES = [
-    {
-        "role": "user",
-        "content": [
-            {"type": "image"},
-            {"type": "text", "text": "Describe the image:"},
-        ],
-    }
-]
-IDEFICS3_INSTRUCT_IMAGE = "s3://modular-bazel-artifacts-public/artifacts/model_testdata/idefics3_instruct_image.jpg"
-
-
 DEFAULT_PROMPTS = [LONG_TEXT_PROMPT, *SHORT_TEXT_PROMPTS]
 DEFAULT_TEXT_ONLY = [
     MockTextGenerationRequest.text_only(prompt=prompt)
@@ -332,35 +283,6 @@ DEFAULT_MULTIMODAL = [
         prompt=MULTIMODAL_PROMPT,
         images=[MULTIMODAL_IMAGE],
     )
-]
-
-PIXTRAL_REQUESTS = [
-    MockTextGenerationRequest.with_images(
-        prompt=PIXTRAL_PROMPT,
-        images=[PIXTRAL_IMAGE],
-        messages=PIXTRAL_MESSAGES,
-    )
-]
-
-INTERNVL_INSTRUCT_REQUESTS = [
-    MockTextGenerationRequest.with_images(
-        prompt=INTERNVL_INSTRUCT_PROMPT,
-        images=[INTERNVL_INSTRUCT_IMAGE],
-        messages=INTERNVL_INSTRUCT_MESSAGES,
-    )
-]
-
-IDEFICS3_INSTRUCT_REQUESTS = [
-    MockTextGenerationRequest.with_images(
-        IDEFICS3_INSTRUCT_PROMPT,
-        [MULTIMODAL_IMAGE],
-        messages=IDEFICS3_INSTRUCT_MESSAGES,
-    ),
-    MockTextGenerationRequest.with_images(
-        IDEFICS3_INSTRUCT_PROMPT,
-        [IDEFICS3_INSTRUCT_IMAGE],
-        messages=IDEFICS3_INSTRUCT_MESSAGES,
-    ),
 ]
 
 # Default pixel generation prompts
@@ -375,84 +297,6 @@ DEFAULT_PIXEL_GENERATION_PROMPTS = [
 DEFAULT_PIXEL_GENERATION = [
     MockPixelGenerationRequest.from_prompt(prompt=prompt, seed=42)
     for prompt in DEFAULT_PIXEL_GENERATION_PROMPTS
-]
-
-# The prompt contains Kimi-specific media tokens for the vLLM path, which
-# uses it directly.  The messages are the clean (no special tokens) version
-# that the MAX tokenizer runs through the HuggingFace chat template.
-KIMIK2_5_PROMPT = (
-    "<|im_user|>user<|media_begin|>image<|media_content|>"
-    "<|media_pad|><|media_end|>Describe this image.<|im_end|>"
-    "<|im_assistant|>assistant<|im_middle|></think>"
-)
-KIMIK2_5_MESSAGES = [
-    {
-        "role": "user",
-        "content": [
-            {"type": "image"},
-            {"type": "text", "text": "Describe this image."},
-        ],
-    }
-]
-KIMIK2_5_IMAGE = "s3://modular-bazel-artifacts-public/artifacts/model_testdata/kimik2_5_image.jpg"
-
-KIMIK2_5_REQUESTS = [
-    MockTextGenerationRequest.with_images(
-        prompt=KIMIK2_5_PROMPT,
-        images=[KIMIK2_5_IMAGE],
-        messages=KIMIK2_5_MESSAGES,
-    ),
-]
-
-# Default negative prompt from the official Wan repo (sample_neg_prompt).
-# The model was trained with this as the "empty" negative; omitting it produces
-# over-saturated, jittery, low-detail output.
-WAN_DEFAULT_NEGATIVE_PROMPT = (
-    "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，"
-    "整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，"
-    "画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，"
-    "静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走"
-)
-
-# Single-frame (1 frame, 20 steps) verification requests for Wan2.1 T2V.
-# Prompts follow the WAN guide formula:
-#   Subject + Scene + Motion + Camera + Atmosphere + Styling
-# Motion is the centerpiece — static/still framing fights the model's T2V
-# prior and produces high-variance outputs, inflating error bounds.
-WAN_PIXEL_GENERATION_T2I = [
-    # Slot 0 — fox trotting through autumn forest (natural motion, landscape)
-    MockPixelGenerationRequest.from_prompt(
-        prompt=(
-            "A red fox trots steadily along a leaf-covered path through an"
-            " autumn forest at dawn, its tail swaying gently with each"
-            " stride. Camera tracks smoothly alongside at ground level,"
-            " keeping pace with the fox. Soft amber light filters through"
-            " the canopy, mist rising between the trees. Cinematic nature"
-            " documentary style."
-        ),
-        negative_prompt=WAN_DEFAULT_NEGATIVE_PROMPT,
-        height=720,
-        width=1280,
-        num_inference_steps=20,
-        guidance_scale=5.0,
-        seed=42,
-    ),
-    # Slot 1 — man pausing at flower stall (human motion, portrait)
-    MockPixelGenerationRequest.from_prompt(
-        prompt=(
-            "An elderly man strolls slowly through a quiet Kyoto side street"
-            " at dusk and stops at a small flower stall, reaching out to"
-            " touch a white chrysanthemum. Camera dollies in gently from a"
-            " medium shot to a close-up on his hand. Warm lantern light,"
-            " subtle film grain, contemplative mood."
-        ),
-        negative_prompt=WAN_DEFAULT_NEGATIVE_PROMPT,
-        height=1280,
-        width=720,
-        num_inference_steps=20,
-        guidance_scale=5.0,
-        seed=42,
-    ),
 ]
 
 FLUX2_PIXEL_GENERATION_I2I = [

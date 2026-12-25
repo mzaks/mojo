@@ -22,6 +22,7 @@
 #include "Mojo/MojoParser/DocString.h"
 #include "Mojo/MojoParser/EntryPoint.h"
 #include "Mojo/MojoParser/Lexer.h"
+#include "Mojo/MojoParser/ModuleLoader.h"
 #include "Mojo/MojoParser/SharedState.h"
 #include "Mojo/Support/CompilerProfiling.h"
 #include "Mojo/ToolCommon/CompilationOptions.h"
@@ -90,10 +91,7 @@ const KGEN::CompilationOptions &MojoParserContext::getCompilationOptions() {
 // Driver
 //===----------------------------------------------------------------------===//
 
-/// Return the package name to use for the given Mojo source package directory.
-/// A directory's whole name is the package name: any periods in it belong to
-/// the name itself (importable via an escaped identifier), not an extension.
-static std::string getNameForSourcePackage(const std::filesystem::path &path) {
+std::string M::getNameForSourcePackage(const std::filesystem::path &path) {
   // FIXME: This is kind of a huge hack, but works around the fact that the
   // Mojo standard library was open sourced with a different package name than
   // the directory, and our tools aren't ready to support that yet. Until we can
@@ -154,7 +152,8 @@ static ASTDecl *buildModuleDecl(const std::filesystem::path &filepath,
 
 /// Create an ASTDecl for the given package.
 static ASTDecl *buildPackageDecl(const std::filesystem::path &filepath,
-                                 SharedState &sharedState) {
+                                 SharedState &sharedState,
+                                 ArrayRef<std::string> outputNamespace) {
   // If the file is a binary package, just import it.
   if (Filesystem::isMojoBinaryPackagePath(filepath)) {
     return &sharedState.createBinaryPackage(filepath.string(),
@@ -171,13 +170,25 @@ static ASTDecl *buildPackageDecl(const std::filesystem::path &filepath,
     return buildNestedModuleDecl(filepath, sharedState);
 
   // Otherwise, create a new package.
-  return &sharedState.createPackage(filepath.string(),
-                                    getNameForSourcePackage(filepath));
+  std::string name = getNameForSourcePackage(filepath);
+  PackageASTDecl &package = sharedState.createPackage(filepath.string(), name);
+  if (!outputNamespace.empty()) {
+    SmallVector<StringRef> importPath(outputNamespace.begin(),
+                                      outputNamespace.end());
+    importPath.push_back(name);
+    ModuleLoader &loader = sharedState.getModuleLoader();
+    // A failure to bind is reported, which fails the parse.
+    (void)loader.bindPrecompiledPackage(*loader.lookupState(&package),
+                                        importPath);
+  }
+  return &package;
 }
 
 /// Create an ASTDecl for the given module or package.
-static ASTDecl *buildModuleOrPackageDecl(const std::filesystem::path &path,
-                                         SharedState &sharedState) {
+static ASTDecl *
+buildModuleOrPackageDecl(const std::filesystem::path &path,
+                         SharedState &sharedState,
+                         ArrayRef<std::string> outputNamespace = {}) {
   // Handle the case of a file.
   if (path.extension() == ".mojo") {
     SourceMgr &sourceMgr = sharedState.getSourceMgr();
@@ -188,7 +199,7 @@ static ASTDecl *buildModuleOrPackageDecl(const std::filesystem::path &path,
     return buildModuleDecl(path, sourceMgr.getMemoryBuffer(fileId),
                            sharedState);
   }
-  return buildPackageDecl(path, sharedState);
+  return buildPackageDecl(path, sharedState, outputNamespace);
 }
 
 ASTDecl *MojoParserContext::parseFile(unsigned fileId,
@@ -254,6 +265,63 @@ ASTDecl *MojoParserContext::parseFileForLSP(unsigned fileId) {
   return moduleDecl;
 }
 
+/// Returns true if `decl`'s source span may contain `cursorPtr` (conservative
+/// when source cursor bounds are unavailable).
+static bool declMayContainCursor(const ASTDecl &decl, const char *cursorPtr,
+                                 const char *bufStart, const char *bufEnd) {
+  LexerCursor startCursor = decl.getDeclStartCursor();
+  const char *endPtr = decl.getEndCursorState();
+  if (startCursor.isInvalid() || !endPtr)
+    return true;
+
+  // A cursor's state points past its current token, so a declaration that
+  // runs to the end of the file has an end state one past the EOF token at
+  // `bufEnd`, i.e. `bufEnd + 1`. Treat that as a valid bound.
+  const char *startPtr = startCursor.getToken().getSpelling().data();
+  if (startPtr < bufStart || startPtr > bufEnd || endPtr < bufStart ||
+      endPtr > bufEnd + 1)
+    return true;
+
+  return startPtr <= cursorPtr && cursorPtr <= endPtr;
+}
+
+ASTDecl *MojoParserContext::parseFileForCompletion(unsigned fileId,
+                                                   uint64_t cursorOffset) {
+  CompilerTimeTraceScope traceScope("parseFileForCompletion");
+  llvm::SourceMgr &sourceMgr = getSourceMgr();
+
+  const llvm::MemoryBuffer *sourceBuf = sourceMgr.getMemoryBuffer(fileId);
+  StringRef filepathStr = sourceBuf->getBufferIdentifier();
+  std::filesystem::path filepath(filepathStr.str());
+
+  const char *bufStart = sourceBuf->getBufferStart();
+  const char *bufEnd = sourceBuf->getBufferEnd();
+  const char *cursorPtr =
+      bufStart + std::min<size_t>(cursorOffset, sourceBuf->getBufferSize());
+
+  ASTDecl *moduleDecl = buildModuleDecl(filepath, sourceBuf, impl->sharedState);
+  DeclResolver &resolver = *impl->sharedState.declResolver;
+
+  std::deque<ASTDecl *> worklist({moduleDecl});
+  while (!worklist.empty()) {
+    ASTDecl *declIt = worklist.back();
+    worklist.pop_back();
+
+    (void)resolver.resolveBody(*declIt, declIt->getLoc());
+
+    for (auto &[_, decls] : declIt->getDeclsInScope()) {
+      for (ASTDecl *child : decls) {
+        if (child->getParentDecl() != declIt)
+          continue;
+        if (declMayContainCursor(*child, cursorPtr, bufStart, bufEnd))
+          worklist.push_front(child);
+      }
+    }
+  }
+
+  return moduleDecl;
+}
+
 void M::resolveSignaturesForLSP(DeclResolver &resolver) {
   size_t i = 0;
   while (i != resolver.getParsedDeclList().size()) {
@@ -314,8 +382,10 @@ ASTDecl *MojoParserContext::parsePackage(const std::filesystem::path &path) {
 }
 
 ASTDecl *
-MojoParserContext::parseFileOrPackage(const std::filesystem::path &path) {
-  ASTDecl *moduleDecl = buildModuleOrPackageDecl(path, impl->sharedState);
+MojoParserContext::parseFileOrPackage(const std::filesystem::path &path,
+                                      ArrayRef<std::string> outputNamespace) {
+  ASTDecl *moduleDecl =
+      buildModuleOrPackageDecl(path, impl->sharedState, outputNamespace);
   if (!moduleDecl)
     return nullptr;
   impl->sharedState.declResolver->resolveAllReferencedFrom(*moduleDecl);

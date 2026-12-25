@@ -63,16 +63,13 @@
 #include "mlir/Support/IndentedOstream.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVectorExtras.h"
+#include "llvm/Support/Process.h"
 #include "llvm/Support/SaveAndRestore.h"
 #include <Support/LLVMForwardDecls.h>
 
 using namespace M;
 using namespace M::KGEN;
 using namespace M::KGEN::LIT;
-
-static bool usesClosurePipeline(FnOp fn) {
-  return fn->getParentOfType<FnOp>() && !fn.isOptionalSymbol();
-}
 
 LogicalResult ExprNode::emitDestructuringPValue(PValue value,
                                                 IREmitter &emitter) const {
@@ -466,11 +463,12 @@ static PValue resolveAliasReference(AliasDeclOp decl, StringRef declName,
       // unbound parameters, walk the attribute and check for ParamDeclRefAttrs
       // to parameters that the type leaves unbound.
       TypedAttr aliasValue = decl.getValueAttr();
+      auto ctxGen = StructTypeGenerator::dynCast(ctxType);
       WalkResult findUnboundParams = aliasValue.walk([&](ParamDeclRefAttr attr)
                                                          -> WalkResult {
         if (auto it = paramDeclIndices.find(attr.getName());
-            it != paramDeclIndices.end() &&
-            ctxType.isUnresolvedParam(it->second)) {
+            it != paramDeclIndices.end() && ctxGen &&
+            ctxGen.isUnresolvedParam(it->second)) {
           emitter.shared.emitError(refLoc, "cannot access comptime member '")
               << declName << "' with unbound parameter '"
               << structDecl.getName() << "." << attr.getName().str() << "'";
@@ -794,8 +792,7 @@ static AnyValue emitArgumentArray(IREmitter &emitter, const ExprNode *expr,
   // unbound for the literal's `__literal_size__` to fill in.
   ParamBindings bindings(emitter.declScope, expr);
   bindings.add(expr, PValue(argumentType));
-  bindings.add(expr,
-               UnboundAttr::get(UnresolvedType::get(emitter.getContext())));
+  bindings.addUnprovided(expr);
   ASTType arrayType = specializeStruct(bindings, structDecl->getOp(), decl);
   if (!arrayType)
     return {};
@@ -1103,19 +1100,14 @@ static TraitType getTypeValueTraitBound(Type metaType) {
 /// TODO(MOCO-4110): This selects arms by hand because the parameter evaluator
 /// does not understand the assumptions of the current scope. Evaluating
 /// conditional types through it would unify this with other type refinement.
-static TypedAttr selectCondTypeArm(TypedAttr typeValue,
-                                   ArrayRef<ConstraintAttr> assumptions) {
-  SmallVector<TypedAttr> propositions;
-  for (ConstraintAttr assumption : assumptions)
-    propositions.push_back(assumption.getProposition());
-
+static TypedAttr selectCondTypeArm(TypedAttr typeValue, TypedAttr assumptions) {
   TypedAttr selected;
   TypedAttr current = typeValue;
   while (auto condOp = dyn_cast<ParamOperatorAttr>(getCanonicalAttr(current))) {
     if (condOp.getOpcode() != POC::Cond || condOp.getOperands().size() != 3)
       break;
     ArrayRef<TypedAttr> operands = condOp.getOperands();
-    TriBool decided = isPropositionImplied(operands[0], propositions);
+    TriBool decided = isPropositionImplied(operands[0], assumptions);
     if (decided.isUnknown())
       break;
     selected = decided.isTrue() ? operands[1] : operands[2];
@@ -1124,10 +1116,9 @@ static TypedAttr selectCondTypeArm(TypedAttr typeValue,
   return selected;
 }
 
-Type LIT::maybeRefineCondTypeWithAssumptions(
-    Type type, ArrayRef<ConstraintAttr> assumptions) {
+Type LIT::maybeRefineCondTypeWithAssumptions(Type type, TypedAttr assumptions) {
   auto paramType = sugarDynCast<ParamType>(type);
-  if (!paramType || assumptions.empty())
+  if (!paramType || isTriviallyTrueProposition(assumptions))
     return type;
   if (TypedAttr arm = selectCondTypeArm(paramType.getParam(), assumptions))
     return ASTType(arm);
@@ -1137,14 +1128,10 @@ Type LIT::maybeRefineCondTypeWithAssumptions(
 /// Refine a non-reference ParamType using assumptions in `declScope`.
 static Type maybeRefineParamType(Type varType, ParamType paramType,
                                  ASTDecl &declScope) {
-  {
-    SmallVector<ConstraintAttr> condAssumptions;
-    declScope.getKnownAssumptionsIncludingParents(condAssumptions);
-    Type condRefined =
-        maybeRefineCondTypeWithAssumptions(varType, condAssumptions);
-    if (condRefined != varType)
-      return condRefined;
-  }
+  TypedAttr assumptions = declScope.getScopeAssumptions();
+  Type condRefined = maybeRefineCondTypeWithAssumptions(varType, assumptions);
+  if (condRefined != varType)
+    return condRefined;
 
   // Resolve the underlying ParamDeclRefAttr so assumption lookup matches
   // against the plain type parameter. `extractParamDeclRef` peels UpcastAttr
@@ -1159,9 +1146,7 @@ static Type maybeRefineParamType(Type varType, ParamType paramType,
   ParamDeclRefAttr paramDeclRef = extractParamDeclRef(unwrapped);
   TypedAttr lookupAttr = paramDeclRef ? TypedAttr(paramDeclRef) : paramRef;
 
-  SmallVector<ConstraintAttr> assumptions;
-  declScope.getKnownAssumptionsIncludingParents(assumptions);
-  if (assumptions.empty())
+  if (isTriviallyTrueProposition(assumptions))
     return varType;
 
   TraitType refinedBound = getTraitBoundFromAssumptions(
@@ -1313,6 +1298,82 @@ lookupMembersInDecls(SmallVectorImpl<ASTDecl *> &memberDecls,
   return success();
 }
 
+/// Return the stdlib's `is_trivially_deinitable[type]` as a scalar boolean
+/// proposition, or null without a stdlib. Emits an internal error and returns
+/// null if the stdlib does not declare it as expected.
+static TypedAttr getIsTriviallyDeinitable(ASTType type, SMLoc loc,
+                                          SharedState &shared) {
+  if (!shared.hasBuiltinModule())
+    return {};
+  ModuleASTDecl &traits =
+      shared.importModule({"std", "traits"}, /*currentPackage=*/nullptr, loc);
+  LookupResult lookup =
+      shared.lookupAndResolveDecl("is_trivially_deinitable", loc, traits,
+                                  /*searchParentScopes=*/false);
+  AliasASTDecl *alias = nullptr;
+  if (lookup.isSuccess() && !lookup.getIfSuccess().empty())
+    alias = dyn_cast<AliasASTDecl>(lookup.getIfSuccess().front());
+  TypedAttr predicate = alias ? alias->getOp().getValueAttr() : TypedAttr();
+  auto generator =
+      predicate ? sugarDynCast<GeneratorType>(predicate.getType()) : nullptr;
+  if (!generator || generator.getInputParamTypes().size() != 1) {
+    shared.emitError(loc, "internal error: 'std.traits' must declare "
+                          "'is_trivially_deinitable' as a comptime value with "
+                          "one parameter");
+    return {};
+  }
+
+  // A type parameter is referenced as the parameter itself.
+  TypedAttr typeValue = PValue(type).get();
+  if (auto paramType = sugarDynCast<ParamType>(type.mlirType))
+    typeValue = PValue(paramType.getParam()).get();
+
+  // `T: AnyType` takes the type as a value of its trait type.
+  TypedAttr argument = typeValue;
+  if (auto trait = sugarDynCast<TraitType>(generator.getInputParamTypes()[0]))
+    argument = UpcastAttr::get(trait, typeValue);
+
+  MLIRContext *ctx = predicate.getContext();
+  return LIT::StructExtractAttr::get(
+      BindParamsAttr::get(ctx, predicate, {argument},
+                          &shared.getEvaluationContext()),
+      StringAttr::get(ctx, "_mlir_value"),
+      SIMDAttr::getScalarBool(ctx, true).getType());
+}
+
+/// A variable outside the default address space may be one memory address
+/// shared by many threads. Each thread runs the variable's implicit destructor,
+/// so its type must be trivially deinitable. This is checked like a `where`
+/// clause: in generic code, the enclosing scope must establish it.
+static void checkAddressSpaceVarType(ASTType varType, TypedAttr addrSpace,
+                                     StringRef name, SMLoc loc,
+                                     const ExprNode *expr, ASTDecl &scope,
+                                     IREmitter &emitter) {
+  SharedState &shared = emitter.shared;
+  TypedAttr isTrivial = getIsTriviallyDeinitable(varType, loc, shared);
+  if (!isTrivial)
+    return;
+
+  TypedAttr assumptions = scope.getScopeAssumptions();
+  TypedAttr proposition = getCanonicalAttr(isTrivial);
+  TriBool verdict = isPropositionImplied(proposition, assumptions);
+  if (verdict.isTrue())
+    return;
+
+  auto diag = emitter.emitError(loc, "variable '");
+  diag << name << "' in address space "
+       << ASTType::getAddressSpaceForDisplay(addrSpace)
+       << " must have a trivially deinitable type";
+  if (verdict.isFalse()) {
+    diag << ", not " << varType;
+  } else {
+    std::string typeName;
+    llvm::raw_string_ostream(typeName) << varType;
+    diag << "; add 'where is_trivially_deinitable[" << typeName << "]'";
+  }
+  diag << expr->getRange();
+}
+
 ExprNode::ELVIITResult
 DeclRefNode::emitUnqualLookup(StringRef spelling, const ExprNode *expr,
                               ASTDecl &lookupScope, ExprDest &dest,
@@ -1374,6 +1435,11 @@ DeclRefNode::emitUnqualLookup(StringRef spelling, const ExprNode *expr,
     // `EC_TupleElement`.
     if (dest.getContext() != EC_TupleElement)
       varType = maybeRefineTypeWithAssumptions(varType, emitter.declScope);
+
+    if (TypedAttr addrSpace = dest.getPatternAddressSpace()) {
+      checkAddressSpaceVarType(varType, addrSpace, spelling, loc, expr,
+                               emitter.declScope, emitter);
+    }
 
     // For bind/ref patterns, wrap with placeholder origin (replaced at store
     // time). The ultimate reference will be a !lit.ref<!lit.ref<T>> but we
@@ -1545,6 +1611,16 @@ DeclRefNode::emitUnqualLookup(StringRef spelling, const ExprNode *expr,
     return emitter.emitCResult(result, expr, dest);
   }
 
+  // Detect reference to a IRValue with unresolved type.
+  if (auto cv = decl->getIfIRValue();
+      cv && isa<UnresolvedType>(cv.getRValueType())) {
+    auto diag = emitter.emitError(loc, "reference to value '")
+                << spelling << "' with an unspecified type";
+    diag.attachNote(decl->getLoc())
+        << "specify the type for '" << spelling << "'";
+    return {};
+  }
+
   // Error if this is a direct reference to a parameter declared on an enclosing
   // struct.  It should use Self.param.
   if (auto pvalue = decl->getIfIRValue().getIfPValue()) {
@@ -1594,8 +1670,7 @@ DeclRefNode::emitUnqualLookup(StringRef spelling, const ExprNode *expr,
   }
   if (needsCapture) {
     auto &nearestEscapingDef = *nearestEscapingFnOrNone;
-    FnOp parent = nearestEscapingDef.getOp();
-    if (usesClosurePipeline(parent)) {
+    if (usesClosurePipeline(nearestEscapingDef)) {
       if (!emitter.shared.captureInstanceExistsInScope(*nearestEscapingFnOrNone,
                                                        spelling)) {
         CaptureConvention defaultConvention =
@@ -1606,7 +1681,7 @@ DeclRefNode::emitUnqualLookup(StringRef spelling, const ExprNode *expr,
               emitter.shared, nearestEscapingDef, spelling, expr->getLoc());
           if (!decl)
             return {};
-        } else if (emitter.builder && dest.getContext() != EC_TypeOf) {
+        } else if (emitter.builder && !emitter.isSpeculativeEmitting) {
           // There is no default set nor this capture was registered already.
           // This is an error.
           emitter.shared.emitError(
@@ -1663,9 +1738,10 @@ DeclRefNode::emitUnqualLookup(StringRef spelling, const ExprNode *expr,
   // If this is a reference to a value from an outer function scope, record
   // the capture.
   if (needsCapture) {
-    emitter.shared.addCaptureToScope(
-        *nearestEscapingFnOrNone, declRef,
-        Capture(value, CaptureConvention::kConventionRead, spelling));
+    emitter.shared.addCaptureToScope(*nearestEscapingFnOrNone, declRef,
+                                     Capture(value,
+                                             CaptureConvention::kConventionRead,
+                                             spelling, expr->getLoc()));
   }
 
   return emitter.emitCResult(value, expr, dest);
@@ -1728,9 +1804,10 @@ CValue AttributeRefNode::emitStoredFieldRef(ASTExprAnd<CValue> base,
     return {};
   }
 
-  // If we got a trivial SSA value, extract the field and return as SBValue.
-  if (base.ir.isSValue() &&
-      base.ir.getRValueType().isTrivial(expr->getLoc(), emitter.shared)) {
+  // An SSA borrow can project another borrow without materializing storage.
+  if (base.ir.getIfSBValue() ||
+      (base.ir.isSValue() &&
+       base.ir.getRValueType().isTrivial(expr->getLoc(), emitter.shared))) {
     Value baseVal = base.ir.getSValueRegister();
     // StructExtract expects the value to be of struct type, so strip away any
     // sugar if present.
@@ -1785,10 +1862,11 @@ CValue AttributeRefNode::emitStoredFieldRef(ASTExprAnd<CValue> base,
 
 /// Emit an operand as an expression, handling the _ and other cases. This
 /// typically will return a PValue but can also return a UValue when the operand
-/// is (eg) an overload set or init list expression.
-static AnyValue emitSingleParamExpr(const Operand &operand,
-                                    IREmitter &srcEmitter,
-                                    ExprContext context) {
+/// is (eg) an overload set or init list expression. A `_` operand returns a
+/// null value, which ParamBindings treats as an unbound parameter.
+static FailureOr<AnyValue> emitSingleParamExpr(const Operand &operand,
+                                               IREmitter &srcEmitter,
+                                               ExprContext context) {
   // Evaluate foo() as a param call not dynamic call if in a dynamic context.
   auto emitter = srcEmitter.getParamEmitter(EC_TypeParamValue);
   if (operand.expr->kind == ExprNode::kDiscardLiteral) {
@@ -1796,10 +1874,9 @@ static AnyValue emitSingleParamExpr(const Operand &operand,
       srcEmitter.shared.emitError(operand.expr->getLoc())
           << "'**_' not supported on parameter list, using '...' instead"
           << operand.expr->getRange();
-      return {};
+      return failure();
     }
-    // Handle `_` syntax as an unbound parameter.
-    return UnboundAttr::get(UnresolvedType::get(emitter.getContext()));
+    return AnyValue();
   }
 
   // Handle unpacked variadics in the form of `*x`.
@@ -1810,7 +1887,7 @@ static AnyValue emitSingleParamExpr(const Operand &operand,
       srcEmitter.shared.emitError(operand.expr->getLoc())
           << "'*_' not supported on parameter list, using '...' instead"
           << operand.expr->getRange();
-      return {};
+      return failure();
     }
 
     // Only variadic-typed parameters can be unpacked. Emit the subexpression.
@@ -1818,11 +1895,15 @@ static AnyValue emitSingleParamExpr(const Operand &operand,
     // already had its element type disambiguated.
     PValue value = emitter.emitExprPValue(unpackExpr->subExpr, context);
     if (!value)
-      return {};
-    return UnpackedAttr::get(value, /*kwOnly=*/false, value.getType());
+      return failure();
+    return AnyValue(
+        UnpackedAttr::get(value, /*kwOnly=*/false, value.getType()));
   }
 
-  return emitter.emitExpr(operand.expr, context);
+  AnyValue value = emitter.emitExpr(operand.expr, context);
+  if (!value)
+    return failure();
+  return value;
 }
 
 static LogicalResult parseParameterBindings(
@@ -1835,8 +1916,9 @@ static LogicalResult parseParameterBindings(
 
   bool seenEllipsis = false;
   for (auto op : operands) {
-    auto value = emitSingleParamExpr(op, emitter, EC_TypeParamValue);
-    if (!value)
+    FailureOr<AnyValue> value =
+        emitSingleParamExpr(op, emitter, EC_TypeParamValue);
+    if (failed(value))
       return failure();
 
     if (!op.name && seenEllipsis) {
@@ -1846,11 +1928,11 @@ static LogicalResult parseParameterBindings(
              << "parameter after `...` must be passed by keyword"
              << op.expr->getRange();
     }
-    if (isa_and_nonnull<EllipsisAttr>(value.getIfPValue().get())) {
+    if (isa_and_nonnull<EllipsisAttr>(value->getIfPValue().get())) {
       paramBindings.relaxBindingKindTo(ParamBindings::kWithEllipsis);
       seenEllipsis = true;
     } else {
-      paramBindings.add(op.expr, value, op.name);
+      paramBindings.add(op.expr, *value, op.name);
     }
   }
 
@@ -1884,7 +1966,7 @@ bindToGeneratorValue(PValue callable, GeneratorType sig, const ExprNode *expr,
                      sig.getParamListAttrs(),
                      /*allowImplicitConversions=*/true,
                      /*declIfDirect=*/typeDecl,
-                     /*discardError=*/false,
+                     /*discardError=*/false, emitter.shared.noAssumptions,
                      /*deferredTypingContext=*/emitter.deferredTypingContext);
   VerifiedParamBindings newBindings = inference.inferForStruct();
   if (!newBindings)
@@ -2140,6 +2222,19 @@ AnyValue emitGetterSetterAccess(const ExprNode *node, ASTExprAnd<CValue> base,
                    "for the new value"
                 << node->getRange();
     return {};
+  }
+
+  // A read-modify-write can pass the same operand to both accessors, and it is
+  // possible the getter would spill SRValues to memory to pass through generic
+  // args that need a borrowed memory argument.  To handle this, pre-opill owned
+  // register operands once so neither call has to move them into its own borrow
+  // slot.
+  for (auto &operand : operands.values) {
+    if (!operand.ir.getIfSRValue())
+      continue;
+    operand.ir = emitter.emitMRValue(operand, EC_Subscript);
+    if (!operand.ir)
+      return {};
   }
 
   // Otherwise, this expression may be used as an LValue so form it.
@@ -2538,7 +2633,6 @@ auto AttributeRefNode::emitLCVIR(ExprDest &dest, IREmitter &emitter,
 
     // Two possible cases: 1) a fully-bound struct type, 2) a generator
     if (auto st = sugarDynCast<StructMetaType>(baseRVMetaType)) {
-      assert(!llvm::any_of(st.getParamValues(), llvm::IsaPred<UnboundAttr>));
       for (auto [name, value] :
            llvm::zip(structDecl->getOp().getParams(), st.getParamValues())) {
         if (name.getName() == paramRef.getName())
@@ -2975,6 +3069,17 @@ static AnyValue emitMLIROperatorCall(const CallNode &call,
   return emitter.emitConstructorCall(tupleType, std::move(operands));
 }
 
+ExprNode::ELVIITResult
+CallNode::emitLValueIfImplicitlyTyped(IREmitter &emitter, PatternDeclKind kind,
+                                      bool /*hasInferrableRHS*/) const {
+  if (kind != PatternDeclKind::kNone)
+    return this;
+
+  if (auto lvalue = emitter.emitExprLValue(this, EC_Assignment))
+    return AnyValue(lvalue);
+  return {};
+}
+
 AnyValue CallNode::emitIR(ExprDest &dest, IREmitter &emitter) const {
   // In a postcondition, `old(e)` is the value of `e` on entry.
   if (emitter.oldCalls)
@@ -3070,8 +3175,20 @@ AnyValue CallNode::emitIR(ExprDest &dest, IREmitter &emitter) const {
     return overloads->emitCall(std::move(operandsList), emitter);
   }
 
-  // Otherwise, we must have a concrete RValue, emit an indirect call.
-  if (auto crVal = calleeVal.getIfCValue()) {
+  // Concretize a lambda before emitting an indirect call.
+  auto crVal = calleeVal.getIfCValue();
+  if (calleeVal.getIfLambda()) {
+    crVal = emitter.emitCValue({calleeVal, callee},
+                               ExprContext::EC_CallCalleeValue);
+    // The lambda already reported why it could not be resolved.
+    if (!crVal) {
+      operandsList.dest.resetForError(emitter);
+      return {};
+    }
+  }
+
+  // At this point, we must have a concrete RValue, emit an indirect call.
+  if (crVal) {
     operandsList.syntax = CallSyntax::kIndirectCall;
     return emitter.emitIndirectCall(crVal, std::move(operandsList));
   }
@@ -3519,8 +3636,6 @@ auto SubscriptNode::emitLCVIR(ExprDest &dest, IREmitter &emitter,
     // A struct type has all of its parameters bound. A struct with parameters
     // left to bind is a generator instead.
     if (baseValue.getIfTypeValue() && sugarIsa<StructMetaType>(baseType)) {
-      assert(llvm::none_of(baseType.getParamBindings(),
-                           llvm::IsaPred<UnboundAttr>));
       // Print the struct type itself rather than an alias it is spelled with,
       // but keep the spelling of its parameter values.
       emitter.emitError(lsquareLoc)
@@ -3625,12 +3740,74 @@ AnyValue ParenNode::emitIR(ExprDest &dest, IREmitter &emitter) const {
   return emitter.emitExpr(subExpr, dest);
 }
 
+/// Infer the element context from positional variadic constructor arguments,
+/// ignoring nonvariadic overloads. If their types disagree, leave the elements
+/// to ordinary inference.
+static ASTType getListLiteralElementType(ASTType contextualType,
+                                         const ExprNode *expr,
+                                         IREmitter &emitter) {
+  // Look up all the initializers to find the one with a __list_literal__
+  // argument.
+  auto constructors =
+      OverloadSet::lookup(emitter.declScope, contextualType, "__init__", expr,
+                          CallSyntax::kTypeCall);
+  if (constructors.isErroneous())
+    return {};
+
+  ASTType elementType;
+  for (auto *candidate : constructors.fnDecls) {
+    ASTType candidateContext = constructors.getContextualType(candidate);
+    auto signature = candidate->getDeclFullSignature(candidateContext);
+    // List literals are specifically marked with a __list_literal__ argument.
+    if (!llvm::any_of(signature.getArgListAttrs().getPogs(),
+                      [](PogMetadataAttr arg) {
+                        return arg.getName() == "__list_literal__";
+                      }))
+      continue;
+    // We only infer from variadics.
+    std::optional<size_t> variadicIndex = signature.findPosVarArgIndex();
+    if (!variadicIndex)
+      continue;
+
+    size_t index = *variadicIndex;
+    ASTType listType = RefType::stripRefConvention(
+        signature.getArgument(index), signature.getArgConvention(index));
+    Type candidateType = listType.getVariadicListInfo().elementType;
+    // A concrete List[Int] still has T in its constructor signature, so
+    // substitute the destination's bindings to recover Int. For a type
+    // generator, getDeclFullSignature already uses the generator's parameter
+    // space, which must not be rebound with the struct's parameters.
+    if (!StructTypeGenerator::dynCast(candidateContext)) {
+      SmallVector<TypedAttr> bindings(candidateContext.getParamBindings());
+      if (bindings.size() > signature.getInputParamTypes().size())
+        return {};
+      // Leave the constructor's own parameters unbound.
+      bindings.resize(signature.getInputParamTypes().size());
+      candidateType =
+          ParameterEvaluator(bindings).getReboundType(candidateType);
+    }
+    // Unbound constructor parameters (e.g. when we have List[_] as a contextual
+    // type) are not valid in the caller's context.
+    if (!candidateType || EscapingReferenceFinder::check(candidateType))
+      return {};
+    // If we have multiple overloads that take __list_literal__, make sure all
+    // the inferred types agree.
+    if (elementType && !elementType.isEqualCanon(candidateType))
+      return {};
+    elementType = candidateType;
+  }
+  return elementType;
+}
+
+/// Emit the elements with an optional contextual type, deferring collection
+/// construction until the destination type is known.
 static AnyValue emitListLiteral(const ExprNode *expr,
                                 ArrayRef<ExprNode *> elements,
-                                IREmitter &emitter) {
+                                IREmitter &emitter, ASTType elementType = {}) {
   CallOperands operands(CallSyntax::kTypeCall, expr, EC_CollectionLiteral);
   for (ExprNode *expr : elements) {
-    auto value = emitter.emitExpr(expr, EC_CollectionLiteral);
+    ExprDest elementDest = ExprDest(elementType, EC_CollectionLiteral);
+    auto value = emitter.emitExpr(expr, elementDest);
     if (!value)
       return {};
     operands.add({value, expr});
@@ -3669,7 +3846,12 @@ ExprNode::ELVIITResult ListLiteralNode::emitLCVIR(ExprDest &dest,
   }
 
   // Normal RHS emission: `[a, b, c]` as a list literal initializer.
-  return emitter.emitResult(emitListLiteral(this, exprs, emitter), this, dest);
+  ASTType elementType;
+  if (!exprs.empty())
+    if (ASTType contextualType = dest.getExpectedTypeIfSpecified())
+      elementType = getListLiteralElementType(contextualType, this, emitter);
+  return emitter.emitResult(emitListLiteral(this, exprs, emitter, elementType),
+                            this, dest);
 }
 
 LogicalResult
@@ -3924,18 +4106,8 @@ AnyValue BinOpNode::emitAssign(ExprDest &dest, IREmitter &emitter) const {
   //    y = []                  # infer type of [] from type of y.
   //    y : List[_] = [1, 2, 3] # infer type of List.T from type of [1, 2, 3].
   //
-  // This is handled by speculatively emitting the LHS to see if it has a
-  // context-free known LValue, and resolve the RHS to it if so.
-  //
-  // Note: Python always emits the RHS before the LHS, as seen in things like:
-  //
-  //     def test1(): print("test1"); return 0
-  //     def test2(): print("test2"); return 1
-  //     a[test1()] = test2()
-  //   ==> test2; test1
-  //
-
-  // Check out the LHS speculatively.
+  // Emit independently typed targets before the RHS so they can provide its
+  // contextual type. Leave targets that need the RHS type unresolved.
   ELVIITResult lhsResult = lhs->emitLValueIfImplicitlyTyped(
       emitter, PatternDeclKind::kNone, /*hasInferrableRHS=*/true);
   if (lhsResult.isFailure())
@@ -4317,11 +4489,13 @@ AnyValue BinOpNode::emitAndOr(ExprDest &dest, IREmitter &emitter) const {
     if (kind == kBoolOr && !isZero) {
       emitter.emitWarning(this->getLoc())
           << "unreachable code on right side of 'True or ...'";
-      markRegionUnreachable(&ifOp.getElseRegion(), ifOp.getLoc());
+      markRegionUnreachable(&ifOp.getElseRegion(), ifOp.getLoc(),
+                            emitter.getRaiseContext());
     } else if (kind == kBoolAnd && isZero) {
       emitter.emitWarning(this->getLoc())
           << "unreachable code on right side of 'False and ...'";
-      markRegionUnreachable(&ifOp.getThenRegion(), ifOp.getLoc());
+      markRegionUnreachable(&ifOp.getThenRegion(), ifOp.getLoc(),
+                            emitter.getRaiseContext());
     } else {
       // This has no dead code, but let's still warn about a constant branch
       // condition.
@@ -4441,12 +4615,14 @@ AnyValue UnaryOpNode::emitTransfer(AnyValue argValue, ExprDest &dest,
 
   // Origin checking needs to understand this value or field.
   Value trackableValue;
-  if (value)
-    trackableValue = OriginTrackable::findUnderlyingValueFromField(value);
-  if (!trackableValue) {
-    emitter.emitError(loc,
-                      "expression does not designate a value with an origin");
-    return {};
+  if (!emitter.isSpeculativeEmitting) {
+    if (value)
+      trackableValue = OriginTrackable::findUnderlyingValueFromField(value);
+    if (!trackableValue) {
+      emitter.emitError(loc,
+                        "expression does not designate a value with an origin");
+      return {};
+    }
   }
 
   // If the memory type isn't mutable, then we can't transfer out of it.
@@ -4511,7 +4687,7 @@ UnaryOpNode::emitLValueIfImplicitlyTyped(IREmitter &emitter,
 /// Evaluate the operand of an `@__address_space` decorator to the address
 /// space index it names. Returns null after diagnosing if it doesn't name one.
 static TypedAttr emitVarAddressSpace(const ExprNode *expr, IREmitter &emitter) {
-  // The contextual type is what lets the operand be written as `.SHARED`.
+  // The contextual type is what lets the operand be written as `.shared`.
   ASTType addrSpaceType = emitter.shared.lookupBuiltinType(
       "AddressSpace", emitter.declScope, expr->getLoc());
   if (addrSpaceType.isTypeCheckErrorType())
@@ -4551,7 +4727,6 @@ AnyValue UnaryOpNode::emitIR(ExprDest &dest, IREmitter &emitter) const {
         dest.getPatternDeclKind() != PatternDeclKind::kBind) {
       emitter.emitWarning(getLoc()) << "nested 'var' or 'ref' patterns are "
                                        "redundant, remove the outer pattern";
-      return {};
     }
 
     dest.setPatternDeclKind(kind == kVarPat ? PatternDeclKind::kVar
@@ -4953,7 +5128,47 @@ AnyValue ChainedCmpOpNode::emitIR(ExprDest &dest, IREmitter &emitter) const {
 }
 
 AnyValue LambdaNode::emitIR(ExprDest &dest, IREmitter &emitter) const {
-  return emitter.getDeclResolver().resolveAnonymousClosure(this, emitter, dest);
+  // Type-check the signature in its own scope. The closure's param and arg
+  // decls are rebuilt from the result when the closure is resolved.
+  auto &signatureDecl = emitter.getDeclResolver().createFunctionTypeDecl(
+      getLoc(), emitter.declScope);
+  signatureDecl.setExplicitParamScope();
+
+  ParsedParamList parsedParamList;
+  parsedParamList.params = llvm::to_vector(parsedParams);
+  std::optional<TypeCheckedParamList> paramListOrError =
+      TypeCheckedParamList::create(parsedParamList, signatureDecl,
+                                   /*partial=*/true);
+  if (!paramListOrError)
+    return {};
+  TypeCheckedParamList &paramList = *paramListOrError;
+
+  ParsedArgumentList argList;
+  argList.parsedArgs = llvm::to_vector(parsedArgs);
+  argList.resultArg = resultArg;
+  argList.effects = effects;
+  argList.thrownTypeExpr = const_cast<ExprNode *>(thrownTypeExpr);
+  argList.abiExpr = const_cast<ExprNode *>(abiExpr);
+  argList.isParsingClosure = true;
+
+  TypeCheckedFnSignature tcSignature(paramList, argList, /*originExpr=*/nullptr,
+                                     /*fnDecl=*/nullptr, StringAttr(),
+                                     /*partial=*/true);
+
+  auto lambda = LambdaUValue::create(
+      emitter, getLoc(), tcSignature, parsedParams, parsedArgs, &resultArg,
+      body, captures, hasExplicitCaptureList, captureAllByConvention);
+  if (!lambda)
+    return {};
+
+  if (FnTypeGeneratorType ctxSig = lambda.getTentativeSignature();
+      ctxSig &&
+      !isa<UnresolvedType>(lambda.getPartialSignature().getUserResultType())) {
+    // Already a fully typed lambda, emit against the fully specified type.
+    return emitter.emitResult(lambda.emitAsCValue(emitter, ctxSig, false),
+                              lambda.getBodyExpr(), dest);
+  }
+  return emitter.emitResult(lambda, this, dest);
 }
 
 AnyValue FunctionTypeNode::emitIR(ExprDest &dest, IREmitter &emitter) const {
@@ -4979,8 +5194,12 @@ AnyValue FunctionTypeNode::emitIR(ExprDest &dest, IREmitter &emitter) const {
   argList.resultArg = resultArg;
   argList.effects = effects;
   argList.isThin = isThin;
+  argList.nestedOriginAccess = nestedOriginAccess;
+  argList.refinedAccesses = llvm::to_vector(refinedAccesses);
   argList.isParsingClosure = !isThin;
+  argList.closureConvention = closureConvention;
   argList.thrownTypeExpr = const_cast<ExprNode *>(thrownTypeExpr);
+  argList.abiExpr = const_cast<ExprNode *>(abiExpr);
 
   TypeCheckedFnSignature tcSignature(paramList, argList, originExpr,
                                      /*fnDecl=*/nullptr, StringAttr());
@@ -5008,8 +5227,10 @@ AnyValue FunctionTypeNode::emitIR(ExprDest &dest, IREmitter &emitter) const {
       tcSignature.implicitOriginDecls);
 
   if (argList.isClosureTrait()) {
+    ArgConvention convention =
+        argList.closureConvention.value_or(ArgConvention::Mut);
     TraitType traitType = emitter.shared.declResolver->getCanonicalTrait(
-        emitter.bindParamsToClosureTraitFromSig(signature));
+        emitter.bindParamsToClosureTraitFromSig(signature, convention));
     return emitter.emitResult(ASTType(traitType), this, dest);
   }
   return emitter.emitResult(ASTType(signature), this, dest);
@@ -5114,6 +5335,56 @@ AnyValue MagicFunctionNode::emitIR(ExprDest &dest, IREmitter &emitter) const {
     return emitStructFieldRef(dest, emitter);
   }
 
+  // __unsafe_assume_referent_lifetime[mode](ref) tracks the same storage under
+  // a fresh origin. The caller guarantees its initial state.
+  if (kind == kAssumeReferentLifetime) {
+    if (subExprs.size() != 2) {
+      emitter.emitError(
+          getLoc(),
+          "expected one reference argument after referent lifetime mode");
+      return {};
+    }
+    if (!emitter.builder)
+      return emitter.emitErrorForDynamicValueInParameter(this);
+
+    const ExprNode *modeExpr = subExprs.front();
+    PValue modeValue = emitter.emitExprPValue(modeExpr, EC_MLIRMagic);
+    if (!modeValue)
+      return {};
+    // __mlir_attr wraps untyped attributes so they can be compile-time values.
+    ReferentLifetimeModeAttr mode;
+    if (auto wrappedMode = sugarDynCast<DeferredAttr>(modeValue.get()))
+      mode = sugarDynCast<ReferentLifetimeModeAttr>(wrappedMode.getAttr());
+    if (!mode) {
+      emitter.emitError(modeExpr->getLoc(),
+                        "expected a '#lit.referent_lifetime_mode' attribute");
+      return {};
+    }
+    // Get the operand as a !lit.ref dynamic value.
+    Value source = emitter.emitExprSRValue(subExprs.back(), dest.getContext());
+    if (!source || sugarIsa<TypeCheckErrorType>(source.getType()))
+      return {};
+    auto refType = sugarDynCast<RefType>(source.getType());
+    if (!refType || !refType.isMutableKnown(true)) {
+      emitter.emitError(subExprs.back()->getLoc())
+          << "operand must be a mutable '!lit.ref', not " << refType;
+      return {};
+    }
+    // Strip sugar if needed.
+    source = emitter.emitRebindOpIfNeeded(source, refType,
+                                          subExprs.back()->getLoc());
+    auto ref = RefAssumeReferentLifetimeOp::create(
+        *emitter.builder, getLocation(emitter), source,
+        emitter.getDeclScope().mangleParamName("referent"),
+        StringAttr::get(emitter.getContext(), "(reference value)"),
+        mode.getValue());
+    // Taking ownership exposes a live value that can be moved or destroyed.
+    // Both initialization modes instead expose an empty assignment destination.
+    if (mode.getValue() == ReferentLifetimeMode::TakeOwnership)
+      return emitter.emitResult(MRValue(ref), this, dest);
+    return emitter.emitResult(MLValue(ref), this, dest);
+  }
+
   // All other magic function types take exactly one argument.
   if (!checkArgCount(1))
     return {};
@@ -5178,14 +5449,17 @@ AnyValue MagicFunctionNode::emitIR(ExprDest &dest, IREmitter &emitter) const {
     return {};
   }
 
-  // TODO(references): if we keep these functions, they should take a origin.
-  auto immortal = emitter.builder->getAttr<AnyOriginAttr>(/*isMut=*/true);
+  // These special functions both mint a new origin.  Note that this origin
+  // lives at the same address as the input, so is wildly dangerous to use.
+  // See Mojo/proposals/stdlib-insider-docs.md for more information on how to
+  // use these safely.
+  auto originName = emitter.getDeclScope().mangleParamName("pointee");
   bool startsUninit = kind == ExprNode::kGetAddressAsUninitLValue;
   bool endsUninit = kind == ExprNode::kGetAddressAsOwned;
   StringAttr desc = StringAttr::get(emitter.getContext(), "(reference value)");
   exprVal =
       RefFromPointerOp::create(*emitter.builder, getLocation(emitter), exprVal,
-                               immortal, desc, startsUninit, endsUninit);
+                               originName, desc, startsUninit, endsUninit);
 
   /// __get_address_as_owned_value(ptr) # returns RValue
   if (kind == ExprNode::kGetAddressAsOwned)
@@ -5579,10 +5853,9 @@ AnyValue MagicFunctionNode::emitStructFieldRef(ExprDest &dest,
   return emitter.emitCResult(result, this, dest);
 }
 
-// Split an rvalue tuple into independently owned element references before
-// disarming the aggregate. For `var (a, b) = get_tuple()`, this preserves the
-// children for the bindings while preventing the aggregate destructor from
-// destroying them a second time.
+// Move an rvalue tuple's elements into independent RValues before disarming
+// the aggregate. For `var (a, b) = get_tuple()`, this preserves the children
+// for the bindings without tying them to the aggregate's physical storage.
 LogicalResult
 TupleNode::getConsumedElements(CValue tuple, const ExprNode *expr,
                                IREmitter &emitter,
@@ -5600,38 +5873,40 @@ TupleNode::getConsumedElements(CValue tuple, const ExprNode *expr,
   Location loc = expr->getLocation(emitter);
   elements.clear();
   elements.reserve(tupleElements.getValues().size());
+
+  // Reach the tuple's inline KGEN storage once, before any element becomes
+  // uninitialized. Calling `__getitem_param__` for each element would model a
+  // read of the whole tuple between element consumes.
+  SyntheticNode tupleNode(expr->getLoc(), tuple);
+  AttributeRefNode storageRef(&tupleNode, expr->getLoc(), "_mlir_value");
+  CValue storage = emitter.emitExprCValue(&storageRef, EC_AttributeRefBase);
+  if (!storage)
+    return failure();
+  auto tupleRefType = cast<RefType>(tupleRef.getType());
   for (size_t index = 0, e = tupleElements.getValues().size(); index < e;
        ++index) {
-    CValue intIndex = emitter.emitInt(index, expr->getLoc(), EC_CallParamValue);
-    if (!intIndex)
-      return failure();
+    auto indexAttr =
+        IntegerAttr::get(IndexType::get(emitter.getContext()), index);
+    TypedAttr elementOrigin =
+        OriginElementAttr::get(tupleRefType.getOrigin(), indexAttr);
+    Type elementType = ASTType(tupleElements.getValues()[index]).mlirType;
+    auto ownedSourceType = RefType::get(elementType, elementOrigin,
+                                        tupleRefType.getAddressSpace());
+    Value ownedSource =
+        RefStructGEROp::create(*emitter.builder, loc, ownedSourceType,
+                               indexAttr, storage.getMValueReference());
 
-    SyntheticNode baseNode(expr->getLoc(), tuple);
-    SyntheticNode indexNode(expr->getLoc(), intIndex);
-    Operand indexOperand(&indexNode, expr->getLoc(),
-                         ArgUnpackStyle::kPositional);
-    SubscriptNode subscript(&baseNode, expr->getLoc(), indexOperand,
-                            expr->getLoc());
-    CValue child = emitter.emitExprCValue(&subscript, EC_TupleElement);
-    Value childRef = child.getMValueReference();
-    if (!childRef)
+    // Its element-sensitive origin lets the lifetime checker consume just
+    // this element while sibling elements remain live.
+    RValue owned = emitter.emitIndependentRValue({MRValue(ownedSource), expr},
+                                                 EC_TupleElement);
+    if (!owned)
       return failure();
-
-    // The subscript is a borrow derived from the aggregate. Round-trip it
-    // through a pointer to create an independently owned reference to the same
-    // storage: this steals responsibility for destroying the element without
-    // moving or copying its bytes.
-    Value pointer = RefToPointerOp::create(*emitter.builder, loc, childRef);
-    auto origin = cast<RefType>(tupleRef.getType()).getOrigin();
-    Value owned = RefFromPointerOp::create(
-        *emitter.builder, loc, pointer, origin,
-        StringAttr::get(emitter.getContext(), "(tuple element)"),
-        /*startsUninit=*/false, /*endsUninit=*/true);
-    elements.push_back(MRValue(owned));
+    elements.push_back(owned);
   }
 
-  // Each element now owns its storage. Disable the aggregate owner so its
-  // destructor cannot destroy the stolen elements a second time.
+  // Each element has been moved out through its projected origin. Disarm the
+  // aggregate itself while preserving the elements' consumed state.
   OwnershipMarkDestroyedOp::create(*emitter.builder, loc, tupleRef);
   return success();
 }

@@ -20,7 +20,7 @@ from std.reflection import SourceLocation
 from std.sys.info import is_gpu
 from std.reflection import call_location
 
-comptime _AssertMode[
+comptime _assert_mode[
     cpu_default: Bool
 ] = "safe" if cpu_default and not is_gpu() else "none"
 
@@ -62,25 +62,36 @@ def check_bounds[
     # Record the condition for static verification (e.g. the
     # `bounds-check-report` pass), independent of the assert mode. The location
     # is the caller of `__getitem__`: one inline level above this function.
-    var line, col, file_name = __mlir_op.`kgen.source_loc`[
+    var line, col, file_name, _ = __mlir_op.`kgen.source_loc`[
         inlineCount=Int(1).__mlir_index__(),
         _type=Tuple[
             __mlir_type.index,
             __mlir_type.index,
-            __mlir_type.`!kgen.string`,
+            __mlir_type.`!kgen.pointer<scalar<si8>>`,
+            __mlir_type.index,
         ],
     ]()
     __mlir_op.`kgen.obligation`[kind=_get_kgen_string["bounds"](), _type=None](
         (UInt(idx) < UInt(length))._mlir_value, line, col, file_name
     )
-    debug_assert[assert_mode=_AssertMode[cpu_default]](
-        UInt(idx) < UInt(length),
-        "index ",
-        idx,
-        " is out of bounds, valid range is 0 to ",
-        length - 1,
-        location=location.or_else(call_location[inline_count=2]()),
-    )
+    comptime mode = _assert_mode[cpu_default]
+    # A disabled check must leave no operations behind. The automatic inliner
+    # counts them before they are removed, so they can stop the caller of an
+    # `@inline(.always)` accessor from being inlined. `cpu_only` is False to
+    # match `debug_assert`, which keeps GPU checks under `-D ASSERT=all`.
+    comptime if _assert_enabled[mode, False]():
+        # The comptime interpreter builds the failure arguments eagerly, so
+        # avoid them when the index is in range.
+        if UInt(idx) < UInt(length):
+            return
+        debug_assert[assert_mode=mode](
+            False,
+            "index ",
+            idx,
+            " is out of bounds, valid range is 0 to ",
+            length - 1,
+            location=location.or_else(call_location[inline_count=2]()),
+        )
 
 
 @inline(.always)
@@ -114,7 +125,7 @@ def check_slice_bounds[
     Returns:
         The slice's resolved `(start, end)`.
     """
-    comptime mode = _AssertMode[cpu_default]
+    comptime mode = _assert_mode[cpu_default]
     var start = slice.start.or_else(0)
     var end = slice.end.or_else(len)
 
@@ -163,12 +174,13 @@ def check_slice_bounds[
 
     # Record the condition for static verification, independent of the assert
     # mode, at the caller of the slicing `__getitem__`.
-    var line, col, file_name = __mlir_op.`kgen.source_loc`[
+    var line, col, file_name, _ = __mlir_op.`kgen.source_loc`[
         inlineCount=Int(1).__mlir_index__(),
         _type=Tuple[
             __mlir_type.index,
             __mlir_type.index,
-            __mlir_type.`!kgen.string`,
+            __mlir_type.`!kgen.pointer<scalar<si8>>`,
+            __mlir_type.index,
         ],
     ]()
     __mlir_op.`kgen.obligation`[kind=_get_kgen_string["bounds"](), _type=None](

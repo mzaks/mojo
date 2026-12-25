@@ -35,19 +35,21 @@ using namespace MGP;
 using namespace M;
 using namespace MGP;
 
-bool DeviceGraphCacheOp::isThrows() { return true; }
+bool DeviceGraphCacheOp::isThrows(mlir::SymbolTable &) { return true; }
 
 // The `mgp_device_graph_alloc` primitive raises (it allocates a buffer).
-bool DeviceGraphAllocOp::isThrows() { return true; }
+bool DeviceGraphAllocOp::isThrows(mlir::SymbolTable &) { return true; }
 
 // `recording_context()` raises (it asks the driver for a recording context).
-bool DeviceGraphRecordingContextOp::isThrows() { return true; }
+bool DeviceGraphRecordingContextOp::isThrows(mlir::SymbolTable &) {
+  return true;
+}
 
 bool DeviceGraphDependenciesOp::producesNewNodes() {
   return !getBuilderBlockArgument().use_empty();
 }
 
-bool DeviceGraphDependenciesOp::isThrows() { return true; }
+bool DeviceGraphDependenciesOp::isThrows(mlir::SymbolTable &) { return true; }
 
 //===----------------------------------------------------------------------===//
 // DeviceGraphStableCreateOp
@@ -59,8 +61,8 @@ LogicalResult DeviceGraphStableCreateOp::inferReturnTypes(
   auto tensorType = cast<DeviceTensorType>(adaptor.getTensor().getType());
 
   auto resultType = DeviceTensorType::get(
-      tensorType.getDevice(), tensorType.getTensorSpec(), tensorType.getMut(),
-      /*stable=*/true);
+      context, tensorType.getDevice(), tensorType.getTensorSpec(),
+      tensorType.getMut(), /*stable=*/true, tensorType.getShapeOnly());
 
   inferredReturnTypes.push_back(resultType);
   return success();
@@ -71,13 +73,37 @@ bool DeviceGraphStableCreateOp::mayAlias(size_t operandIndex,
   return operandIndex == getTensorMutable().getOperandNumber();
 }
 
-bool DeviceGraphStableGetOp::isThrows() { return true; }
+bool DeviceGraphStableGetOp::isThrows(mlir::SymbolTable &) { return true; }
+
+//===----------------------------------------------------------------------===//
+// DeviceGraphAddInputOp
+//===----------------------------------------------------------------------===//
+
+// `add_input` raises (it allocates the stable location).
+bool DeviceGraphAddInputOp::isThrows(mlir::SymbolTable &) { return true; }
+
+LogicalResult DeviceGraphAddInputOp::inferReturnTypes(
+    MLIRContext *context, std::optional<Location> /*location*/, Adaptor adaptor,
+    SmallVectorImpl<Type> &inferredReturnTypes) {
+  Type inputType = adaptor.getInput().getType();
+  auto tensorType = dyn_cast<DeviceTensorType>(inputType);
+  if (!tensorType || !adaptor.getShapeOnly()) {
+    inferredReturnTypes.push_back(inputType);
+    return success();
+  }
+  // A shape-only input records in place, and the value it records against is
+  // marked so a function boundary carries the distinction.
+  inferredReturnTypes.push_back(DeviceTensorType::get(
+      context, tensorType.getDevice(), tensorType.getTensorSpec(),
+      tensorType.getMut(), tensorType.getStable(), /*shapeOnly=*/true));
+  return success();
+}
 
 //===----------------------------------------------------------------------===//
 // DeviceGraphStablePlaceOp
 //===----------------------------------------------------------------------===//
 
-bool DeviceGraphStablePlaceOp::isThrows() { return true; }
+bool DeviceGraphStablePlaceOp::isThrows(mlir::SymbolTable &) { return true; }
 
 //===----------------------------------------------------------------------===//
 // DeviceGraphStableTensorOp
@@ -89,20 +115,11 @@ LogicalResult DeviceGraphStableTensorOp::inferReturnTypes(
   DeviceTensorType tensorType =
       cast<StableAddressType>(adaptor.getAddr().getType()).getElementType();
   inferredReturnTypes.push_back(DeviceTensorType::get(
-      tensorType.getDevice(), tensorType.getTensorSpec(), tensorType.getMut(),
-      /*stable=*/true));
+      context, tensorType.getDevice(), tensorType.getTensorSpec(),
+      tensorType.getMut(), /*stable=*/true, tensorType.getShapeOnly()));
   return success();
 }
 
-llvm::SmallBitVector DeviceGraphCollectiveCreateOp::shapeOnlyInputs() {
-  llvm::SmallBitVector result(getInputs().size());
-
-  if (std::optional<ArrayRef<int64_t>> attr = getShapeOnlyInputs()) {
-    for (int64_t idx : attr.value())
-      result.set(idx);
-  }
-
-  return result;
+bool DeviceGraphCollectiveCreateOp::isThrows(mlir::SymbolTable &) {
+  return true;
 }
-
-bool DeviceGraphCollectiveCreateOp::isThrows() { return true; }

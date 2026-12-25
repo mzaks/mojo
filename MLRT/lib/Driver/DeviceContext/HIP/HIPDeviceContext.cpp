@@ -23,12 +23,13 @@
 #include "MLRT/Driver/DeviceContext/ErrorMacros.h"
 #include "MLRT/Driver/DeviceContext/LaunchTraceRegistry.h"
 #include "MLRT/lib/Driver/DeviceContext/AcceleratorArch.h"
+#include "MLRT/lib/Driver/DeviceContext/DeviceContextInternal.h"
 #include "MLRT/lib/Driver/DeviceContext/HostMemoryInfo.h"
-#include "MLRT/lib/Driver/DeviceContext/MemoryManager.h"
 #include "MLRT/lib/Driver/DeviceContext/PinnedCompletionFlag.h"
+#include "MLRT/lib/Driver/MemoryManager/MemoryManager.h"
 #include "Support/ErrorOr.h"
 #include "Support/HashUtils.h"
-#include "Support/max_license/Tracy/Tracy.h"
+#include "Support/max_license/Profiling/ProfileRange.h"
 #include "Support/max_license/Tracy/TracyRocm.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
@@ -1422,8 +1423,8 @@ const std::string &HIPDeviceFunction::name() const {
 ErrorOrSuccess HIPDeviceFunction::copyToNamedConstant(const char *name,
                                                       const void *data,
                                                       size_t byteSize) {
-  TRACY_ZONE_SCOPED_NC("HIPDeviceFunction::copyToNamedConstant",
-                       TRACY_COLOR_PURPLE);
+  M_PROFILE_SPAN("HIPDeviceFunction::copyToNamedConstant",
+                 M_PROFILE_COLOR_PURPLE);
   hipDeviceptr_t devicePtr;
   size_t deviceSize;
   auto &hipContext = HIPDeviceContext::cast(context());
@@ -1566,7 +1567,7 @@ HIPDeviceContext::HIPDeviceContext(HIPDevice &device,
 
 ErrorOrSuccess HIPDeviceContext::memAlloc(void **ptr, size_t byteSize,
                                           Device::AllocMode mode) {
-  TRACY_ZONE_SCOPED_NC("HIPDeviceContext::memAlloc", TRACY_COLOR_PURPLE);
+  M_PROFILE_SPAN("HIPDeviceContext::memAlloc", M_PROFILE_COLOR_PURPLE);
 
   assert(byteSize != 0);
   HIP_WITH_CTX_ERR(*this);
@@ -1597,13 +1598,20 @@ ErrorOrSuccess HIPDeviceContext::memAlloc(void **ptr, size_t byteSize,
 }
 
 ErrorOrSuccess HIPDeviceContext::memWrap(void **devPtr, void *hostPtr,
-                                         size_t byteSize) {
-  TRACY_ZONE_SCOPED_NC("HIPDeviceContext::memWrap", TRACY_COLOR_PURPLE);
+                                         size_t byteSize,
+                                         HostRegisterFlags flags) {
+  M_PROFILE_SPAN("HIPDeviceContext::memWrap", M_PROFILE_COLOR_PURPLE);
   HIP_WITH_CTX_ERR(*this);
-  // hipHostRegisterPortable (0x1): the registration is visible from every
-  // device in the process, matching the hipHostMalloc host-alloc path.
-  constexpr unsigned int kFlags = 0x1;
-  HIP_CHECK_ERR(driver_.hipHostRegister(hostPtr, byteSize, kFlags));
+  // Share the registration across devices, as for portable host allocations.
+  unsigned int registerFlags = 0x1; // hipHostRegisterPortable
+  // Request a device mapping for BAR pages so hipHostGetDevicePointer can
+  // return the GPU address.
+  if (flags == HostRegisterFlags::IoMemory)
+    registerFlags |=
+        0x2 | 0x4; // hipHostRegisterMapped | hipHostRegisterIoMemory
+  else if (flags != HostRegisterFlags::None)
+    return Error("memWrap: unsupported host registration flags");
+  HIP_CHECK_ERR(driver_.hipHostRegister(hostPtr, byteSize, registerFlags));
 
   // A registered range is mapped at a driver-chosen address, not at `hostPtr`.
   hipDeviceptr_t mapped = nullptr;
@@ -1621,7 +1629,7 @@ ErrorOrSuccess HIPDeviceContext::memWrap(void **devPtr, void *hostPtr,
 }
 
 ErrorOrSuccess HIPDeviceContext::memFree(void *ptr, Device::FreeKind kind) {
-  TRACY_ZONE_SCOPED_NC("HIPDeviceContext::memFree", TRACY_COLOR_PURPLE);
+  M_PROFILE_SPAN("HIPDeviceContext::memFree", M_PROFILE_COLOR_PURPLE);
 
   // Ahead of the context macro, whose pending error check would skip the
   // unregister and leave the range pinned until the process exits. The CUDA
@@ -1650,8 +1658,8 @@ ErrorOrSuccess HIPDeviceContext::memFree(void *ptr, Device::FreeKind kind) {
 }
 
 ErrorOr<CompletionFlagRef> HIPDeviceContext::allocateCompletionFlag() {
-  TRACY_ZONE_SCOPED_NC("HIPDeviceContext::allocateCompletionFlag",
-                       TRACY_COLOR_PURPLE);
+  M_PROFILE_SPAN("HIPDeviceContext::allocateCompletionFlag",
+                 M_PROFILE_COLOR_PURPLE);
   HIP_WITH_CTX_ERR(*this);
   POLL_PENDING_EVENTS(*this);
   void *hostPtr = nullptr;
@@ -1676,8 +1684,8 @@ ErrorOr<CompletionFlagRef> HIPDeviceContext::allocateCompletionFlag() {
 }
 
 ErrorOrSuccess HIPDeviceContext::freeCompletionFlag(void *hostPtr) {
-  TRACY_ZONE_SCOPED_NC("HIPDeviceContext::freeCompletionFlag",
-                       TRACY_COLOR_PURPLE);
+  M_PROFILE_SPAN("HIPDeviceContext::freeCompletionFlag",
+                 M_PROFILE_COLOR_PURPLE);
   HIP_WITH_CTX_ERR(*this);
   POLL_PENDING_EVENTS(*this);
   HIP_CHECK_ERR(driver_.hipHostFree(hostPtr));
@@ -1690,8 +1698,8 @@ void *HIPDeviceContext::driverContext() const {
 
 ErrorOrSuccess HIPDeviceContext::enqueueCopyToDevice(void *dst, const void *src,
                                                      size_t byteSize) {
-  TRACY_ZONE_SCOPED_NC("HIPDeviceContext::enqueueCopyToDevice",
-                       TRACY_COLOR_PURPLE);
+  M_PROFILE_SPAN("HIPDeviceContext::enqueueCopyToDevice",
+                 M_PROFILE_COLOR_PURPLE);
   HIP_WITH_CTX_ERR(*this);
 
   HIP_CHECK_ERR(driver_.hipMemcpyHtoDAsync(dst, src, byteSize, stream_));
@@ -1711,8 +1719,8 @@ ErrorOrSuccess HIPDeviceContext::enqueueCopyToDevice(void *dst, const void *src,
 ErrorOrSuccess HIPDeviceContext::enqueueCopyFromDevice(void *dst,
                                                        const void *src,
                                                        size_t byteSize) {
-  TRACY_ZONE_SCOPED_NC("HIPDeviceContext::enqueueCopyFromDevice",
-                       TRACY_COLOR_PURPLE);
+  M_PROFILE_SPAN("HIPDeviceContext::enqueueCopyFromDevice",
+                 M_PROFILE_COLOR_PURPLE);
   HIP_WITH_CTX_ERR(*this);
 
   HIP_CHECK_ERR(driver_.hipMemcpyDtoHAsync(dst, const_cast<void *>(src),
@@ -1735,7 +1743,7 @@ ErrorOrSuccess HIPDeviceContext::memCopyDtoD(DeviceBuffer &dst,
                                              size_t srcByteOffset,
                                              size_t srcByteSize,
                                              bool crossStreamSync) {
-  TRACY_ZONE_SCOPED_NC("HIPDeviceContext::memCopyDtoD", TRACY_COLOR_PURPLE);
+  M_PROFILE_SPAN("HIPDeviceContext::memCopyDtoD", M_PROFILE_COLOR_PURPLE);
 
   CHECK_IS_HIP_ERR(src.context().device());
   CHECK_IS_HIP_ERR(dst.context().device());
@@ -1803,7 +1811,7 @@ ErrorOrSuccess HIPDeviceContext::memCopyDtoD(DeviceBuffer &dst,
 ErrorOrSuccess
 HIPDeviceContext::memBatchCopy(llvm::ArrayRef<DeviceBuffer *> dsts,
                                llvm::ArrayRef<DeviceBuffer *> srcs) {
-  TRACY_ZONE_SCOPED_NC("HIPDeviceContext::memBatchCopy", TRACY_COLOR_PURPLE);
+  M_PROFILE_SPAN("HIPDeviceContext::memBatchCopy", M_PROFILE_COLOR_PURPLE);
   const size_t count = dsts.size();
 
   // No hipMemcpyBatchAsync: use the scalar loop.
@@ -1893,8 +1901,7 @@ HIPDeviceContext::memBatchCopy(llvm::ArrayRef<DeviceBuffer *> dsts,
 ErrorOrSuccess HIPDeviceContext::enqueueSetMemory(void *dst, size_t byteSize,
                                                   uint64_t val,
                                                   size_t valSize) {
-  TRACY_ZONE_SCOPED_NC("HIPDeviceContext::enqueueSetMemory",
-                       TRACY_COLOR_PURPLE);
+  M_PROFILE_SPAN("HIPDeviceContext::enqueueSetMemory", M_PROFILE_COLOR_PURPLE);
 
   if (valSize == 1) {
     HIP_CHECK_ERR(driver_.hipMemsetD8Async(dst, static_cast<uint8_t>(val),
@@ -1977,15 +1984,13 @@ HIPDeviceContext::memmapFileImpl(const std::filesystem::path &filename) const {
 
 ErrorOr<DeviceFunctionRef>
 HIPDeviceContext::loadFunction(StringRef moduleName, StringRef functionName,
-                               StringRef code, int32_t maxDynamicSharedBytes,
-                               StringRef debugLevel,
+                               StringRef code, StringRef debugLevel,
                                int32_t optimizationLevel) {
-  TRACY_ZONE_SCOPED_NC("HIPDeviceContext::loadFunction", TRACY_COLOR_PURPLE);
+  M_PROFILE_SPAN("HIPDeviceContext::loadFunction", M_PROFILE_COLOR_PURPLE);
   Device::FunctionCacheKey key{
       /*name=*/Device::FunctionCacheKey::moduleCacheName(moduleName, code),
       /*functionName=*/functionName.str(),
       /*debugLevel=*/debugLevel.str(),
-      /*maxDynamicSharedBytes=*/maxDynamicSharedBytes,
       /*optimizationLevel=*/optimizationLevel};
   DeviceFunctionCacheEntryRef entry = device().findInFunctionCache(key);
   if (entry.getPointer() != nullptr) {
@@ -2037,8 +2042,8 @@ ErrorOrSuccess HIPDeviceContext::enqueueFunctionExecDirect(
     uint32_t blockX, uint32_t blockY, uint32_t blockZ, uint32_t sharedMemBytes,
     void *attrs, uint32_t numAttrs, void **args, uint32_t argCount,
     const size_t *argSizes) {
-  TRACY_ZONE_SCOPED_NC("HIPDeviceContext::enqueueFunctionExecDirect",
-                       TRACY_COLOR_PURPLE);
+  M_PROFILE_SPAN("HIPDeviceContext::enqueueFunctionExecDirect",
+                 M_PROFILE_COLOR_PURPLE);
 
   const auto &hipFunc = HIPDeviceFunction::cast(func);
   if (numAttrs > 0)
@@ -2111,11 +2116,47 @@ ErrorOr<DeviceContextRef> HIPDeviceContext::selectStream(unsigned streamId) {
   if (streamPool_->get(streamId) == stream_)
     return DeviceContextRef::copy(this);
 
-  // Return a retain-all view: a new context co-owning the same stream pool and
-  // device (and therefore the same device memory pool), differing only in which
-  // pooled stream is active.
-  return DeviceContextRef::take(
-      new HIPDeviceContext(HIPDevice::cast(device()), streamPool_, streamId));
+  // A retain-all view: a context co-owning the same stream pool and device
+  // (and therefore the same device memory pool), differing only in which
+  // pooled stream is active. One view per stream id, kept for this context's
+  // lifetime (see `streamViews_`).
+  std::lock_guard<std::mutex> lock(streamViewsMu_);
+  if (streamViews_.size() <= streamId)
+    streamViews_.resize(streamId + 1);
+  DeviceContextRef &view = streamViews_[streamId];
+  if (!view)
+    view = DeviceContextRef::take(
+        new HIPDeviceContext(HIPDevice::cast(device()), streamPool_, streamId));
+  return view.copy();
+}
+
+bool HIPDeviceContext::flushIdleStreamViews() {
+  // Held throughout: `selectStream` is the only way to a new reference, so a
+  // view only the cache holds stays unheld until the lock is released.
+  std::lock_guard<std::mutex> lock(streamViewsMu_);
+  if (streamViews_.empty())
+    return false;
+  // Views share this context's device.
+  HIPDeviceScope scope(hipDevice(), driver_);
+  if (scope.status() != HIPDriver::SUCCESS)
+    return false;
+  bool flushed = false;
+  for (DeviceContextRef &view : streamViews_) {
+    if (!view || !view->isUnique())
+      continue;
+    auto &hipView = static_cast<HIPDeviceContext &>(*view);
+    if (hipView.isGraphCapturing())
+      continue;
+    if (!DeviceContextInternal::releaseCachedFrees(hipView))
+      continue;
+    flushed = true;
+    // Sync after the defer: it records an event on the view's stream that
+    // gates the moved blocks, and a drain right after this returns must find
+    // it fired. A raw stream sync, not `synchronize()`: that also runs the
+    // view's event handlers, which could allocate and re-enter this lock.
+    (void)driver_.hipStreamSynchronize(hipView.stream_);
+  }
+  return flushed;
 }
 
 ErrorOr<DeviceStreamRef>
@@ -2126,7 +2167,7 @@ HIPDeviceContext::createExternalStream(void *externalStream) {
 }
 
 ErrorOrSuccess HIPDeviceContext::synchronize() {
-  TRACY_ZONE_SCOPED_NC("HIPDeviceContext::synchronize", TRACY_COLOR_PURPLE);
+  M_PROFILE_SPAN("HIPDeviceContext::synchronize", M_PROFILE_COLOR_PURPLE);
 
   HIP_WITH_CTX_ERR(*this);
   HIP_CHECK_ERR(driver_.hipStreamSynchronize(stream_));
@@ -2137,7 +2178,7 @@ ErrorOrSuccess HIPDeviceContext::synchronize() {
 }
 
 ErrorOr<DeviceEventRef> HIPDeviceContext::enqueueEvent() {
-  TRACY_ZONE_SCOPED_NC("HIPDeviceContext::enqueueEvent", TRACY_COLOR_PURPLE);
+  M_PROFILE_SPAN("HIPDeviceContext::enqueueEvent", M_PROFILE_COLOR_PURPLE);
 
   const bool recordedDuringCapture = isStreamCapturing(driver_, stream_);
 
@@ -2150,7 +2191,7 @@ ErrorOr<DeviceEventRef> HIPDeviceContext::enqueueEvent() {
 }
 
 ErrorOrSuccess HIPDeviceContext::enqueueEvent(const DeviceEvent &event) {
-  TRACY_ZONE_SCOPED_NC("HIPDeviceContext::enqueueEvent", TRACY_COLOR_PURPLE);
+  M_PROFILE_SPAN("HIPDeviceContext::enqueueEvent", M_PROFILE_COLOR_PURPLE);
 
   HIP_WITH_CTX_ERR(*this);
   HIP_CHECK_ERR(
@@ -2159,7 +2200,7 @@ ErrorOrSuccess HIPDeviceContext::enqueueEvent(const DeviceEvent &event) {
 }
 
 ErrorOr<DeviceEventRef> HIPDeviceContext::eventCreate(bool enableTiming) {
-  TRACY_ZONE_SCOPED_NC("HIPDeviceContext::eventCreate", TRACY_COLOR_PURPLE);
+  M_PROFILE_SPAN("HIPDeviceContext::eventCreate", M_PROFILE_COLOR_PURPLE);
 
   const bool recordedDuringCapture = isStreamCapturing(driver_, stream_);
 
@@ -2178,7 +2219,7 @@ ErrorOr<DeviceEventRef> HIPDeviceContext::eventCreate(bool enableTiming) {
 }
 
 ErrorOrSuccess HIPDeviceContext::enqueueWaitFor(DeviceEvent &event) {
-  TRACY_ZONE_SCOPED_NC("HIPDeviceContext::enqueueWaitFor", TRACY_COLOR_PURPLE);
+  M_PROFILE_SPAN("HIPDeviceContext::enqueueWaitFor", M_PROFILE_COLOR_PURPLE);
 
   const auto &hipEvent = HIPDeviceEvent::cast(event);
   HIP_WITH_CTX_ERR(*this);
@@ -2187,7 +2228,7 @@ ErrorOrSuccess HIPDeviceContext::enqueueWaitFor(DeviceEvent &event) {
 }
 
 ErrorOrSuccess HIPDeviceContext::enqueueWaitFor(DeviceContext &ctx) {
-  TRACY_ZONE_SCOPED_NC("HIPDeviceContext::enqueueWaitFor", TRACY_COLOR_PURPLE);
+  M_PROFILE_SPAN("HIPDeviceContext::enqueueWaitFor", M_PROFILE_COLOR_PURPLE);
 
   DEFINE_OR_RETURN_ERROR(DeviceEventRef, event, ctx.enqueueEvent());
   RETURN_IF_ERROR(enqueueWaitFor(*event));

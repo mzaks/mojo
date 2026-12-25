@@ -13,6 +13,7 @@ modular_cc_test(
         ],
         exclude = [
             "KernelLoggerTest.cpp",
+            "SafeTensorDeviceLoadTest.cpp",
         ],
     ),
     dynamic_deps = [
@@ -25,6 +26,7 @@ modular_cc_test(
         "//bazel/internal:MLIR",
     ],
     deps = [
+        "//GraphCompiler:GGUF",
         "//GraphCompiler:MGPPrimitives",
         "//GraphCompiler:SafeTensor",
         "//GraphCompiler:Support",
@@ -51,10 +53,33 @@ modular_cc_test(
     local_defines = ["ENABLE_MGP_KERNEL_LOGGING"],
     tags = ["kernel_logging"],
     deps = [
+        "//GraphCompiler:GGUF",
         "//GraphCompiler:MGPPrimitivesWithLogging",
         "//GraphCompiler:SafeTensor",
         "//GraphCompiler:Support",
         "//Mojo:CompilerRT.static",
         "//Support:Globals.static",
+    ],
+)
+
+# Loads a checkpoint onto the device it streams its reads into, which needs one.
+modular_cc_test(
+    name = "SafeTensorDeviceLoadTests",
+    srcs = ["SafeTensorDeviceLoadTest.cpp"],
+    dynamic_deps = [
+        "@llvm-project//llvm:LLVM",
+        "//AsyncRT:RuntimeGlobals",
+        "//MLRT:Driver/Compilation",
+        "//MLRT:Driver/Runtime",
+        "//Support:Globals",
+    ],
+    gpu_constraints = ["//:nvidia_gpu"],
+    tags = ["gpu"],
+    deps = [
+        "//GraphCompiler:DeviceDriver",
+        "//GraphCompiler:SafeTensor",
+        "//MLRT:Driver/DeviceContext.static",
+        "//Support:Base",
+        "//Support:ML",
     ],
 )

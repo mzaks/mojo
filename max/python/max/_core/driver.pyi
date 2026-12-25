@@ -1622,6 +1622,25 @@ class Buffer:
     def _data_ptr(self) -> int:
         """Gets the memory address of the buffer data. Internal use only."""
 
+    def _driver_buffer_handle(self) -> int:
+        """
+        Returns a new driver C API handle to this buffer's memory.
+
+        The result is an ``M_DriverBuffer *`` address. Internal use only.
+        The handle holds its own reference to the memory, so the memory
+        stays allocated until both the buffer and the handle are gone. The
+        caller owns the handle and releases it with ``M_DriverBufferDestroy``
+        from this same library; another copy of the driver cannot use it.
+
+        Raises:
+            ValueError: If the buffer is strided, empty, a sub-byte slice
+                that is not byte-aligned, borrowed, or host-hazard tracked.
+                A borrowed buffer, such as a graph-capture output, does not
+                own its memory, so no handle could keep it alive. A tracked
+                buffer is refused because a copy through the handle is not
+                ordered after pending host access to it.
+        """
+
     def _stamp_read(self, completion: HostHazardCompletion) -> None:
         """Add a read completion to the buffer. Internal use only."""
 
@@ -1645,11 +1664,15 @@ def _batch_copy_rows(
     src_rows: Sequence[int],
 ) -> None:
     """
-    Batched copy of ``srcs[i][src_rows[i]]`` into ``dsts[i][dst_rows[i]]``.
+    Copies one row of each source buffer into its destination buffer.
 
-    Same as :func:`_batch_inplace_copy` over those row views, without
-    building a buffer per row. A row is one index of the leading axis.
-    Buffers must be contiguous and not host-hazard tracked.
+    Pair ``i`` copies row ``src_rows[i]`` of ``srcs[i]`` into row
+    ``dst_rows[i]`` of ``dsts[i]``. The four sequences must have the same
+    length. Every buffer must be contiguous, untracked and of rank at least
+    one. Row indices must be in bounds for the leading axis. Each pair's rows
+    must have the same byte size. Zero-byte rows and pairs naming the same
+    memory are skipped. Destinations are grouped by device and submitted one
+    batch per device.
     """
 
 class _ChunkedStagingRegion:

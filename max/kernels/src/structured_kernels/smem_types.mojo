@@ -32,7 +32,7 @@ from layout.tma_async import SharedMemBarrier
 from std.memory import unsafe_stack_allocation
 
 
-comptime SMemBarrier = MutPointer[SharedMemBarrier, _, address_space=.SHARED]
+comptime SMemBarrier = MutPointer[SharedMemBarrier, _, address_space=.shared]
 """Type alias for shared memory barrier pointer."""
 
 
@@ -47,7 +47,7 @@ struct SMemArray[type: TrivialRegisterPassable, size: Int](
     """
 
     comptime ptr_type = MutPointer[
-        Self.type, MutUntrackedOrigin, address_space=.SHARED
+        Self.type, MutUnsafeUntrackedOrigin, address_space=.shared
     ]
     comptime storage_size = Self.size * size_of[Self.type]()
     comptime Storage = Array[Self.type, Self.size]
@@ -64,7 +64,7 @@ struct SMemArray[type: TrivialRegisterPassable, size: Int](
         """
         self.ptr = unsafe_ptr
 
-    def __init__(ref[AddressSpace.SHARED] storage: Self.Storage) -> Self
+    def __init__(ref[AddressSpace.shared] storage: Self.Storage) -> Self
         ensures result.ptr._extent() >= Self.size:
         """Initialize from Storage."""
         return Self(rebind[Self.ptr_type](storage.unsafe_ptr()))
@@ -101,7 +101,7 @@ struct SMemArray[type: TrivialRegisterPassable, size: Int](
             Self.len(),
             Self.type,
             alignment=alignment,
-            address_space=.SHARED,
+            address_space=.shared,
         ]()
         return Self(ptr)
 
@@ -109,4 +109,6 @@ struct SMemArray[type: TrivialRegisterPassable, size: Int](
 comptime eval[T: AnyType, //, val: T] = val
 """Helper alias to force evaluation of expressions at compile time."""
 
-comptime SMemPtr = MutPointer[_, MutUntrackedOrigin, address_space=.SHARED]
+comptime SMemPtr = MutPointer[
+    _, MutUnsafeUntrackedOrigin, address_space=.shared
+]

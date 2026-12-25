@@ -10,146 +10,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ===----------------------------------------------------------------------=== #
-"""Inkling short convolution: depthwise causal conv1d with a residual.
-
-Semantics ported from the vLLM reference's ``fused_sconv(activation=None,
-use_residual=True)``: depthwise, causal, width 4, no bias, ``x + conv(x)``.
-"""
+"""Inkling short convolution and RMSNorm."""
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
-
+from max import functional as F
 from max.dtype import DType
-from max.graph import (
-    BufferValue,
-    DeviceRef,
-    ShardingStrategy,
-    TensorType,
-    TensorValue,
-    Weight,
-    ops,
+from max.graph import BufferValue, DeviceRef, TensorType, TensorValue, ops
+from max.nn import Module
+from max.nn._graph_ops.state_space import (
+    ring_checkpoint_operands,
+    short_conv_ring,
 )
-from max.nn._graph_ops.state_space import short_conv_ring
 from max.nn.kv_cache import KVCacheParams, PagedCacheValues
-from max.nn.legacy.layer import Module, Shardable
+from max.nn.norm import RMSNorm
+from max.nn.norm.rms_norm import rms_norm
+from max.tensor import Tensor
 
-
-class ShortConvolution(Module, Shardable):
-    """A depthwise causal conv1d over a caller-owned history.
-
-    History is a ring of past inputs indexed by position, and the layer adds a
-    residual.
-    """
-
-    def __init__(
-        self,
-        *,
-        channels: int,
-        kernel_size: int,
-        dtype: DType,
-        device: DeviceRef,
-        commit_conv_state: bool = True,
-    ) -> None:
-        super().__init__()
-        self.channels = channels
-        self.kernel_size = kernel_size
-        self.dtype = dtype
-        # False for the MTP draft, which convolves with no history.
-        self.commit_conv_state = commit_conv_state
-        self._sharding_strategy: ShardingStrategy | None = None
-        self.weight = Weight(
-            "weight", dtype, [channels, 1, kernel_size], device=device
-        )
-
-    @property
-    def taps(self) -> TensorValue:
-        """The weight as ``[channels, kernel_size]``."""
-        return self.weight.reshape([self.channels, self.kernel_size])
-
-    @property
-    def sharding_strategy(self) -> ShardingStrategy | None:
-        """How the convolution's weights are split across devices."""
-        return self._sharding_strategy
-
-    @sharding_strategy.setter
-    def sharding_strategy(self, strategy: ShardingStrategy) -> None:
-        """Splits the channels across devices, or replicates them.
-
-        Replicate suits a caller that convolves per-rank partial sums and
-        reduces afterwards: the convolution is linear, so the result matches
-        convolving the reduced value.
-        """
-        if strategy.is_replicate:
-            self.weight.sharding_strategy = strategy
-            self._sharding_strategy = strategy
-            return
-        if not strategy.is_tensor_parallel:
-            raise ValueError(
-                "ShortConvolution supports the tensor parallel and replicate "
-                "sharding strategies."
-            )
-        if self.channels % strategy.num_devices:
-            raise ValueError(
-                f"{self.channels} convolution channels do not divide over "
-                f"{strategy.num_devices} devices"
-            )
-        self.weight.sharding_strategy = ShardingStrategy.rowwise(
-            strategy.num_devices
-        )
-        self._sharding_strategy = strategy
-
-    def shard(self, devices: Iterable[DeviceRef]) -> Sequence[ShortConvolution]:
-        """Creates one per-device view of this convolution."""
-        if self._sharding_strategy is None:
-            raise ValueError(
-                "ShortConvolution cannot be sharded: no sharding strategy."
-            )
-        devices = list(devices)
-        replicated = self._sharding_strategy.is_replicate
-        shards = []
-        for device, weight in zip(
-            devices, self.weight.shard(devices), strict=True
-        ):
-            sharded = ShortConvolution(
-                channels=(
-                    self.channels
-                    if replicated
-                    else self.channels // len(devices)
-                ),
-                kernel_size=self.kernel_size,
-                dtype=self.dtype,
-                device=device,
-                commit_conv_state=self.commit_conv_state,
-            )
-            sharded.weight = weight
-            shards.append(sharded)
-        return shards
-
-    def __call__(
-        self,
-        x: TensorValue,
-        conv_ring: BufferValue,
-        conv_rows: TensorValue,
-        layer_row: TensorValue,
-        input_row_offsets: TensorValue,
-        positions: TensorValue,
-    ) -> TensorValue:
-        """Returns ``x + conv(x)``.
-
-        Taps before the chunk read the ring slot. ``commit_conv_state``
-        writes the chunk's last inputs to the ring in the same launch.
-        """
-        return short_conv_ring(
-            x,
-            self.taps,
-            conv_ring,
-            input_row_offsets,
-            positions,
-            conv_rows,
-            layer_row,
-            commit=self.commit_conv_state,
-        )
+_short_conv_ring = F.functional(short_conv_ring)
 
 
 def fused_qk_rms_norm_short_conv_ragged(
@@ -176,6 +54,9 @@ def fused_qk_rms_norm_short_conv_ragged(
     apply_log_scaling: bool,
     commit: bool,
     multiply_before_cast: bool = True,
+    checkpoint_tokens: TensorValue | None = None,
+    k_checkpoint_rows: TensorValue | None = None,
+    v_checkpoint_rows: TensorValue | None = None,
 ) -> TensorValue:
     """Runs a short-conv attention block's prologue in one GPU launch.
 
@@ -184,7 +65,10 @@ def fused_qk_rms_norm_short_conv_ragged(
     conv rings; K is then RMSNormed; both are stored into the paged KV
     cache. Exact for any chunk length. With ``commit``, each sequence's last
     ``ring_len`` K and V conv inputs are written into the rings in the same
-    launch; without it the rings are only read.
+    launch; without it the rings are only read. With the in-forward
+    checkpoint operands, each requested row's K and V rings, as of after its
+    first ``t`` tokens, also land in its checkpoint slots, as
+    :func:`~max.nn._graph_ops.state_space.short_conv_ring` writes them.
 
     Args:
         kv_params: The KV cache parameters.
@@ -213,12 +97,31 @@ def fused_qk_rms_norm_short_conv_ragged(
         commit: Whether to commit the K and V conv inputs to their rings.
         multiply_before_cast: Whether to multiply by gamma before casting to
             the output dtype.
+        checkpoint_tokens: The int32 ``[batch, C]`` in-forward checkpoint
+            offsets, ``-1`` for none. Comes with both checkpoint row tables.
+        k_checkpoint_rows: The uint32 ``[num_layers, batch, C]`` slots of
+            ``k_conv_ring`` that take K's checkpoints, read at ``k_layer_row``.
+        v_checkpoint_rows: The same for ``v_conv_ring``.
 
     Returns:
         The normalized query, ``[total_tokens, q_num_heads, head_dim]``.
     """
+    k_checkpoints = ring_checkpoint_operands(
+        "fused_qk_rms_norm_short_conv",
+        checkpoint_tokens,
+        k_checkpoint_rows,
+        k_conv_rows,
+    )
+    v_checkpoints = ring_checkpoint_operands(
+        "fused_qk_rms_norm_short_conv",
+        checkpoint_tokens,
+        v_checkpoint_rows,
+        v_conv_rows,
+    )
     return ops.inplace_custom(
-        "kv_cache.fused_qk_rms_norm_short_conv.ragged.paged",
+        "kv_cache.fused_qk_rms_norm_short_conv_checkpoint.ragged.paged"
+        if k_checkpoints
+        else "kv_cache.fused_qk_rms_norm_short_conv.ragged.paged",
         device=qkvr.device,
         values=[
             qkvr,
@@ -238,6 +141,8 @@ def fused_qk_rms_norm_short_conv_ragged(
             log_scaling,
             ops.constant(epsilon, DType.float32, device=DeviceRef.CPU()),
             layer_idx,
+            *k_checkpoints,
+            *v_checkpoints[1:],
         ],
         out_types=[
             TensorType(
@@ -252,3 +157,69 @@ def fused_qk_rms_norm_short_conv_ragged(
             "commit": commit,
         },
     )[0].tensor
+
+
+class InklingRMSNorm(RMSNorm):
+    """RMSNorm that scales before casting back, as max.nn.legacy.RMSNorm does."""
+
+    def forward(self, x: Tensor) -> Tensor:
+        """Applies RMSNorm, scaling by the weight before the cast back."""
+        return rms_norm(x, self.weight, self.eps, multiply_before_cast=True)
+
+
+class ShortConvolution(Module[..., Tensor]):
+    """Depthwise causal conv1d with a residual.
+
+    History lives in a caller-owned ring of past inputs indexed by position.
+    Each device convolves its own shard of the input with its own shard of
+    the weight, so a replicated weight over per-device partial sums gives
+    partial sums of the convolution.
+    """
+
+    def __init__(
+        self, *, channels: int, kernel_size: int, commit_conv_state: bool = True
+    ) -> None:
+        """Stores the conv shape and allocates a zero tap weight.
+
+        ``commit_conv_state`` selects whether ``forward`` writes the new
+        inputs into the caller's ring.
+        """
+        self.channels = channels
+        self.kernel_size = kernel_size
+        self.commit_conv_state = commit_conv_state
+        self.weight = Tensor.zeros([channels, 1, kernel_size])
+
+    @property
+    def taps(self) -> Tensor:
+        """The weight as ``[channels, kernel_size]``."""
+        return self.weight.reshape([self.channels, self.kernel_size])
+
+    def forward(
+        self,
+        x: Tensor,
+        conv_ring: Tensor,
+        conv_rows: Tensor,
+        layer_row: Tensor,
+        input_row_offsets: Tensor,
+        positions: Tensor,
+        checkpoint_tokens: Tensor | None = None,
+        checkpoint_rows: Tensor | None = None,
+    ) -> Tensor:
+        """Returns ``x + conv(x)``, with no known placement.
+
+        With ``checkpoint_tokens`` (``[batch, C]``) and ``checkpoint_rows``
+        (the leaf's ``[num_layers, batch, C]`` table, read at ``layer_row``),
+        also writes the in-forward checkpoints they ask for.
+        """
+        return _short_conv_ring(
+            x,
+            self.taps,
+            conv_ring,
+            input_row_offsets,
+            positions,
+            conv_rows,
+            layer_row,
+            commit=self.commit_conv_state,
+            checkpoint_tokens=checkpoint_tokens,
+            checkpoint_rows=checkpoint_rows,
+        )

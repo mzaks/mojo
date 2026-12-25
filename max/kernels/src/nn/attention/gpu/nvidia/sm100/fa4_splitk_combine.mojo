@@ -111,7 +111,6 @@ from max.gpu.primitives.grid_controls import (
     pdl_launch_attributes,
     wait_on_dependent_grids,
 )
-from std.memory import unsafe_stack_allocation
 from std.sys import align_of, get_defined_int, size_of
 from std.utils.numerics import min_or_neg_inf
 from nn.attention.gpu.nvidia.sm100.attention import MHA_PDL_LEVEL
@@ -271,7 +270,7 @@ def _fa4_splitk_combine_kernel[
         comptime p_base = k * WARP_SIZE
         var p = p_base + lane_idx
         if p < p_count:
-            local_lse[k] = lse_partial_ptr[p * RH + rh]
+            local_lse[k] = lse_partial_ptr.unsafe_offset(p * RH + rh)[]
 
     var thread_max: Scalar[_ACC] = local_lse[0]
     comptime for k in range(1, num_lse_per_thread):
@@ -302,7 +301,9 @@ def _fa4_splitk_combine_kernel[
             comptime for j in range(max_d_per_lane):
                 var d = lane_idx + j * WARP_SIZE
                 if d < ov_depth:
-                    output_ptr[rh * ov_depth + d] = Scalar[output_type](0)
+                    output_ptr.unsafe_offset(rh * ov_depth + d)[] = Scalar[
+                        output_type
+                    ](0)
         return
 
     var thread_sum: Scalar[_ACC] = 0
@@ -330,9 +331,11 @@ def _fa4_splitk_combine_kernel[
 
     # Per-warp partial sums; the scales are already globally normalized, so
     # the cross-warp reduction is a plain sum.
-    var smem = unsafe_stack_allocation[
-        _COMBINE_WARPS * ov_depth, _ACC, address_space=.SHARED
-    ]()
+    @__address_space(.shared)
+    var smem_storage = Array[Scalar[_ACC], _COMBINE_WARPS * ov_depth](
+        uninitialized=True
+    )
+    var smem = smem_storage.unsafe_ptr()
     var smem_warp = smem.unsafe_offset(warp_idx * ov_depth)
 
     # Scale-weighted accumulation across partitions, then store. `full_vec`
@@ -365,6 +368,7 @@ def _fa4_splitk_combine_kernel[
         )
 
         @inline(.always)
+        @__allow_legacy_any_origin_fields
         def fold(p: Int, scale: Scalar[_ACC]) {mut datas, mut result, imm}:
             var is_valid = SIMD[.bool, vec_size](fill=scale != Scalar[_ACC](0))
             comptime for i in range(elems_per_thread):
@@ -424,20 +428,24 @@ def _fa4_splitk_combine_kernel[
                         acc[j] = (
                             acc[j]
                             + scale
-                            * oaccum_base[p * partition_stride + d].cast[_ACC]()
+                            * oaccum_base.unsafe_offset(
+                                p * partition_stride + d
+                            )[].cast[_ACC]()
                         )
 
         comptime for j in range(max_d_per_lane):
             var d = lane_idx + j * WARP_SIZE
             if d < ov_depth:
-                smem_warp[d] = acc[j]
+                smem_warp.unsafe_offset(d)[] = acc[j]
 
     barrier()
     for d in range(thread_idx.x, ov_depth, _COMBINE_WARPS * WARP_SIZE):
         var total = Scalar[_ACC](0)
         comptime for w in range(_COMBINE_WARPS):
-            total += smem[w * ov_depth + d]
-        output_ptr[rh * ov_depth + d] = total.cast[output_type]()
+            total += smem.unsafe_offset(w * ov_depth + d)[]
+        output_ptr.unsafe_offset(rh * ov_depth + d)[] = total.cast[
+            output_type
+        ]()
 
 
 @inline(.always)
@@ -496,21 +504,22 @@ def fa4_splitk_combine[
     comptime sm_count = ctx.default_device_info.sm_count
 
     @inline(.always)
+    @__allow_legacy_any_origin_fields
     def enqueue[P_STATIC: Int]() raises {imm}:
         comptime kernel = _fa4_splitk_combine_kernel[
             output_type, ov_depth, intermediate_type, P_STATIC=P_STATIC
         ]
         ctx.enqueue_function[kernel](
-            GridBlockAttributeLaunchConfig(
-                grid_dim=(Int(rows_heads), 1, 1),
-                block_dim=(nthreads, 1, 1),
-                attributes=pdl_launch_attributes(MHA_PDL_LEVEL),
-            ),
             output_ptr,
             o_partial_ptr,
             lse_partial_ptr,
             num_partitions,
             rows_heads,
+            execution_config=GridBlockAttributeLaunchConfig(
+                grid_dim=(Int(rows_heads), 1, 1),
+                block_dim=(nthreads, 1, 1),
+                attributes=pdl_launch_attributes(MHA_PDL_LEVEL),
+            ),
         )
 
     comptime _COMBINE_P_LADDER = splitk_p_ladder[sm_count]()

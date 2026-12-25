@@ -14,6 +14,7 @@
 #include "GraphCompiler/MODialect/MODevices.h"
 #include "GraphCompiler/MODialect/MOOps.h"
 #include "GraphCompiler/MODialect/Patterns/Fusion.h"
+#include "GraphCompiler/MOGGDialect/Analysis/MojoRegistry.h"
 #include "GraphCompiler/MOGGDialect/MOGGDialect.h"
 #include "GraphCompiler/MOGGDialect/MOGGPasses.h"
 #include "GraphCompiler/MOGGDialect/Support/SplitSlicePatterns.h"
@@ -45,66 +46,28 @@ struct PatternFusionPass : public impl::PatternFusionBase<PatternFusionPass> {
                            : M::DeviceRefAttr::get(ctx, targetDevice.getValue(),
                                                    targetDeviceId.getValue());
 
-    llvm::SmallVector<MO::AllReduceSumOp> allReduceOps;
-    getOperation()->walk([&](MO::AllReduceSumOp allReduceSumOp) {
-      allReduceOps.push_back(allReduceSumOp);
-    });
-    for (auto allReduceOp : allReduceOps)
-      MO::applyFuseAllReduceAddRMSNormQuantFP8(allReduceOp, targetDeviceRef);
-
-    // Parallel-region analog: fuse `mo.parallel { mo.bundled.allreduce.sum }`
-    // and the per-device add + rms_norm + quantize_fp8 chains after it.
-    llvm::SmallVector<MO::BundledAllReduceSumOp> bundledAllReduceOps;
-    getOperation()->walk([&](MO::BundledAllReduceSumOp op) {
-      bundledAllReduceOps.push_back(op);
-    });
-    for (auto bundledAllReduceOp : bundledAllReduceOps) {
-      // An earlier rewrite may have erased this op's parent parallel.
-      if (!bundledAllReduceOp.getOperation()->getBlock())
-        continue;
-      MO::applyFuseParallelBundledAllReduceAddRMSNormQuantFP8(
-          bundledAllReduceOp);
-    }
+    MojoRegistry registry(getOperation()->getParentOfType<mlir::ModuleOp>());
 
     MO::GraphOp graphOp = getOperation();
-
-    // RoPE fusion matches splits built from adjacent slice pairs.
-    {
-      RewritePatternSet sliceToSplitPatterns{ctx};
-      sliceToSplitPatterns.add<SliceToSplitPattern</*AllowDynamicStop=*/true>>(
-          ctx);
-      if (failed(
-              applyPatternsGreedily(graphOp, std::move(sliceToSplitPatterns))))
-        return signalPassFailure();
-    }
-
     MO::PackParamCache cache;
-    MO::DeviceInfoMapping deviceInfoMapping(
-        graphOp->getParentOfType<mlir::ModuleOp>());
 
+    // Top-down, so an all-reduce claims the add and norm after it before the
+    // norm fusions take them.
     RewritePatternSet patterns{ctx};
-    // Register SwiGLU before the split-to-slice lowering below.
-    MO::populateFusionPatterns(patterns, cache, targetDeviceRef,
-                               deviceInfoMapping);
-
-    if (failed(applyPatternsGreedily(graphOp, std::move(patterns))))
+    MO::populateFusionPatterns(patterns, cache, targetDeviceRef, registry);
+    mlir::GreedyRewriteConfig config;
+    config.setUseTopDownTraversal(true);
+    if (failed(applyPatternsGreedily(graphOp, std::move(patterns), config)))
       return signalPassFailure();
 
-    // Lower splits that survived fusion back to slices.
-    {
-      RewritePatternSet splitToSlicePatterns{ctx};
-      splitToSlicePatterns.add<SplitToSlicePattern<>>(ctx);
-      MO::populateFusionMatmulAddPatterns(deviceInfoMapping,
-                                          splitToSlicePatterns);
-      // The mega_ffn_nvfp4 kernel is MAX-only, so OSS builds (where it is
-      // unregistered) disable this; the pattern arch-gates SM100 itself.
-      if (enableMegaFFNPattern.getValue())
-        MO::populateFusionMegaFFNPatterns(deviceInfoMapping,
-                                          splitToSlicePatterns);
-      if (failed(
-              applyPatternsGreedily(graphOp, std::move(splitToSlicePatterns))))
-        return signalPassFailure();
-    }
+    // The splits fusion left lower back to slices, in a set of their own since
+    // split-to-slice undoes slice-to-split; the late fusions run with them.
+    RewritePatternSet latePatterns{ctx};
+    latePatterns.add<SplitToSlicePattern>(ctx);
+    MO::populateLateFusionPatterns(latePatterns, registry,
+                                   enableMegaFFNPattern.getValue());
+    if (failed(applyPatternsGreedily(graphOp, std::move(latePatterns))))
+      return signalPassFailure();
 
     MO::synchronizeMetadataUpdates(graphOp);
   }

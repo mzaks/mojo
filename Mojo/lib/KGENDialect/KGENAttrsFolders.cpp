@@ -20,6 +20,7 @@
 #include "Mojo/KGENDialect/FoldUtils.h"
 #include "Mojo/KGENDialect/KGENAttrs.h"
 #include "Mojo/KGENDialect/KGENOps.h"
+#include "Mojo/KGENDialect/KGENParameters.h"
 #include "Mojo/KGENDialect/KGENUtils.h"
 #include "Mojo/KGENDialect/ParameterEvaluator.h"
 #include "Support/MDialect/MTypeInterfaces.h"
@@ -48,7 +49,9 @@ FailureOr<TypedAttr> ParamListReduceAttr::evaluateWithContext(
     IntegerAttr vaIdx =
         IntegerAttr::get(IndexType::get(paramList.getContext()), i);
     GeneratorAttr spGen = reducer.getSpecializedGenerator(
-        {reducedVal, paramList, vaIdx}, &context);
+        ParamsBindingArrayAttr::get(getContext(),
+                                    {reducedVal, paramList, vaIdx}),
+        &context);
     if (!spGen)
       return TypedAttr();
     // This should never happen, we should have verified VariadicMapAttr.
@@ -78,7 +81,8 @@ FailureOr<TypedAttr> ParamListTabulateAttr::evaluateWithContext(
   values.reserve(n);
   for (int64_t i = 0; i < n; ++i) {
     IntegerAttr idxAttr = IntegerAttr::get(IndexType::get(getContext()), i);
-    GeneratorAttr spGen = genAttr.getSpecializedGenerator({idxAttr}, &context);
+    GeneratorAttr spGen = genAttr.getSpecializedGenerator(
+        ParamsBindingArrayAttr::get(getContext(), {idxAttr}), &context);
     if (!spGen)
       return TypedAttr();
     if (!spGen.isFullyBound())
@@ -139,19 +143,78 @@ GetWitnessAttr::evaluateWithContext(ParameterEvaluationContext &context) const {
   }
 
   // Neither the anchor nor any extension provided the conformance. If the
-  // anchor was resolvable and we still could not evaluate this is an error.
+  // anchor was resolvable this is an error, unless a parent folds without
+  // the witness: `and(get_witness<T, Tr, ...>, conforms_to(T, Tr))` is false
+  // for a `T` that does not conform, whichever operand canonicalization
+  // puts first.
   if (succeeded(resolvedOr))
     context.emitMaterializationError(
         "struct '" +
-        SymbolTable::getSymbolName(resolvedOr->decl.getOperation()).getValue() +
-        "' does not have witness table for trait '" +
-        getTraitSymbol().getFlattenedName().getValue() + "'");
+            SymbolTable::getSymbolName(resolvedOr->decl.getOperation())
+                .getValue() +
+            "' does not have witness table for trait '" +
+            getTraitSymbol().getFlattenedName().getValue() + "'",
+        MaterializationErrorKind::Unfolded);
   return failure();
 }
 
 //===----------------------------------------------------------------------===//
 // ParamOperatorAttr
 //===----------------------------------------------------------------------===//
+
+/// Returns the message for a constant shift amount outside the bit width of
+/// the shifted operand, if `op` is such a shift.
+static std::optional<std::string>
+getShiftOutOfRangeMessage(ParamOperatorAttr op, TargetInfoAttr target) {
+  if (op.getOpcode() != POC::Shr && op.getOpcode() != POC::Shl)
+    return std::nullopt;
+  ArrayRef<TypedAttr> operands = op.getOperands();
+  if (operands.size() != 2)
+    return std::nullopt;
+  auto lhsType = sugarDynCast<SIMDType>(operands[0].getType());
+  auto rhs = sugarDynCast<SIMDAttr>(operands[1]);
+  if (!lhsType || !rhs)
+    return std::nullopt;
+  std::optional<KGENDType> dtype = lhsType.getResolvedDType();
+  if (!dtype)
+    return std::nullopt;
+  int64_t width = dtype->getWidthInBits(target);
+  if (width <= 0)
+    return std::nullopt;
+  for (const DTypeValue &lane : rhs.getValues()) {
+    const APSInt &amount = lane.getData();
+    if (amount.isNegative() || amount.uge(width)) {
+      SmallVector<char, 16> amountStr;
+      amount.toString(amountStr);
+      return "shift amount " + std::string(amountStr.data(), amountStr.size()) +
+             " is outside the valid range 0.." + std::to_string(width - 1) +
+             " for " + getTypeAsString(operands[0].getType()).str();
+    }
+  }
+  return std::nullopt;
+}
+
+/// An operator whose operands are all constants and that still did not fold
+/// never will.
+static void diagnoseUnfoldedOperator(ParamOperatorAttr op,
+                                     ParameterEvaluationContext &context) {
+  if (!context.isMaterializationContext())
+    return;
+  // An operand that still evaluates with context is not yet a value, and
+  // checking for that is cheaper than `isSimpleConstant`.
+  ArrayRef<TypedAttr> operands = op.getOperands();
+  if (llvm::any_of(operands, llvm::IsaPred<ContextuallyEvaluatedAttrInterface>))
+    return;
+  if (!llvm::all_of(operands, ParameterAttr::isSimpleConstant))
+    return;
+  if (std::optional<std::string> message =
+          getShiftOutOfRangeMessage(op, context.getTargetInfo()))
+    return context.emitMaterializationError(*message,
+                                            MaterializationErrorKind::Unfolded);
+  context.emitMaterializationError("could not simplify operator " +
+                                       getParamAsString(op),
+                                   MaterializationErrorKind::Unfolded);
+}
 
 // FIXME(MOCO-4110): The reason why we need to extend
 // `ParamOperatorAttr::evaluateWithContext` here is because
@@ -188,16 +251,39 @@ FailureOr<TypedAttr> ParamOperatorAttr::evaluateWithContext(
           ParamOperatorAttr::getRebind(evaluated, operands[i].getType());
     }
   }
-  if (changed)
-    return ParamOperatorAttr::get(getOpcode(), operands, getType());
+  if (changed) {
+    TypedAttr result = ParamOperatorAttr::get(getOpcode(), operands, getType());
+    if (auto op = dyn_cast<ParamOperatorAttr>(result))
+      diagnoseUnfoldedOperator(op, context);
+    return result;
+  }
 
   // Can not be further folded.
+  diagnoseUnfoldedOperator(*this, context);
   return failure();
 }
 
 //===----------------------------------------------------------------------===//
 // ParamIdenticalAttr
 //===----------------------------------------------------------------------===//
+
+/// An identity whose operands are all constants and that is still undecided
+/// never will be. The caller has checked that the operands are constants.
+static void diagnoseUndecidedIdentity(ParamIdenticalAttr attr,
+                                      ParameterEvaluationContext &context) {
+  if (!context.isMaterializationContext())
+    return;
+  ArrayRef<TypedAttr> operands = attr.getOperands();
+  std::string operandList;
+  llvm::raw_string_ostream os(operandList);
+  llvm::interleave(
+      operands.drop_back(), os,
+      [&](TypedAttr operand) { os << getParamAsString(operand); }, ", ");
+  os << " and " << getParamAsString(operands.back());
+  context.emitMaterializationError("could not prove whether " + operandList +
+                                       " are the same value",
+                                   MaterializationErrorKind::Unfolded);
+}
 
 FailureOr<TypedAttr> ParamIdenticalAttr::evaluateWithContext(
     ParameterEvaluationContext &context) const {
@@ -218,10 +304,16 @@ FailureOr<TypedAttr> ParamIdenticalAttr::evaluateWithContext(
   // distinct keys rather than requiring them all to match.
   DenseSet<Attribute> keys;
   bool sawResidual = false;
+  bool allConstant = true;
   for (TypedAttr operand : getOperands()) {
     TypedAttr canonical = getCanonicalAttr(operand);
     PreparedConstant prepared(canonical, target);
-    if (!ParameterAttr::isSimpleConstant(canonical) || prepared.hasUnknown()) {
+    if (!ParameterAttr::isSimpleConstant(canonical)) {
+      sawResidual = true;
+      allConstant = false;
+      continue;
+    }
+    if (prepared.hasUnknown()) {
       sawResidual = true;
       continue;
     }
@@ -234,11 +326,95 @@ FailureOr<TypedAttr> ParamIdenticalAttr::evaluateWithContext(
 
   // An operand with no key never collapses into another, so it leaves the class
   // residual however the rest of them compare.
-  if (sawResidual)
+  if (sawResidual) {
+    if (allConstant)
+      diagnoseUndecidedIdentity(*this, context);
     return failure();
+  }
 
   assert(!keys.empty() && "an identity class holds at least two operands");
   return TypedAttr(SIMDAttr::getScalarBool(getContext(), true));
+}
+
+//===----------------------------------------------------------------------===//
+// TypeTreeRecAttr
+//===----------------------------------------------------------------------===//
+
+/// Returns true if `value`, or an element of it if it is a pack, can be a type.
+/// Only a metatype or a type that is itself a parameter can hold a type.
+static bool mayHoldType(TypedAttr value) {
+  Type type = SugarAttr::strip(value.getType());
+  if (auto list = dyn_cast<ParamListType>(type))
+    type = SugarAttr::strip(list.getElementType());
+  if (isa<ParamType>(type))
+    return true;
+  auto paramType = dyn_cast<ParameterTypeInterface>(type);
+  return paramType && paramType.isMetaType();
+}
+
+FailureOr<TypedAttr> TypeTreeRecAttr::evaluateWithContext(
+    ParameterEvaluationContext &context) const {
+  auto step = sugarDynCast<GeneratorAttr>(getStep());
+  if (!step)
+    return failure();
+
+  FailureOr<ResolvedStructHandle> resolved =
+      context.resolveStructOp(getNode(), /*acceptAsync=*/false);
+  if (failed(resolved))
+    return failure();
+  if (!resolved->decl)
+    return TypedAttr();
+
+  SmallVector<TypedAttr> results;
+  for (TypedAttr param : resolved->paramValues) {
+    ArrayRef<TypedAttr> values = param;
+    if (auto list = sugarDynCast<ParamListAttr>(param))
+      values = list.getValues();
+    for (TypedAttr value : values) {
+      if (failed(context.resolveStructOp(value, /*acceptAsync=*/false))) {
+        if (ParameterAttr::isSimpleConstant(value) || !mayHoldType(value))
+          continue;
+        return failure();
+      }
+
+      TypedAttr conforms = TypeConformsToTraitAttr::get(value, getTrait());
+      if (auto expr = dyn_cast<ContextuallyEvaluatedAttrInterface>(conforms)) {
+        FailureOr<TypedAttr> evaluated = context.evaluateExpression(expr);
+        if (failed(evaluated) || !*evaluated)
+          return evaluated;
+        conforms = *evaluated;
+      }
+      if (isTriviallyFalseProposition(conforms))
+        continue;
+      if (!isTriviallyTrueProposition(conforms))
+        return failure();
+
+      auto childRec =
+          cast<ContextuallyEvaluatedAttrInterface>(TypeTreeRecAttr::get(
+              getContext(), getType(), getTrait(), step, value));
+      FailureOr<TypedAttr> result = context.evaluateExpression(childRec);
+      if (failed(result) || !*result)
+        return result;
+      results.push_back(*result);
+    }
+  }
+
+  // A child's declared trait can be wider than the trait `step` accepts.
+  Type nodeType = IndexDepthAdjuster(-1).replace(step.getInputParamTypes()[0]);
+  TypedAttr node = UpcastAttr::get(nodeType, getNode());
+  auto resultList = ParamListAttr::get(results, ParamListType::get(getType()));
+  GeneratorAttr spGen = step.getSpecializedGenerator(
+      ParamsBindingArrayAttr::get(getContext(), {node, resultList}), &context);
+  // Null asks the caller to retry, or reports an error already emitted. Only a
+  // materialization context can act on that.
+  if (!spGen) {
+    if (context.isMaterializationContext())
+      return TypedAttr();
+    return failure();
+  }
+  if (!spGen.isFullyBound())
+    return failure();
+  return spGen.getInstantiatedValue();
 }
 
 //===----------------------------------------------------------------------===//
@@ -269,6 +445,8 @@ FailureOr<TypedAttr> TypeConformsToTraitAttr::evaluateWithContext(
                         [&](ParameterEvaluator &evaluator) {
                           result = simplify(resolved.decl, evaluator);
                         });
+  if (succeeded(result) && !*result)
+    return result;
   auto doesConforms = [](FailureOr<TypedAttr> result) {
     return succeeded(result) && KGEN::isTriviallyTrueProposition(*result);
   };
@@ -291,6 +469,8 @@ FailureOr<TypedAttr> TypeConformsToTraitAttr::evaluateWithContext(
                             });
       // We just need one extension that provides the conformance (this should
       // mirror how GetWitnessAttr is folded).
+      if (succeeded(extResult) && !*extResult)
+        return extResult;
       if (doesConforms(extResult))
         return extResult;
     }
@@ -513,8 +693,8 @@ FailureOr<TypedAttr> GetNumAnnotationsAttr::evaluateWithContext(
   if (failed(annotationsOr))
     return failure();
 
-  return TypedAttr(SIMDAttr::get(
-      annotationsOr->size(), SIMDType::get(getContext(), 1, KGENDType::index)));
+  return TypedAttr(
+      SIMDAttr::getScalarIndex(getContext(), annotationsOr->size()));
 }
 
 FailureOr<TypedAttr> StructFieldNamesAttr::evaluateWithContext(
@@ -714,6 +894,72 @@ FailureOr<TypedAttr> StructFieldTypeByNameAttr::evaluateWithContext(
                           result = evaluator.getReboundAttribute(fieldType);
                         });
   return result;
+}
+
+/// Resolve the field in declaration order. Both queries need the generator,
+/// not a concrete layout: for `S[n]` with `var x = Self.n + 1`, the declaration
+/// supplies the expression and `S[41]` supplies the binding for `n`.
+template <typename AttrT>
+static FailureOr<TypedAttr>
+evaluateFieldDefault(AttrT attr, ParameterEvaluationContext &context) {
+  auto index = dyn_cast<IntegerAttr>(attr.getFieldIndex());
+  if (!index)
+    return failure();
+  int64_t fieldIndex = index.getInt();
+  if (fieldIndex < 0) {
+    context.emitMaterializationError("struct field index " + Twine(fieldIndex) +
+                                     " is out of bounds");
+    return failure();
+  }
+
+  auto resolved =
+      context.resolveStructOp(attr.getTypeValue(), /*acceptAsync=*/false);
+  if (failed(resolved)) {
+    context.emitMaterializationError(AttrT::getMnemonic() +
+                                     " requires a struct type");
+    return failure();
+  }
+
+  if constexpr (std::is_same_v<AttrT, StructFieldHasDefaultAttr>) {
+    auto present = context.hasStructFieldDefault(*resolved, fieldIndex);
+    if (failed(present))
+      return failure();
+    return TypedAttr(BoolAttr::get(attr.getContext(), *present));
+  } else {
+    auto value = context.resolveStructFieldDefault(*resolved, fieldIndex);
+    if (failed(value))
+      return failure();
+    if (!*value) {
+      context.emitMaterializationError("struct field has no declared default");
+      return failure();
+    }
+
+    TypedAttr rebound;
+    context.withEvaluator(resolved->decl.getInputParams(),
+                          resolved->paramValues,
+                          [&](ParameterEvaluator &evaluator) {
+                            rebound = evaluator.getReboundAttribute(*value);
+                          });
+    // A nested evaluation can request an async retry even though looking up
+    // the struct declaration itself does not require one.
+    if (!rebound)
+      return TypedAttr();
+    // For `var x: Int = 42`, the initializer can preserve the `Int` alias
+    // while the reflected field type uses its underlying type.
+    return ParamOperatorAttr::getRebind(rebound, attr.getType());
+  }
+}
+
+/// Fold to an i1 based on the declaration, without resolving the initializer.
+FailureOr<TypedAttr> StructFieldHasDefaultAttr::evaluateWithContext(
+    ParameterEvaluationContext &context) const {
+  return evaluateFieldDefault(*this, context);
+}
+
+/// Fold to the initializer bound to the queried struct's parameters.
+FailureOr<TypedAttr> StructFieldDefaultAttr::evaluateWithContext(
+    ParameterEvaluationContext &context) const {
+  return evaluateFieldDefault(*this, context);
 }
 
 FailureOr<TypedAttr> StructFieldOffsetByIndexAttr::evaluateWithContext(

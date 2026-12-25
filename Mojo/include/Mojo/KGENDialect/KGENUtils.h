@@ -112,8 +112,10 @@ public:
   void printParameterValues(AsmPrinter &p, ArrayRef<TypedAttr> values);
   void printTraitSymbol(AsmPrinter &p, TraitSymbolAttr trait);
   void printBindParams(AsmPrinter &p, TypedAttr generator,
-                       ArrayRef<TypedAttr> paramValues,
+                       ParamsBindingArrayAttr params,
                        DenseBoolArrayAttr discharged = {});
+  void printParamsBindingArray(AsmPrinter &p, GeneratorType genType,
+                               ParamsBindingArrayAttr params);
 
   /// Print the body after a composite type's mnemonic.
   void printStructInstanceBody(AsmPrinter &p, StructInstanceType type);
@@ -227,15 +229,15 @@ std::optional<ArrayRef<TypedAttr>> getIdentityClass(TypedAttr prop);
 std::optional<std::pair<TypedAttr, TypedAttr>>
 getIdentityProposition(TypedAttr prop);
 
-/// Folds the scalar-bool conjunction of `conjuncts`, which need not be
-/// canonical and may contain nested ANDs. Returns True, False, the single
-/// surviving clause (e.g. a merged `identical` class), or a sorted AND of the
-/// surviving clauses.
+/// Folds the scalar-bool conjunction of `conjuncts`, which must be non-empty,
+/// need not be canonical, and may contain nested ANDs. Returns True, False,
+/// the single surviving clause (e.g. a merged `identical` class), or a sorted
+/// AND of the surviving clauses typed as a plain scalar bool.
 ///
 /// Ordinary code builds a conjunction with `ParamOperatorAttr::get(POC::And,
 /// ...)`, which already folds through this; the direct callers are attribute
 /// construction and the proposition fold.
-TypedAttr foldBoolConjunction(ArrayRef<TypedAttr> conjuncts, Type boolType);
+TypedAttr foldBoolConjunction(ArrayRef<TypedAttr> conjuncts);
 
 /// Gets the common Modular environment attribute (also known as `-D` defines)
 /// for the given compilation context. This includes things like
@@ -275,12 +277,27 @@ void printStructDefFields(AsmPrinter &p, ArrayRef<StructDefFieldAttr> fields);
 // Parameter Printing and Parsing
 //===----------------------------------------------------------------------===//
 
+/// Parse and print the values of `params` for the inputs of `genType`, each
+/// after a comma. An unbound input is `?`, and inputs missing from the text are
+/// unbound.
+ParseResult parseParamsBindingArray(AsmParser &p, GeneratorType genType,
+                                    ParamsBindingArrayAttr &params);
+void printParamsBindingArray(AsmPrinter &p, GeneratorType genType,
+                             ParamsBindingArrayAttr params);
+
+/// Parse and print the optional ` | "0101"` mask of discharged body
+/// constraints that follows the bound values.
+ParseResult parseDischargedBodyConstraints(AsmParser &p,
+                                           DenseBoolArrayAttr &discharged);
+void printDischargedBodyConstraints(AsmPrinter &p,
+                                    DenseBoolArrayAttr discharged);
+
 ParseResult parseBindParams(AsmParser &p, TypedAttr &generator,
-                            SmallVectorImpl<TypedAttr> &paramValues,
+                            ParamsBindingArrayAttr &params,
                             DenseBoolArrayAttr &discharged,
                             Type preParsedGeneratorType = {});
 void printBindParams(AsmPrinter &p, TypedAttr generator,
-                     ArrayRef<TypedAttr> paramValues,
+                     ParamsBindingArrayAttr params,
                      DenseBoolArrayAttr discharged = {});
 
 /// Convert a bitvector mask to a dense bool array attribute. Empty masks are
@@ -351,6 +368,10 @@ void printTypeParamValues(AsmPrinter &p, ArrayRef<TypedAttr> values);
 /// Parse an array of parameter type values.
 ParseResult parseTypeParamValues(AsmParser &p, SmallVector<TypedAttr> &values);
 
+/// Print or parse a comma-separated list of `!kgen.scalar<bool>` values.
+void printBoolParamValues(AsmPrinter &p, ArrayRef<TypedAttr> values);
+ParseResult parseBoolParamValues(AsmParser &p, SmallVector<TypedAttr> &values);
+
 /// Print a trait symbol
 void printTraitSymbol(AsmPrinter &p, TraitSymbolAttr trait);
 /// Parse a trait symbol
@@ -393,6 +414,33 @@ void printIndexParamValue(AsmPrinter &p, Operation *op, Attribute value);
 void printIndexParamValue(AsmPrinter &p, Attribute value);
 /// Parse a parameter value that is known to have `index` type.
 ParseResult parseIndexParamValue(AsmParser &p, TypedAttr &value);
+
+/// A resolved `kgen.struct.gep` index chain.
+struct StructIndexChain {
+  /// The struct entered at each level.
+  SmallVector<StructType> levels;
+  /// The field index taken at each level.
+  SmallVector<int64_t> indices;
+  /// The type the chain reaches.
+  Type elementType;
+};
+
+/// Walk `indices` from `containerType`. Fails when a level is not a struct
+/// with resolved element types, or an index is not a concrete in-bounds
+/// integer -- both of which parametric IR reaches legitimately, so a failure
+/// is not a diagnosis. `reason`, when given, takes the one that applies.
+FailureOr<StructIndexChain> walkStructIndices(Type containerType,
+                                              ArrayRef<Attribute> indices,
+                                              std::string *reason = nullptr);
+
+/// Parse one or more `[index]`, each an index-typed parameter value.
+ParseResult parseStructIndices(AsmParser &p,
+                               SmallVectorImpl<Attribute> &indices);
+ParseResult parseStructIndices(OpAsmParser &p, ArrayAttr &indices);
+
+/// Print an index chain as `[i][j]`.
+void printStructIndices(AsmPrinter &p, ArrayRef<Attribute> indices);
+void printStructIndices(OpAsmPrinter &p, Operation *op, ArrayAttr indices);
 
 /// Parse/print an optional i1 flag in assembly format, e.g. `volatile<1>`.
 ParseResult parseI1Flag(AsmParser &p, TypedAttr &value,

@@ -44,6 +44,8 @@ constexpr llvm::StringLiteral kStructElemLayoutError =
 /// Return a string like "imm" or "mut".
 const char *KGEN::getUserSyntax(ArgConvention convention) {
   switch (convention) {
+  case ArgConvention::Unresolved:
+    llvm_unreachable("unresolved convention in a resolved signature");
   case ArgConvention::ImmReg:
   case ArgConvention::ImmMem:
   case ArgConvention::PackImmMem:
@@ -52,6 +54,7 @@ const char *KGEN::getUserSyntax(ArgConvention convention) {
   case ArgConvention::OwnedMem:
   case ArgConvention::PackOwnedMem:
     return "var";
+  case ArgConvention::DeinitReg:
   case ArgConvention::DeinitMem:
     return "deinit";
   case ArgConvention::Mut:
@@ -96,10 +99,12 @@ void KGENDialect::registerTypes() {
   registerMnemonicType<ParamListType>();
   registerMnemonicType<TargetType>();
   registerMnemonicType<BuildInfoType>();
+  registerMnemonicType<AnyFnPtrType>();
   registerMnemonicType<StructType>();
   registerMnemonicType<StructInstanceType>();
   registerMnemonicType<TypeValueType>();
   registerMnemonicType<VariantType>();
+  registerMnemonicType<UntaggedUnionType>();
 
   // Register the SIMD type with custom parser/printer that sugars
   // `!kgen.simd<1, dtype>` to `!kgen.scalar<dtype>`.
@@ -152,6 +157,14 @@ void VariantType::print(AsmPrinter &p, KGENParamPrinter &printer) const {
   printer.printVariantBody(p, *this);
 }
 
+void UntaggedUnionType::print(AsmPrinter &p, KGENParamPrinter &printer) const {
+  p << '<';
+  auto members = dyn_cast<ParamListAttr>(getVariadic());
+  if (!members || !members.getValues().empty())
+    printer.printVariantTypes(p, getVariadic());
+  p << '>';
+}
+
 void SIMDType::print(AsmPrinter &p, KGENParamPrinter &printer) const {
   printer.printSIMDBody(p, *this);
 }
@@ -185,6 +198,11 @@ Type ParamType::get(TypedAttr param) {
   // time.
   if (auto upcast = sugarDynCast<UpcastAttr>(param))
     return get(upcast.getInputTypeValue());
+
+  // A rebind that only realigns sugar, e.g. binding a value to a parameter
+  // whose bound is a trait alias, must not block the folds above.
+  if (isSugarOnlyRebind(param))
+    return get(sugarCast<ParamOperatorAttr>(param).getOperand(0));
 
   // An extension is physically transparent: it augments the trait view but its
   // underlying physical type is its anchor.
@@ -235,12 +253,40 @@ LogicalResult ParamType::printValue(AsmPrinter &p, TypedAttr value,
 // TypeValueType
 //===----------------------------------------------------------------------===//
 
+/// Returns true if `type` is `__MLIRType[T]`, the stub struct that provides the
+/// witness tables of a non-struct type `T`.
+static bool isMLIRTypeStub(Type type) {
+  auto ref = dyn_cast<TypeValueType>(type);
+  if (!ref)
+    return false;
+  SymbolRefAttr symbol;
+  if (auto genRef = dyn_cast<TypeGeneratorRefAttr>(ref.getTypeValue()))
+    symbol = genRef.getSymbol();
+  else if (auto instRef = dyn_cast<TypeInstanceRefAttr>(ref.getTypeValue()))
+    symbol = instRef.getSymbol();
+  else
+    return false;
+
+  // TODO: We don't have a good way to see whether we are handling __MLIRType at
+  // this stage, hard code it here :(
+  constexpr StringLiteral stubName = "std::builtin::_stubs::__MLIRType";
+  return symbol.getRootReference().getValue().starts_with(stubName);
+}
+
 Type TypeValueType::get(TypedAttr typeValue) {
   // Strip extension to reveal the actual underlying type.
   typeValue = ExtensionAttr::strip(typeValue);
   // Simply forward the value domain type from a TypeParamAttr.
-  if (auto constant = dyn_cast<TypeParamAttr>(typeValue))
+  if (auto constant = dyn_cast<TypeParamAttr>(typeValue)) {
+    // Look through MLIRStubs, this mirrors what we do in parser when creating
+    // `ParamType` from a `__MLIRType` type value. This make evaluation result
+    // consistent between parser and elaborator.
+    //
+    // FIXME: Fix `__MLIRType`!
+    if (isMLIRTypeStub(constant.getTypeValue()))
+      return constant.getMlirType();
     return constant.getTypeValue();
+  }
 
   // Otherwise, form the TypeValueType like normal.
   return Base::get(typeValue.getContext(), typeValue);
@@ -517,15 +563,16 @@ GeneratorType GeneratorType::getSpecializedGenerator(
 }
 
 GeneratorType GeneratorType::getSpecializedGenerator(
-    ArrayRef<TypedAttr> paramBindings,
+    ParamsBindingArrayAttr paramBindings,
     ParameterEvaluationContext *evaluationContext,
     function_ref<InFlightDiagnostic()> emitErrorFn) {
   VerboseCompilerTimeTraceScope traceScope(
       "GeneratorType::getSpecializedGenerator");
 
   // If the signature isn't parameterized, then there are no substitutions to
-  // perform.
-  if (paramBindings.empty())
+  // perform. A non-empty list goes through the arity check even when it binds
+  // no values.
+  if (paramBindings.size() == 0)
     return *this;
 
   std::optional<PartiallySpecializedInputParams> specializationOpt =
@@ -538,7 +585,7 @@ GeneratorType GeneratorType::getSpecializedGenerator(
 }
 
 GeneratorType GeneratorType::getSpecializedGenerator(
-    ArrayRef<TypedAttr> paramBindings,
+    ParamsBindingArrayAttr paramBindings,
     ParameterEvaluationContext *evaluationContext, Location location) {
   return getSpecializedGenerator(
       paramBindings, evaluationContext,
@@ -705,12 +752,21 @@ bool FuncType::isPosVarArg(size_t index) {
   return getArgListAttrs().isPosVarArg(index);
 }
 
-/// For a PosVarArg, return the declared ArgConvention of the elements. For
-/// example: def x(mut *args: Int) is declared 'mut'.
+std::optional<size_t> FuncType::findPosVarArgIndex() {
+  for (size_t i = 0, e = getNumArguments(); i != e; ++i)
+    if (isPosVarArg(i))
+      return i;
+  return std::nullopt;
+}
+
+/// For a PosVarArg/PackVarArg, return the declared ArgConvention of the
+/// elements. For example: def x(mut *args: Int) is declared 'mut'.
 ArgConvention FuncType::getVariadicConvention(size_t index) {
+  if (std::optional<ArgConvention> eltConvention =
+          getPackEltConvention(getArgConvention(index)))
+    return *eltConvention;
   PogListAttr pogs = getArgListAttrs();
-  if (pogs.getVariadicKind(index) == VariadicKind::PosVarArg ||
-      pogs.getVariadicKind(index) == VariadicKind::PackVarArg)
+  if (pogs.getVariadicKind(index) == VariadicKind::PosVarArg)
     return pogs.getOrigVariadicConvention();
   return ArgConvention::ByRefError;
 }
@@ -719,18 +775,18 @@ bool FuncType::isKwVarArg(size_t index) {
   return getArgListAttrs().isKwVarArg(index);
 }
 
-bool FuncType::isPack(size_t index) { return getArgListAttrs().isPack(index); }
+bool FuncType::isPack(size_t index) {
+  return getPackEltConvention(getArgConvention(index)).has_value();
+}
 
 std::optional<size_t> FuncType::findPackVarArgIndex() {
-  PogListAttr argList = getArgListAttrs();
-  if (!argList)
+  ArrayRef<ArgConvention> conventions = getArgConventions();
+  const auto *it = llvm::find_if(conventions, [](ArgConvention conv) {
+    return getPackEltConvention(conv).has_value();
+  });
+  if (it == conventions.end())
     return std::nullopt;
-  ArrayRef<PogMetadataAttr> pogs = argList.getPogs();
-  const auto *it =
-      llvm::find_if(pogs, [](PogMetadataAttr pog) { return pog.isPack(); });
-  if (it == pogs.end())
-    return std::nullopt;
-  return it - pogs.begin();
+  return it - conventions.begin();
 }
 
 bool FuncType::hasKwVarArgs() { return getArgListAttrs().hasKwVarArg(); }
@@ -830,7 +886,7 @@ verifyPackArgument(function_ref<InFlightDiagnostic()> emitError, size_t argIdx,
     return success();
   // Before elaboration, the pack can be a `VariadicPack` that is not resolved.
   auto pack = dyn_cast<StructType>(ptr.getElementType());
-  if (!pack || !pack.getIsParamPack())
+  if (!pack)
     return success();
   auto elts = dyn_cast_or_null<ParamListAttr>(pack.getElementTypesVariadic());
   if (!elts)
@@ -869,6 +925,31 @@ LogicalResult FuncType::verify(function_ref<InFlightDiagnostic()> emitError,
     return emitError()
            << "number of arguments does not match number of argument names: "
            << values.getNumInputs() << " != " << numPogs;
+  }
+
+  // The convention of a pack argument holds its element convention, so the
+  // argument list does not.
+  std::optional<size_t> packIdx;
+  for (auto [i, conv] : llvm::enumerate(argConventions)) {
+    if (!getPackEltConvention(conv))
+      continue;
+    if (packIdx)
+      return emitError() << "func type cannot have more than one pack argument";
+    packIdx = i;
+  }
+  if (!argListAttrs.getPogs().empty()) {
+    for (auto [i, pog] : llvm::enumerate(argListAttrs.getPogs())) {
+      if (pog.isPack() != (packIdx == i)) {
+        return emitError() << "argument #" << i
+                           << " must have a pack convention if and only if it "
+                              "is a pack vararg";
+      }
+    }
+    if (packIdx &&
+        argListAttrs.getOrigVariadicConvention() != ArgConvention::ByRefError) {
+      return emitError() << "argument list with a pack vararg cannot have a "
+                            "variadic convention";
+    }
   }
 
   // If the FuncType has metadata, defer to it for further verification.
@@ -994,7 +1075,7 @@ FuncTypeGeneratorType FuncTypeGeneratorType::get(ArrayRef<Type> inputParamTypes,
 }
 
 FuncTypeGeneratorType FuncTypeGeneratorType::getSpecializedGenerator(
-    ArrayRef<TypedAttr> paramBindings,
+    ParamsBindingArrayAttr paramBindings,
     ParameterEvaluationContext *evaluationContext,
     function_ref<InFlightDiagnostic()> emitErrorFn) {
   return ::cast_or_null<FuncTypeGeneratorType>(
@@ -1003,7 +1084,7 @@ FuncTypeGeneratorType FuncTypeGeneratorType::getSpecializedGenerator(
 }
 
 FuncTypeGeneratorType FuncTypeGeneratorType::getSpecializedGenerator(
-    ArrayRef<TypedAttr> paramBindings,
+    ParamsBindingArrayAttr paramBindings,
     ParameterEvaluationContext *evaluationContext, Location location) {
   return ::cast_or_null<FuncTypeGeneratorType>(
       GeneratorType::getSpecializedGenerator(paramBindings, evaluationContext,
@@ -1080,7 +1161,7 @@ FuncLiteralTypeGeneratorType::get(ArrayRef<Type> inputParamTypes,
 
 FuncLiteralTypeGeneratorType
 FuncLiteralTypeGeneratorType::getSpecializedGenerator(
-    ArrayRef<TypedAttr> paramBindings,
+    ParamsBindingArrayAttr paramBindings,
     ParameterEvaluationContext *evaluationContext,
     function_ref<InFlightDiagnostic()> emitErrorFn) {
   return ::cast_or_null<FuncLiteralTypeGeneratorType>(
@@ -1090,7 +1171,7 @@ FuncLiteralTypeGeneratorType::getSpecializedGenerator(
 
 FuncLiteralTypeGeneratorType
 FuncLiteralTypeGeneratorType::getSpecializedGenerator(
-    ArrayRef<TypedAttr> paramBindings,
+    ParamsBindingArrayAttr paramBindings,
     ParameterEvaluationContext *evaluationContext, Location location) {
   return ::cast_or_null<FuncLiteralTypeGeneratorType>(
       GeneratorType::getSpecializedGenerator(paramBindings, evaluationContext,
@@ -1609,7 +1690,6 @@ Type StructType::parse(AsmParser &p) {
   if (failed(KGEN::parseIsMemoryOnly(p, isMemoryOnly)))
     return {};
 
-  bool isParamPack = succeeded(p.parseOptionalKeyword("isParamPack"));
   if (succeeded(p.parseOptionalKeyword("layout")))
     domain = StructDomain::Layout;
   else if (succeeded(p.parseOptionalKeyword("value")))
@@ -1627,7 +1707,7 @@ Type StructType::parse(AsmParser &p) {
     return {};
 
   return StructType::get(p.getContext(), variadic, isMemoryOnly, minAlignment,
-                         isParamPack, domain);
+                         domain);
 }
 
 /// Print the StructType.
@@ -1641,8 +1721,7 @@ void StructType::print(AsmPrinter &p) const {
 /// expression.
 LogicalResult StructType::verify(function_ref<InFlightDiagnostic()> emitError,
                                  TypedAttr variadic, TypedAttr isMemoryOnly,
-                                 TypedAttr minAlignment, bool isParamPack,
-                                 StructDomain domain) {
+                                 TypedAttr minAlignment, StructDomain domain) {
   // isMemoryOnly must be an i1-typed attribute (BoolAttr or constraint
   // proposition).
   if (auto intTy = dyn_cast<IntegerType>(isMemoryOnly.getType());
@@ -1653,11 +1732,6 @@ LogicalResult StructType::verify(function_ref<InFlightDiagnostic()> emitError,
   if (!sugarIsa<IndexType>(minAlignment.getType()))
     return emitError() << "alignment must have index type, but got "
                        << minAlignment.getType();
-  if (isParamPack) {
-    if (!isa<IntegerAttr>(isMemoryOnly) ||
-        cast<IntegerAttr>(isMemoryOnly).getInt() != 0)
-      return emitError() << "packs must not be memory-only";
-  }
 
   // Accept any ParamListType (for concrete cases).
   if (llvm::isa<ParamListType>(variadic.getType()))
@@ -1800,39 +1874,35 @@ std::optional<int64_t> StructType::getTypeAlign(TargetInfoAttr target) const {
   if (!naturalAlign)
     return std::nullopt;
 
-  // Respect explicit minimum alignment from @align(N) decorator.
-  // minAlignment is a TypedAttr to support future parametric alignment.
-  // For now, it should always be a concrete IntegerAttr with default value 1.
-  auto intAttr = dyn_cast<IntegerAttr>(getMinAlignment());
-  assert(intAttr && "minAlignment should be IntegerAttr until parametric "
-                    "alignment is implemented");
+  // Respect the minimum alignment an @align(N) decorator states. A
+  // parametric alignment states no number, and the optional result exists
+  // to report that.
+  auto intAttr = dyn_cast_if_present<IntegerAttr>(getMinAlignment());
+  if (!intAttr)
+    return std::nullopt;
   return std::max(*naturalAlign, intAttr.getInt());
 }
 
 ErrorOrSuccess StructType::writeTo(TypedAttr value, int64_t addr,
                                    InterpreterState &state) const {
-  int64_t offset = 0;
-  if (auto sv = dyn_cast_if_present<StructAttr>(value)) {
-    for (TypedAttr value : sv.getValues()) {
-      auto dl = ::cast<DataLayoutInterface>(value.getType());
-      // Store each element spaced apart by padding according to its alignment.
-      std::optional<int64_t> align = dl.getTypeAlign(state.getTarget());
-      std::optional<int64_t> size = dl.getTypeSize(state.getTarget());
-      if (!align || !size)
-        return Error(kStructElemLayoutError);
-      offset = llvm::alignTo(offset, *align);
-
-      ErrorOrSuccess result =
-          state.writeAttributeToMemory(addr + offset, value);
-      if (result.isError())
-        return result.takeError();
-      offset += *size;
-    }
-    return success();
+  auto sv = dyn_cast_if_present<StructAttr>(value);
+  if (!sv) {
+    return Error("struct not a writeable type, got " +
+                 mlir::debugString(value) + " instead");
   }
-
-  return Error("struct not a writeable type, got " + mlir::debugString(value) +
-               " instead");
+  // `getElementOffsets` is the layout the GEP and `getTypeSize` use. Walking
+  // the fields by store size put field 1 of `struct<(si24, si8)>` at 3, not 4.
+  std::optional<SmallVector<int64_t>> offsets =
+      getElementOffsets(state.getTarget());
+  ArrayRef<TypedAttr> values = sv.getValues();
+  if (!offsets || offsets->size() != values.size())
+    return Error(kStructElemLayoutError);
+  for (auto [offset, field] : llvm::zip_equal(*offsets, values)) {
+    ErrorOrSuccess result = state.writeAttributeToMemory(addr + offset, field);
+    if (result.isError())
+      return result.takeError();
+  }
+  return success();
 }
 
 ErrorOr<TypedAttr> StructType::readFrom(int64_t addr,
@@ -1840,21 +1910,17 @@ ErrorOr<TypedAttr> StructType::readFrom(int64_t addr,
   std::optional<SmallVector<Type>> elementTypes = getElementTypes();
   if (!elementTypes)
     return Error("cannot read from parametric struct type");
+  std::optional<SmallVector<int64_t>> offsets =
+      getElementOffsets(state.getTarget());
+  if (!offsets || offsets->size() != elementTypes->size())
+    return Error(kStructElemLayoutError);
   SmallVector<TypedAttr> values;
-  int64_t offset = 0;
-  for (Type elType : *elementTypes) {
-    auto dl = llvm::cast<DataLayoutInterface>(elType);
-    std::optional<int64_t> align = dl.getTypeAlign(state.getTarget());
-    std::optional<int64_t> size = dl.getTypeSize(state.getTarget());
-    if (!align || !size)
-      return Error(kStructElemLayoutError);
-    offset = llvm::alignTo(offset, *align);
+  for (auto [offset, elType] : llvm::zip_equal(*offsets, *elementTypes)) {
     ErrorOr<TypedAttr> value =
         state.readAttributeFromMemory(addr + offset, elType);
     if (value.isError())
       return value.takeError();
     values.push_back(value.takeValue());
-    offset += *size;
   }
   return StructAttr::get(values, *this);
 }
@@ -1910,37 +1976,33 @@ static void projectToLayouts(TypedAttr &variadic) {
 /// If isMemoryOnly is null, uses BoolAttr(false).
 StructType StructType::get(MLIRContext *context, TypedAttr variadic,
                            TypedAttr isMemoryOnly, TypedAttr minAlignment,
-                           bool isParamPack, StructDomain domain) {
+                           StructDomain domain) {
   if (!isMemoryOnly)
     isMemoryOnly = BoolAttr::get(context, false);
   if (!minAlignment)
     minAlignment = IntegerAttr::get(IndexType::get(context), 1);
   if (domain == StructDomain::Layout)
     projectToLayouts(variadic);
-  return Base::get(context, variadic, isMemoryOnly, minAlignment, isParamPack,
-                   domain);
+  return Base::get(context, variadic, isMemoryOnly, minAlignment, domain);
 }
 
 StructType StructType::get(MLIRContext *context, TypedAttr variadic,
-                           TypedAttr isMemoryOnly, TypedAttr minAlignment,
-                           bool isParamPack) {
-  return get(context, variadic, isMemoryOnly, minAlignment, isParamPack,
+                           TypedAttr isMemoryOnly, TypedAttr minAlignment) {
+  return get(context, variadic, isMemoryOnly, minAlignment,
              StructDomain::Unset);
 }
 
 StructType StructType::getLayoutDomain(MLIRContext *context, TypedAttr variadic,
                                        TypedAttr isMemoryOnly,
-                                       TypedAttr minAlignment,
-                                       bool isParamPack) {
-  return get(context, variadic, isMemoryOnly, minAlignment, isParamPack,
+                                       TypedAttr minAlignment) {
+  return get(context, variadic, isMemoryOnly, minAlignment,
              StructDomain::Layout);
 }
 
 StructType StructType::getValueDomain(MLIRContext *context, TypedAttr variadic,
                                       TypedAttr isMemoryOnly,
-                                      TypedAttr minAlignment,
-                                      bool isParamPack) {
-  return get(context, variadic, isMemoryOnly, minAlignment, isParamPack,
+                                      TypedAttr minAlignment) {
+  return get(context, variadic, isMemoryOnly, minAlignment,
              StructDomain::Value);
 }
 
@@ -1981,7 +2043,7 @@ StructType StructType::getChecked(function_ref<InFlightDiagnostic()> emitError,
   TypedAttr variadic = convertTypesToVariadicAttr(context, types);
   TypedAttr isMemOnlyAttr = BoolAttr::get(context, isMemoryOnly);
   TypedAttr minAlignment = IntegerAttr::get(IndexType::get(context), 1);
-  if (failed(verify(emitError, variadic, isMemOnlyAttr, minAlignment, false,
+  if (failed(verify(emitError, variadic, isMemOnlyAttr, minAlignment,
                     StructDomain::Layout)))
     return {};
   return getLayoutDomain(context, variadic, isMemOnlyAttr, minAlignment);
@@ -1990,19 +2052,16 @@ StructType StructType::getChecked(function_ref<InFlightDiagnostic()> emitError,
 StructType StructType::getChecked(function_ref<InFlightDiagnostic()> emitError,
                                   MLIRContext *context, TypedAttr variadic,
                                   TypedAttr isMemoryOnly,
-                                  TypedAttr minAlignment, bool isParamPack,
-                                  StructDomain domain) {
+                                  TypedAttr minAlignment, StructDomain domain) {
   if (!isMemoryOnly)
     isMemoryOnly = BoolAttr::get(context, false);
   if (!minAlignment)
     minAlignment = IntegerAttr::get(IndexType::get(context), 1);
   if (domain == StructDomain::Layout)
     projectToLayouts(variadic);
-  if (failed(verify(emitError, variadic, isMemoryOnly, minAlignment,
-                    isParamPack, domain)))
+  if (failed(verify(emitError, variadic, isMemoryOnly, minAlignment, domain)))
     return {};
-  return Base::get(context, variadic, isMemoryOnly, minAlignment, isParamPack,
-                   domain);
+  return Base::get(context, variadic, isMemoryOnly, minAlignment, domain);
 }
 
 FailureOr<Type>
@@ -2120,6 +2179,109 @@ static ParseResult parseVariantTypes(AsmParser &p, TypedAttr &variadic) {
 
 static void printVariantTypes(AsmPrinter &p, TypedAttr variadic) {
   KGENParamPrinter::createDiagnosticPrinter().printVariantTypes(p, variadic);
+}
+
+UntaggedUnionType UntaggedUnionType::get(MLIRContext *ctx, TypedAttr variadic) {
+  // Both storage types erase metatype witnesses from concrete member lists.
+  return Base::get(ctx, VariantType::get(ctx, variadic).getVariadic());
+}
+
+UntaggedUnionType UntaggedUnionType::getFromBytecode(TypedAttr variadic) {
+  return Base::get(variadic.getContext(), variadic);
+}
+
+UntaggedUnionType
+UntaggedUnionType::getChecked(function_ref<InFlightDiagnostic()> emitError,
+                              MLIRContext *ctx, TypedAttr variadic) {
+  if (failed(verify(emitError, variadic)))
+    return {};
+  return get(ctx, variadic);
+}
+
+Type UntaggedUnionType::parse(AsmParser &p) {
+  auto loc = p.getCurrentLocation();
+  if (p.parseLess())
+    return {};
+  TypedAttr variadic;
+  if (succeeded(p.parseOptionalGreater())) {
+    auto listType = ParamListType::get(TypeType::get(p.getContext()));
+    variadic = ParamListAttr::get({}, listType);
+  } else if (parseVariantTypes(p, variadic) || p.parseGreater()) {
+    return {};
+  }
+  return getChecked([&] { return p.emitError(loc); }, p.getContext(), variadic);
+}
+
+void UntaggedUnionType::print(AsmPrinter &p) const {
+  p << '<';
+  auto members = dyn_cast<ParamListAttr>(getVariadic());
+  if (!members || !members.getValues().empty())
+    printVariantTypes(p, getVariadic());
+  p << '>';
+}
+
+LogicalResult
+UntaggedUnionType::verify(function_ref<InFlightDiagnostic()> emitError,
+                          TypedAttr variadic) {
+  auto list = dyn_cast<ParamListType>(variadic.getType());
+  auto metatype = list ? dyn_cast<ParameterTypeInterface>(list.getElementType())
+                       : ParameterTypeInterface();
+  if (!list || (!isTypeExprType(list.getElementType()) &&
+                (!metatype || !metatype.isMetaType())))
+    return emitError() << "union members must be a list of types";
+  return success();
+}
+
+std::optional<int64_t>
+UntaggedUnionType::getTypeSize(TargetInfoAttr target) const {
+  auto members = dyn_cast<ParamListAttr>(getVariadic());
+  if (!members)
+    return {};
+  int64_t size = 0;
+  for (TypedAttr member : members.getValues()) {
+    auto memberSize =
+        DataLayoutInterface::getTypeAllocSize(target, ParamType::get(member));
+    if (!memberSize)
+      return {};
+    size = std::max(size, *memberSize);
+  }
+  std::optional<int64_t> align = getTypeAlign(target);
+  if (!align)
+    return {};
+  return llvm::alignTo(size, *align);
+}
+
+std::optional<int64_t>
+UntaggedUnionType::getTypeAlign(TargetInfoAttr target) const {
+  auto members = dyn_cast<ParamListAttr>(getVariadic());
+  if (!members)
+    return {};
+  SmallVector<Type> types =
+      llvm::map_to_vector(members.getValues(), [](TypedAttr member) {
+        return ParamType::get(member);
+      });
+  return getMaxAlignmentAmongTypes(types, target);
+}
+
+ErrorOrSuccess UntaggedUnionType::writeTo(TypedAttr value, int64_t addr,
+                                          InterpreterState &state) const {
+  auto snapshot = dyn_cast<UntaggedUnionAttr>(value);
+  auto size = getTypeSize(state.getTarget());
+  if (!snapshot || !size)
+    return Error("cannot write unresolved untagged union field");
+  return state.writeMemoryFragments(addr, *size, snapshot.getFragments());
+}
+
+ErrorOr<TypedAttr> UntaggedUnionType::readFrom(int64_t addr,
+                                               InterpreterState &state) const {
+  auto size = getTypeSize(state.getTarget());
+  if (!size)
+    return Error("cannot read unresolved untagged union field");
+  auto fragments = state.readMemoryFragments(
+      addr, *size, PointerType::get(NoneType::get(getContext())));
+  if (fragments.isError())
+    return fragments.takeError();
+  return UntaggedUnionAttr::get(getContext(), *fragments, *this);
 }
 
 OptionalParseResult VariantType::parseValue(AsmParser &p,
@@ -2445,6 +2607,10 @@ std::optional<int64_t> SIMDType::getTypeSize(TargetInfoAttr target) const {
   case KGENDType::index:
   case KGENDType::uindex:
     return llvm::divideCeil(target.resolveIndexBitWidth() * *size, CHAR_BIT);
+  case KGENDType::kBool:
+    // A bool vector is packed one bit per element, as LLVM lays out
+    // `vector<N x i1>` in memory. A scalar bool takes one byte.
+    return llvm::divideCeil(*size, CHAR_BIT);
   default:
     break;
   }
@@ -2456,12 +2622,16 @@ std::optional<int64_t> SIMDType::getTypeSize(TargetInfoAttr target) const {
 }
 
 std::optional<int64_t> SIMDType::getTypeAlign(TargetInfoAttr target) const {
-  // FIXME: this is inconsistent with the alignment after lowering to LLVM.
-  // e.g., Scalar<Int256> will have 32 byte alignment, but i256 in llvm has 16
-  // bytes alignment, this seems fine as the KGEN alignment is larger, but we
-  // could end up allocating a larger-than-necessary heap memory. Besides, it
-  // also cause value mismatch between `sizeof[T]()` and
-  // `unsafe_pointer[T] + 1 - unsafe_pointer[T]`.
+  // The alignment of SIMD is the size rounded up to a power of two, on all
+  // targets. Note that depending on the underlying LLVM target, this could end
+  // up more than the required LLVM ABI alignment of the lowered type:
+  //
+  //   !kgen.simd<si64> has size_of = 8, align_of = 8
+  //
+  // When lowered to LLVM that type would end up as i64. The LLVM data layout
+  // *may* only require i64 to align to 4 bytes (e.g., if it were the default
+  // data layout of i64:32:64). We must carry the KGEN alignment through the IR
+  // regardless to preserve semantics.
   if (std::optional<int64_t> size = getTypeSize(target))
     return std::max((int64_t)llvm::PowerOf2Ceil(*size), (int64_t)1);
   return {};
@@ -2484,15 +2654,15 @@ ErrorOrSuccess SIMDType::writeTo(TypedAttr value, int64_t addr,
 
   ArrayRef<DTypeValue> values = sv.getValues();
 
-  // Integer dtypes s/ui1/2/4 are densely packed. Handle them here.
-  if (dtype.isInt()) {
-    unsigned bitWidth = dtype.getIntegerWidthInBits();
+  // Bool and integer dtypes s/ui1/2/4 are densely packed. Handle them here.
+  if (dtype.isInt() || dtype.isBool()) {
+    unsigned bitWidth = dtype.isBool() ? 1 : dtype.getIntegerWidthInBits();
     if (bitWidth < CHAR_BIT) {
       assert(CHAR_BIT % bitWidth == 0);
       for (unsigned i = 0, e = values.size(); i != e;) {
         APInt value(CHAR_BIT, 0);
         for (unsigned j = 0; j != CHAR_BIT && i != e; j += bitWidth, ++i)
-          value |= values[i].getIntVal().zext(CHAR_BIT).shl(j);
+          value |= values[i].getIntVal().trunc(bitWidth).zext(CHAR_BIT).shl(j);
         llvm::StoreIntToMemory(value, data++, 1);
       }
       return success();
@@ -2518,17 +2688,22 @@ ErrorOr<TypedAttr> SIMDType::readFrom(int64_t addr,
   auto *data = reinterpret_cast<const uint8_t *>(*mem);
   int64_t count = *getResolvedSize();
 
-  // Integer dtypes s/ui1/2/4 are densely packed. Handle them here.
-  if (dtype.isInt()) {
-    unsigned bitWidth = dtype.getIntegerWidthInBits();
+  // Bool and integer dtypes s/ui1/2/4 are densely packed. Handle them here.
+  if (dtype.isInt() || dtype.isBool()) {
+    unsigned bitWidth = dtype.isBool() ? 1 : dtype.getIntegerWidthInBits();
     if (bitWidth < CHAR_BIT) {
       assert(CHAR_BIT % bitWidth == 0);
       SmallVector<DTypeValue> values;
       for (unsigned i = 0; i != count;) {
         APInt value(CHAR_BIT, 0);
         llvm::LoadIntFromMemory(value, data++, 1);
-        for (unsigned j = 0; j != CHAR_BIT && i != count; j += bitWidth, ++i)
-          values.emplace_back(value.lshr(j).trunc(bitWidth), dtype);
+        for (unsigned j = 0; j != CHAR_BIT && i != count; j += bitWidth, ++i) {
+          APInt elt = value.lshr(j).trunc(bitWidth);
+          if (dtype.isBool())
+            values.emplace_back(!elt.isZero(), dtype);
+          else
+            values.emplace_back(elt, dtype);
+        }
       }
       return SIMDAttr::get(values, *this);
     }

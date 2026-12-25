@@ -97,13 +97,13 @@ struct Bounds(ImplicitlyCopyable, Movable) invariant self.lo <= self.hi:
         self.lo = lo
 
 
-def ok_guarded_write(p: Pointer[Bounds, MutUntrackedOrigin])
+def ok_guarded_write(p: Pointer[Bounds, MutUnsafeUntrackedOrigin])
     requires p._extent() >= 1:
     if p[].hi >= 0:
         p[].lo = 0  # `hi` is what the guard read
 
 
-def ok_guarded_method(p: Pointer[Bounds, MutUntrackedOrigin])
+def ok_guarded_method(p: Pointer[Bounds, MutUnsafeUntrackedOrigin])
     requires p._extent() >= 1:
     if p[].hi >= 0:
         p[].set_lo(0)
@@ -131,14 +131,14 @@ def bad_write_behind_pointer(a: Int):
     p.unsafe_free()
 
 
-def bad_unguarded_write(p: Pointer[Bounds, MutUntrackedOrigin])
+def bad_unguarded_write(p: Pointer[Bounds, MutUnsafeUntrackedOrigin])
     requires p._extent() >= 1:
     p[].lo = 0  # `hi` may be negative
 
 
 def bad_write_between(
-    p: Pointer[Bounds, MutUntrackedOrigin],
-    q: Pointer[Bounds, MutUntrackedOrigin],
+    p: Pointer[Bounds, MutUnsafeUntrackedOrigin],
+    q: Pointer[Bounds, MutUnsafeUntrackedOrigin],
 )
     requires p._extent() >= 1 and q._extent() >= 1:
     if p[].hi >= 0:

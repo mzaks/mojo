@@ -80,7 +80,7 @@ from std.utils.index import Index
 
 def swiglu_reference(
     full_ptr: ImmPointer[Float32, _],
-    ref_ptr: MutPointer[BFloat16, MutAnyOrigin],
+    ref_ptr: MutPointer[BFloat16, _],
     M: Int,
     N: Int,
 ):
@@ -92,8 +92,8 @@ def swiglu_reference(
     var H = N // 2
     for m in range(M):
         for h in range(H):
-            var gate = full_ptr[m * N + 2 * h]
-            var up = full_ptr[m * N + 2 * h + 1]
+            var gate = full_ptr.unsafe_offset(m * N + 2 * h)[]
+            var up = full_ptr.unsafe_offset(m * N + 2 * h + 1)[]
             var sigmoid = recip(Float32(1.0) + exp(-gate))
             var result = gate * sigmoid * up
             ref_ptr.unsafe_store(m * H + h, result.cast[.bfloat16]())
@@ -170,9 +170,7 @@ def test_swiglu[
     ctx.enqueue_copy(full_host_buf, full_device)
     ctx.synchronize()
 
-    swiglu_reference(
-        full_host._storage, c_ref._storage.as_unsafe_any_origin(), M, N
-    )
+    swiglu_reference(full_host._storage, c_ref._storage, M, N)
 
     var c_tensor = TileTensor(c_device, c_shape)
     matmul_swiglu_dispatch_sm100[config](c_tensor, a_tensor, b_tensor, ctx)

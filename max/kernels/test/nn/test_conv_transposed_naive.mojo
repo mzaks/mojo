@@ -38,7 +38,7 @@ def test_convtranspose_pads():
 
     comptime input_layout = row_major[1, 1, 3, 3, 1]()
     var input_stack = Array[Scalar[type], input_layout.product()](
-        fill_with=lambda (i: Int) -> Scalar[type]: Float32(i)
+        fill_with=lambda i: Float32(i)
     )
     var input_stack_ptr: MutPointer[
         Scalar[type], origin_of(input_stack)
@@ -69,11 +69,11 @@ def test_convtranspose_pads():
         output.reshape(row_major(Coord(IndexList[5](1, 1, 7, 3, 2)))),
         input.reshape(row_major(Coord(IndexList[5](1, 1, 3, 3, 1)))),
         filter.reshape(row_major(Coord(IndexList[5](1, 3, 3, 2, 1)))),
-        stride,
-        dilation,
-        pad_d,
-        pad_h,
-        pad_w,
+        Coord(stride),
+        Coord(dilation),
+        Coord(pad_d),
+        Coord(pad_h),
+        Coord(pad_w),
     )
 
     print()
@@ -103,7 +103,7 @@ def test_convtranspose():
 
     comptime input_layout = row_major[1, 1, 3, 3, 1]()
     var input_stack = Array[Scalar[type], input_layout.product()](
-        fill_with=lambda (i: Int) -> Scalar[type]: Float32(i)
+        fill_with=lambda i: Float32(i)
     )
     var input_stack_ptr: MutPointer[
         Scalar[type], origin_of(input_stack)
@@ -134,11 +134,11 @@ def test_convtranspose():
         output.reshape(row_major(Coord(IndexList[5](1, 1, 5, 5, 2)))),
         input.reshape(row_major(Coord(IndexList[5](1, 1, 3, 3, 1)))),
         filter.reshape(row_major(Coord(IndexList[5](1, 3, 3, 2, 1)))),
-        stride,
-        dilation,
-        pad_d,
-        pad_h,
-        pad_w,
+        Coord(stride),
+        Coord(dilation),
+        Coord(pad_d),
+        Coord(pad_h),
+        Coord(pad_w),
     )
 
     print()
@@ -206,11 +206,11 @@ def test_convtranspose_dilation():
         output.reshape(row_major(Coord(IndexList[5](1, 1, 5, 5, 1)))),
         input.reshape(row_major(Coord(IndexList[5](1, 1, 3, 3, 1)))),
         filter.reshape(row_major(Coord(IndexList[5](1, 2, 2, 1, 1)))),
-        stride,
-        dilation,
-        pad_d,
-        pad_h,
-        pad_w,
+        Coord(stride),
+        Coord(dilation),
+        Coord(pad_d),
+        Coord(pad_h),
+        Coord(pad_w),
     )
 
     print()
@@ -250,7 +250,7 @@ def test_convtranspose_attributes():
 
     comptime input_layout = row_major[1, 1, 3, 3, 1]()
     var input_stack = Array[Scalar[type], input_layout.product()](
-        fill_with=lambda (i: Int) -> Scalar[type]: Float32(i)
+        fill_with=lambda i: Float32(i)
     )
     var input_stack_ptr: MutPointer[
         Scalar[type], origin_of(input_stack)
@@ -281,11 +281,11 @@ def test_convtranspose_attributes():
         output.reshape(row_major(Coord(IndexList[5](1, 1, 10, 8, 2)))),
         input.reshape(row_major(Coord(IndexList[5](1, 1, 3, 3, 1)))),
         filter.reshape(row_major(Coord(IndexList[5](1, 3, 3, 2, 1)))),
-        stride,
-        dilation,
-        pad_d,
-        pad_h,
-        pad_w,
+        Coord(stride),
+        Coord(dilation),
+        Coord(pad_d),
+        Coord(pad_h),
+        Coord(pad_w),
     )
 
     print()

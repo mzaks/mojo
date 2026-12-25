@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import statistics
 import warnings
 from collections.abc import Mapping, Sequence
@@ -29,6 +30,7 @@ from max.benchmark.benchmark_shared.metrics import (
     PixelGenAggregates,
     RatePercentileMetrics,
     RequestRecord,
+    RunTokenRates,
     SpecDecodeStats,
     StandardPercentileMetrics,
     TextGenAggregates,
@@ -40,12 +42,10 @@ from max.benchmark.benchmark_shared.request import (
     PixelGenerationRequestFuncOutput,
     RequestFuncOutput,
     ServerTokenStats,
+    compute_chunk_tpots,
     measured_window_duration,
 )
-from max.benchmark.benchmark_shared.steady_state import (
-    detect_steady_state,
-    reject_metric_outliers,
-)
+from max.benchmark.benchmark_shared.steady_state import detect_steady_state
 from max.profiler.cpu import CPUMetrics
 from transformers import PreTrainedTokenizerBase
 
@@ -318,7 +318,6 @@ def calculate_metrics(
     metrics_by_endpoint: Mapping[str, ParsedMetrics] | None = None,
     *,
     gpu_device_groups: Mapping[str, str] | None = None,
-    reject_outliers: bool = False,
     record_request_text: bool = False,
     all_outputs: Sequence[RequestFuncOutput] | None = None,
     goodput_targets: GoodputTargets | None = None,
@@ -330,6 +329,16 @@ def calculate_metrics(
     ``text_data.total_tokens_per_second_per_gpu`` and is stored on the
     result. ``None`` leaves both unreported.
     """
+    # A caller that builds metrics straight from request outputs skips the
+    # post-run pass that turns these offsets into TPOT. Say so, rather than
+    # report a run whose per-chunk TPOT quietly went missing. One end offset
+    # describes no interval, so a single-chunk response has no TPOT to lose.
+    if any(len(output.pending_tpot_ends) > 1 for output in outputs):
+        logger.warning(
+            "Some responses still carry per-chunk TPOT offsets, so"
+            " compute_chunk_tpots() did not run and their per-chunk TPOT is"
+            " missing from these metrics."
+        )
     actual_output_lens: list[int] = []
     failures = 0
     failed_responses: list[RequestFuncOutput] = []
@@ -602,12 +611,9 @@ def calculate_metrics(
         else None
     )
 
-    # Interactivity, from the unrejected per-request series: the published
-    # figures apply no outlier rejection, so they must not inherit the
-    # steady-state path's. ``tpots`` here is still the raw series; the
-    # rejection block below rebinds it for ``tpot_ms``. Like the other
-    # per-request metrics these cover the measured (skip-trimmed) requests,
-    # while the per-GPU throughput below spans all successful requests.
+    # Interactivity covers the measured (skip-trimmed) requests, like the
+    # other per-request metrics, while the per-GPU throughput below spans
+    # all successful requests.
     interactivity = interactivity_from_per_request_durations(content_itls)
     full_response_interactivity = interactivity_from_per_request_durations(
         tpots
@@ -650,23 +656,6 @@ def calculate_metrics(
         else None
     )
 
-    # Per-request outlier rejection via Iglewicz-Hoaglin modified z-score.
-    # Applied independently to each latency series so one noisy metric
-    # doesn't mask a clean one. Only active when the caller opts in
-    # (steady-state window path); the default head/tail trim path leaves
-    # all series unchanged.
-    if reject_outliers:
-        ttft_keep = reject_metric_outliers(ttfts)
-        tpot_keep = reject_metric_outliers(tpots)
-        itl_keep = reject_metric_outliers(itls)
-        latency_keep = reject_metric_outliers(latencies)
-        ttfts = [v for v, k in zip(ttfts, ttft_keep, strict=False) if k]
-        tpots = [v for v, k in zip(tpots, tpot_keep, strict=False) if k]
-        itls = [v for v, k in zip(itls, itl_keep, strict=False) if k]
-        latencies = [
-            v for v, k in zip(latencies, latency_keep, strict=False) if k
-        ]
-
     text_data = TextGenAggregates(
         duration=measured_duration,
         completed=measured_count,
@@ -674,8 +663,7 @@ def calculate_metrics(
         request_throughput=measured_count / measured_duration,
         excluded_successful=total_successful - measured_count,
         # Over the same requests and window as ``request_throughput``, so
-        # the two rates compare directly. Taken before outlier rejection,
-        # which drops samples from the latency series, not requests.
+        # the two rates compare directly.
         goodput_ttft_ms=goodput_targets.ttft_ms if goodput_targets else None,
         goodput_tpot_ms=goodput_targets.tpot_ms if goodput_targets else None,
         goodput_e2el_ms=goodput_targets.e2el_ms if goodput_targets else None,
@@ -929,6 +917,130 @@ def _session_sort_key(sid: str) -> tuple[int, int, str]:
         return (1, 0, sid)
 
 
+def _nearest_rank(counts: Mapping[int, int], quantile: float) -> float:
+    """Returns the nearest-rank *quantile* of a ``{value: count}`` multiset."""
+    rank = math.ceil(quantile * sum(counts.values()))
+    seen = 0
+    for value in sorted(counts):
+        seen += counts[value]
+        if seen >= rank:
+            return float(value)
+    return float(max(counts))
+
+
+def _stream_read_stats(
+    outputs: Sequence[BaseRequestFuncOutput],
+) -> tuple[int, int, int, float, float] | None:
+    """Pools the client's socket reads and the text events each one carried.
+
+    Returns ``(reads, bunched_reads, max, p99, mean)`` over the reads that
+    carried generated text, or ``None`` when no request streamed any: a run
+    with nothing to say must not report zeros that read as measurements.
+    """
+    counts: dict[int, int] = {}
+    for output in outputs:
+        if not isinstance(output, RequestFuncOutput):
+            continue
+        for size, reads in output.stream_events_per_read.items():
+            counts[size] = counts.get(size, 0) + reads
+    reads_total = sum(counts.values())
+    if not reads_total:
+        return None
+    return (
+        reads_total,
+        sum(n for size, n in counts.items() if size > 1),
+        max(counts),
+        _nearest_rank(counts, 0.99),
+        sum(size * n for size, n in counts.items()) / reads_total,
+    )
+
+
+def _itl_unresolved(outputs: Sequence[BaseRequestFuncOutput]) -> int:
+    """Counts the text events a request's first read left without an ITL.
+
+    A request's first text read gives its other text events no gap to measure,
+    so its sample count falls short of one per text event after the first. This
+    is that shortfall, over the outputs whose ITL the run reports.
+    """
+    return sum(
+        output.itl_unresolved
+        for output in outputs
+        if isinstance(output, RequestFuncOutput)
+    )
+
+
+def run_cache_hit_rate(
+    outputs: Sequence[BaseRequestFuncOutput],
+) -> float | None:
+    """Prefix-cache hit rate over every completed request of a run.
+
+    Unlike ``global_cached_token_rate`` this keeps the requests that the
+    head/tail trim and steady-state detection drop, so it covers the same
+    window as the server's own counters.
+
+    Args:
+        outputs: The run's request outputs.
+
+    Returns:
+        Cached prompt tokens over prompt tokens, or None when no request's
+        usage carried cached-token counts.
+    """
+    cached = prompt = 0
+    for o in outputs:
+        if not isinstance(o, RequestFuncOutput) or not o.success:
+            continue
+        stats = o.server_token_stats
+        if stats.cached_tokens_reported and stats.prompt_tokens:
+            cached += stats.cached_tokens
+            prompt += stats.prompt_tokens
+    return cached / prompt if prompt else None
+
+
+def run_token_rates(
+    outputs: Sequence[BaseRequestFuncOutput], duration_s: float
+) -> RunTokenRates | None:
+    """Uncached input and output tokens per minute over a whole run.
+
+    Covers the completed requests ``run_cache_hit_rate`` does, so the rates
+    describe the load the server carried over ``duration_s``. Unlike the hit
+    rate, it needs every completed request's counts, including one that
+    reports no prompt tokens.
+
+    Args:
+        outputs: The run's request outputs.
+        duration_s: The run's wall-clock duration.
+
+    Returns:
+        The rates, or None when no request completed, a completed request's
+        usage lacked a prompt, cached or completion count, or a request
+        reported more cached than prompt tokens. Such a request would make
+        the rates read wrong rather than unknown.
+    """
+    if duration_s <= 0:
+        return None
+    uncached = output = completed = 0
+    for o in outputs:
+        if not isinstance(o, RequestFuncOutput) or not o.success:
+            continue
+        stats = o.server_token_stats
+        if (
+            not stats.cached_tokens_reported
+            or stats.prompt_tokens is None
+            or stats.completion_tokens is None
+            or stats.cached_tokens > stats.prompt_tokens
+        ):
+            return None
+        uncached += stats.prompt_tokens - stats.cached_tokens
+        output += stats.completion_tokens
+        completed += 1
+    if not completed:
+        return None
+    per_minute = 60.0 / duration_s
+    return RunTokenRates(
+        uncached_input=uncached * per_minute, output=output * per_minute
+    )
+
+
 def build_text_generation_result(
     *,
     outputs: Sequence[BaseRequestFuncOutput],
@@ -950,6 +1062,7 @@ def build_text_generation_result(
     steady_state_filtering: bool = True,
     goodput_targets: GoodputTargets | None = None,
     num_gpus: int | None = None,
+    disable_tqdm: bool | None = None,
 ) -> BenchmarkResult:
     """Compute metrics and build the result for text-generation tasks.
 
@@ -960,23 +1073,24 @@ def build_text_generation_result(
       succeeded keeps them, so it still reports and fails on its failures.
     - Run MAD-based steady-state detection (``detect_steady_state``),
       unless ``steady_state_filtering`` is ``False``.
-    - If detection succeeds: compute metrics over the detected steady-state
-      window with ``skip_first=0``, ``skip_last=0``, and per-request
-      outlier rejection via the Iglewicz-Hoaglin modified z-score
-      (``reject_outliers=True``). Duration is the wall-clock span of the
-      window (first submit to last complete of the window requests).
+    - If detection succeeds: compute metrics over every request in the
+      detected steady-state window, with ``skip_first=0`` and
+      ``skip_last=0``. Duration is the wall-clock span of the window (first
+      submit to last complete of the window requests).
     - If detection is disabled, skipped (concurrency==1) or fails: fall back
-      to the full-run path with the caller-supplied head/tail trim and no
-      outlier rejection. This guarantees identical behavior to the previous
-      implementation for non-steady-state runs. When disabled,
-      ``steady_state_mode`` is ``"disabled"`` and the other detection
-      diagnostics are ``None``.
+      to the full-run path with the caller-supplied head/tail trim. When
+      disabled, ``steady_state_mode`` is ``"disabled"`` and the other
+      detection diagnostics are ``None``.
 
     Lightweight detection diagnostics (``steady_state_detected``,
-    ``steady_state_window_count``, ``steady_state_mode``,
-    ``steady_state_warning``, ``num_outliers_rejected``) are attached to
-    the returned ``BenchmarkResult`` for observability without duplicating
-    the full metric set.
+    ``steady_state_window_count``, ``steady_state_mode`` and
+    ``steady_state_warning``) are attached to the returned
+    ``BenchmarkResult`` for observability without duplicating the full
+    metric set. So are the client's socket-read statistics
+    (``stream_reads``, ``stream_reads_bunched``, ``events_per_read_*``,
+    ``itl_unresolved``), which say whether the ITLs came from one event per
+    read or from reads the client fell behind on, and how many text events a
+    read left without a sample.
 
     Per-request server token stats are attached grouped by session (numeric
     session ids in integer order) when ``outputs_by_session`` is given, else
@@ -989,12 +1103,20 @@ def build_text_generation_result(
     ``num_gpus`` (the number of GPUs the server used) derives
     ``text_data.total_tokens_per_second_per_gpu`` and is stored on the
     result; ``None`` leaves both unreported.
+
+    ``disable_tqdm`` hides the per-chunk TPOT progress bar; ``None``
+    autodetects.
     """
     if not _is_text_generation_outputs(outputs):
         raise TypeError(
             "Expected all outputs to be RequestFuncOutput"
             " in text-generation benchmark flow."
         )
+
+    # Tokenizing the recorded chunks here, rather than per chunk on the event
+    # loop, keeps the client out of the way of the streams it measures. It has
+    # to run before steady-state detection, which reads ``tpot``.
+    compute_chunk_tpots(outputs, tokenizer, disable_tqdm=disable_tqdm)
 
     # FIXME (CENG-1381): Failed requests are excluded so that replies the server
     # ends without any text don't fail the run. Remove this once those replies
@@ -1008,6 +1130,28 @@ def build_text_generation_result(
             len(failed),
         )
         metric_outputs = [o for o in outputs if o.success or o.cancelled]
+
+    # Over the same outputs the other metrics use, so a failed request's reads
+    # do not skew them.
+    read_stats = _stream_read_stats(metric_outputs)
+    itl_unresolved: int | None = None
+    if read_stats is None:
+        (
+            stream_reads,
+            stream_reads_bunched,
+            events_per_read_max,
+            events_per_read_p99,
+            events_per_read_mean,
+        ) = (None, None, None, None, None)
+    else:
+        (
+            stream_reads,
+            stream_reads_bunched,
+            events_per_read_max,
+            events_per_read_p99,
+            events_per_read_mean,
+        ) = read_stats
+        itl_unresolved = _itl_unresolved(metric_outputs)
 
     steady = (
         detect_steady_state(metric_outputs, max_concurrency=max_concurrency)
@@ -1025,8 +1169,6 @@ def build_text_generation_result(
         mode = steady.mode
     else:
         mode = None
-
-    num_outliers_rejected: int | None = 0 if steady is not None else None
 
     if steady is not None and steady.detected:
         # Build the steady-state sub-list and compute its wall-clock span.
@@ -1068,8 +1210,8 @@ def build_text_generation_result(
             else ""
         )
         logger.info(
-            "Post-run steady-state analysis (informational, reported as"
-            f" ss_* metrics): window of {steady.steady_state_count} valid"
+            "Steady-state filtering: reporting a window of"
+            f" {steady.steady_state_count} valid"
             f" requests (dispatch range [{steady.start_index},"
             f" {steady.end_index}){span_note};"
             f" {steady.total_requests} total valid in the run)"
@@ -1090,23 +1232,10 @@ def build_text_generation_result(
             metrics_by_endpoint=metrics_by_endpoint,
             gpu_device_groups=gpu_device_groups,
             kv_block_size=kv_block_size,
-            reject_outliers=True,
             record_request_text=record_request_text,
             all_outputs=outputs,
             goodput_targets=goodput_targets,
             num_gpus=num_gpus,
-        )
-
-        # Diagnostic: number of per-request TTFT outliers rejected in the
-        # steady-state window. TTFT is the headline steady-state metric and
-        # is one value per request, so this count is bounded by the request
-        # count and directly interpretable (a step-level count over per-chunk
-        # ITL/TPOT series would be far larger than the request count and
-        # misleading as a headline diagnostic).
-        _active = [o for o in ss_outputs if o.success and not o.cancelled]
-        _ss_ttfts = [o.ttft for o in _active if o.ttft is not None]
-        num_outliers_rejected = sum(
-            1 for keep in reject_metric_outliers(_ss_ttfts) if not keep
         )
 
     else:
@@ -1144,7 +1273,6 @@ def build_text_generation_result(
             metrics_by_endpoint=metrics_by_endpoint,
             gpu_device_groups=gpu_device_groups,
             kv_block_size=kv_block_size,
-            reject_outliers=False,
             record_request_text=record_request_text,
             all_outputs=outputs,
             goodput_targets=goodput_targets,
@@ -1167,18 +1295,21 @@ def build_text_generation_result(
     else:
         aggregate_server_stats = [out.server_token_stats for out in outputs]
 
-    return text_metrics.model_copy(
-        update={
-            "session_server_stats": session_server_stats,
-            "aggregate_server_stats": aggregate_server_stats,
-            "steady_state_detected": steady.detected if steady else None,
-            "steady_state_window_count": (
-                steady.steady_state_count if steady else None
-            ),
-            "steady_state_mode": mode,
-            "steady_state_warning": steady.warning if steady else None,
-            "num_outliers_rejected": num_outliers_rejected,
-            "spec_decode_stats": spec_decode_stats,
-            "task_type": "text",
-        }
+    return text_metrics.updated(
+        session_server_stats=session_server_stats,
+        aggregate_server_stats=aggregate_server_stats,
+        steady_state_detected=steady.detected if steady else None,
+        steady_state_window_count=(
+            steady.steady_state_count if steady else None
+        ),
+        steady_state_mode=mode,
+        steady_state_warning=steady.warning if steady else None,
+        stream_reads=stream_reads,
+        stream_reads_bunched=stream_reads_bunched,
+        events_per_read_max=events_per_read_max,
+        events_per_read_p99=events_per_read_p99,
+        events_per_read_mean=events_per_read_mean,
+        itl_unresolved=itl_unresolved,
+        spec_decode_stats=spec_decode_stats,
+        task_type="text",
     )

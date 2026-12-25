@@ -33,14 +33,20 @@ import os
 import re
 import statistics
 import sys
+import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence, Sized
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Protocol
+from typing import Any, Protocol, TextIO
 
-from openai import BadRequestError, OpenAI, UnprocessableEntityError
+from openai import (
+    BadRequestError,
+    OpenAI,
+    RateLimitError,
+    UnprocessableEntityError,
+)
 from tqdm import tqdm
 
 # Root identity preamble that MiniMax prepends to every request in their own
@@ -83,7 +89,9 @@ class GenParams:
     ``top_p``, ``seed``, and ``chat_template_kwargs`` are ``Optional``: ``None``
     omits the field entirely (server default). Judges pass ``top_p=None`` since
     they send no ``top_p``. ``return_token_ids`` changes what the server
-    returns, not what it generates.
+    returns, not what it generates. ``rate_limit_retry_s`` is how long
+    :func:`chat_completion` keeps resending a request that the endpoint
+    refused with HTTP 429; 0 sends it once.
     """
 
     max_tokens: int = 98304
@@ -92,6 +100,7 @@ class GenParams:
     seed: int | None = None
     chat_template_kwargs: dict[str, Any] | None = None
     return_token_ids: bool = RETURN_TOKEN_IDS
+    rate_limit_retry_s: float = 0.0
 
 
 def make_client(base_url: str, api_key: str | None = None) -> OpenAI:
@@ -173,20 +182,48 @@ def chat_completion(
     gets the request again without it. The field is also turned off in
     ``params``, which every request of a run shares, so the run goes on
     without token IDs instead of failing every request.
+
+    With ``params.rate_limit_retry_s`` set, a request refused with HTTP 429 is
+    sent again after a backoff until that many seconds have passed. A 429
+    means the gateway or the server refused the request before it started,
+    so unlike other retries this one cannot leave a generation running.
     """
     sent_token_ids = params.return_token_ids
     try:
-        return client.chat.completions.create(
-            **build_chat_kwargs(model, messages, params)
-        )
+        return _create_retrying_429(client, model, messages, params)
     except (BadRequestError, UnprocessableEntityError) as e:
         if not sent_token_ids or "return_token_ids" not in str(e):
             raise
         print(f"::warning::Continuing without token IDs: {e}")
         params.return_token_ids = False
-        return client.chat.completions.create(
-            **build_chat_kwargs(model, messages, params)
-        )
+        return _create_retrying_429(client, model, messages, params)
+
+
+#: First and largest wait between HTTP 429 retries; the wait doubles.
+RATE_LIMIT_BACKOFF_S = (5.0, 60.0)
+
+
+def _create_retrying_429(
+    client: ChatClient,
+    model: str,
+    messages: Sequence[Mapping[str, Any]],
+    params: GenParams,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> Any:
+    deadline = clock() + params.rate_limit_retry_s
+    delay, max_delay = RATE_LIMIT_BACKOFF_S
+    while True:
+        try:
+            return client.chat.completions.create(
+                **build_chat_kwargs(model, messages, params)
+            )
+        except RateLimitError:
+            remaining = deadline - clock()
+            if remaining <= 0:
+                raise
+            sleep(min(delay, remaining))
+            delay = min(delay * 2, max_delay)
 
 
 def reasoning_text(message: Any) -> str | None:
@@ -245,10 +282,11 @@ def dump_config(
     os.makedirs(out_dir, exist_ok=True)
     # return_token_ids is left out: chat_completion can turn it off after this
     # is written, so each row's completion_token_ids records what came back.
+    # rate_limit_retry_s changes how the client waits, not what it sends.
     sent = {
         k: v
         for k, v in dataclasses.asdict(params).items()
-        if k != "return_token_ids"
+        if k not in ("return_token_ids", "rate_limit_retry_s")
     }
     config = {
         "argv": sys.argv[1:],
@@ -355,6 +393,7 @@ RESUME_NEUTRAL_OPTIONS = frozenset(
         "resume",
         "metric_prefix",
         "dataset_file",
+        "rate_limit_retry_s",
     }
 )
 
@@ -416,21 +455,52 @@ def _row_key(row: Mapping[str, Any]) -> tuple[object, object]:
     return row.get("repeat_index"), row.get("prompt_index")
 
 
-def _load_finished_rows(path: str) -> list[dict[str, Any]]:
-    """Reads the rows of a previous run that completed without an error."""
+def _load_rows(path: str) -> list[dict[str, Any]]:
+    """Reads the rows of a previous run."""
     if not os.path.exists(path):
         return []
     rows = []
     with open(path) as f:
         for line in f:
             try:
-                row = json.loads(line)
+                rows.append(json.loads(line))
             except json.JSONDecodeError:
                 # The last line of a killed run can be cut off mid-write.
                 continue
-            if "error" not in row:
-                rows.append(row)
     return rows
+
+
+def _replace_rows(path: str, rows: Sequence[Mapping[str, Any]]) -> TextIO:
+    """Replaces ``path`` with ``rows`` and opens it to append more.
+
+    The rows go to a temporary file that then replaces ``path``, so a kill
+    during the write leaves the old file whole.
+    """
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        for r in rows:
+            f.write(json.dumps(r) + "\n")
+    os.replace(tmp, path)
+    return open(path, "a")
+
+
+#: Retry rounds :func:`run_parallel` runs after its main pass, for the items
+#: that errored; ``EVAL_RETRY_ROUNDS`` overrides it and 0 turns retries off.
+DEFAULT_RETRY_ROUNDS = 3
+
+#: Wait before the first retry round; it doubles each round. A request that
+#: failed at the client can leave its generation running on the server, so
+#: retrying at once would hold KV cache twice (see :func:`make_client`).
+RETRY_FIRST_WAIT_S = 60.0
+
+
+def count_retried(results: Sequence[Mapping[str, Any]]) -> int:
+    """Counts the rows that took more than one attempt in :func:`run_parallel`.
+
+    A retried row that then answered scores like any other, so this is how a
+    run shows that its endpoint failed requests.
+    """
+    return sum(1 for r in results if r.get("attempts", 1) > 1)
 
 
 def run_parallel(
@@ -441,37 +511,59 @@ def run_parallel(
     desc: str,
     out_dir: str | None = None,
     resume: bool = False,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> tuple[list[dict[str, Any]], int]:
     """Runs ``fn`` over ``items`` on a thread pool with a tqdm progress bar.
 
     On error, ``on_error(item, exc)`` builds a row that is RECORDED (never
     dropped) so dropping the hardest items can't inflate accuracy.
 
+    After the main pass, the items that errored run again from the start, in
+    up to ``EVAL_RETRY_ROUNDS`` rounds (:data:`DEFAULT_RETRY_ROUNDS`). Each
+    round first waits :data:`RETRY_FIRST_WAIT_S`, doubled each round. A seeded
+    item sends the same request again, so a failure the request itself causes
+    comes back. An item that still errors after the last round keeps its
+    error row.
+
     Every row gets a ``timestamp``: when a worker picked up its item, which
-    is when its request was sent, as a UTC ISO 8601 string.
+    is when its request was sent, as a UTC ISO 8601 string. Every row also
+    gets ``attempts``, the number of finished sends of its item (1 for the
+    first try); a send still in flight when the process dies leaves no row and
+    is not counted. :func:`count_retried` counts the rows that needed more
+    than one.
 
     When ``out_dir`` is set, each row is written to ``results.jsonl`` and
     flushed as soon as its future resolves, so a killed/crashed run still
     leaves every completed sample on disk rather than losing everything
     because the file would otherwise only be written after the slowest
-    request finishes.
+    request finishes. An item sent again keeps its errored row in the file
+    until the round ends, so a kill keeps its attempt count; the file is then
+    rewritten to the last row of each item.
 
     With ``resume``, rows already in ``results.jsonl`` that finished without
-    an error are kept and their items skipped; errored rows are retried.
-    Items match rows by ``(repeat_index, prompt_index)`` counted as a
-    multiset, so duplicated ``--row-ids`` resume correctly. Check the run's
-    config with :func:`prepare_out_dir` first.
+    an error are kept, with their ``attempts``, and their items skipped;
+    errored rows are retried, and their items' attempts count on from the
+    errored row's. Items match rows by ``(repeat_index, prompt_index)``
+    counted as a multiset, so duplicated ``--row-ids`` resume correctly.
+    Check the run's config with :func:`prepare_out_dir` first.
 
     Returns:
-        A ``(results, errors)`` tuple. ``errors`` counts only this process's
-        errors, since a previous run's errored rows are retried.
+        A ``(results, errors)`` tuple. ``errors`` counts the rows that still
+        errored after the last round.
 
     Raises:
-        ValueError: ``resume`` is set without ``out_dir``.
+        ValueError: ``resume`` is set without ``out_dir``, or
+            ``EVAL_RETRY_ROUNDS`` is negative.
     """
-    results: list[dict[str, Any]] = []
-    errors = 0
-    out_f = None
+    rounds = int(os.environ.get("EVAL_RETRY_ROUNDS") or DEFAULT_RETRY_ROUNDS)
+    if rounds < 0:
+        # A negative count would skip the main pass too.
+        raise ValueError(f"EVAL_RETRY_ROUNDS must be 0 or more, not {rounds}.")
+    kept: list[dict[str, Any]] = []
+    # Errored rows of a previous run, kept until their items answer again.
+    stale: list[dict[str, Any]] = []
+    tried: dict[tuple[object, object], int] = {}
+    path = None
     if resume and out_dir is None:
         raise ValueError("resume needs an out_dir to resume from.")
     if out_dir is not None:
@@ -479,12 +571,16 @@ def run_parallel(
         path = os.path.join(out_dir, "results.jsonl")
         if resume:
             wanted = Counter(_item_key(it) for it in items)
-            for row in _load_finished_rows(path):
+            for row in _load_rows(path):
                 key = _row_key(row)
-                if wanted[key] > 0:
+                if "error" in row:
+                    if key in wanted:
+                        stale.append(row)
+                    tried[key] = max(tried.get(key, 0), row.get("attempts", 1))
+                elif wanted[key] > 0:
                     wanted[key] -= 1
-                    results.append(row)
-            finished = Counter(_row_key(r) for r in results)
+                    kept.append(row)
+            finished = Counter(_row_key(r) for r in kept)
             pending = []
             for it in items:
                 key = _item_key(it)
@@ -493,16 +589,19 @@ def run_parallel(
                 else:
                     pending.append(it)
             print(
-                f"{desc}: resuming with {len(results)} finished samples, "
+                f"{desc}: resuming with {len(kept)} finished samples, "
                 f"{len(pending)} to go"
             )
             items = pending
-        # Rewritten rather than appended, to drop the previous run's errored
-        # rows and any line cut off by a kill.
-        out_f = open(path, "w")
-        for r in results:
-            out_f.write(json.dumps(r) + "\n")
-        out_f.flush()
+    # Only a resumed run matches items to rows, so other items need no key.
+    attempts = (
+        [tried.get(_item_key(it), 0) + 1 for it in items]
+        if tried
+        else [1] * len(items)
+    )
+    rows: list[dict[str, Any] | None] = [None] * len(items)
+    todo = list(range(len(items)))
+    out_f = None
     sent_at: dict[int, str] = {}
 
     def send(i: int) -> dict[str, Any]:
@@ -510,25 +609,56 @@ def run_parallel(
         return fn(items[i])
 
     try:
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            futures = {ex.submit(send, i): i for i in range(len(items))}
-            for fut in tqdm(as_completed(futures), total=len(items), desc=desc):
-                i = futures[fut]
-                try:
-                    r = fut.result()
-                except Exception as e:
-                    errors += 1
-                    print(f"Error: {e}")
-                    r = on_error(items[i], e)
-                r["timestamp"] = sent_at[i]
-                results.append(r)
-                if out_f is not None:
-                    out_f.write(json.dumps(r) + "\n")
-                    out_f.flush()
+        if path is not None:
+            # Rewritten rather than appended to, to drop rows no item asks
+            # for and any line cut off by a kill.
+            out_f = _replace_rows(path, kept + stale)
+        wait = RETRY_FIRST_WAIT_S
+        for round_index in range(rounds + 1):
+            label = desc
+            if round_index:
+                if not todo:
+                    break
+                print(
+                    f"{desc}: {len(todo)} samples errored; retry round "
+                    f"{round_index}/{rounds} in {wait:.0f} s"
+                )
+                sleep(wait)
+                wait *= 2
+                label = f"{desc} (retry {round_index})"
+                for i in todo:
+                    attempts[i] += 1
+            errored = []
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                futures = {ex.submit(send, i): i for i in todo}
+                for fut in tqdm(
+                    as_completed(futures), total=len(futures), desc=label
+                ):
+                    i = futures[fut]
+                    try:
+                        r = fut.result()
+                    except Exception as e:
+                        errored.append(i)
+                        print(f"Error: {e}")
+                        r = on_error(items[i], e)
+                    r["timestamp"] = sent_at[i]
+                    r["attempts"] = attempts[i]
+                    rows[i] = r
+                    if out_f is not None:
+                        out_f.write(json.dumps(r) + "\n")
+                        out_f.flush()
+            todo = sorted(errored)
+            if out_f is not None and (round_index or stale):
+                assert path is not None
+                out_f.close()
+                out_f = _replace_rows(
+                    path, kept + [r for r in rows if r is not None]
+                )
+                stale = []
     finally:
         if out_f is not None:
             out_f.close()
-    return results, errors
+    return kept + [r for r in rows if r is not None], len(todo)
 
 
 def token_stats(results: list[dict[str, Any]]) -> tuple[float, float]:
@@ -644,6 +774,62 @@ def finish_stats(
     }
 
 
+def p90_output_tokens(results: list[dict[str, Any]]) -> float:
+    """Returns the 90th percentile of output tokens over non-error rows."""
+    otoks = [
+        r["completion_tokens"]
+        for r in results
+        if "completion_tokens" in r and "error" not in r
+    ]
+    if len(otoks) < 2:
+        return float(otoks[0]) if otoks else 0.0
+    return round(statistics.quantiles(otoks, n=10, method="inclusive")[8], 1)
+
+
+def binomial_stderr(accuracy: float, n: int) -> float | None:
+    """Returns ``sqrt(p(1-p)/n)``, the SE that treats each row as independent.
+
+    Repeats of one question are correlated, so on a multi-repeat run this
+    understates the uncertainty that :func:`clustered_stderr` measures.
+    """
+    if n <= 0:
+        return None
+    return round((accuracy * (1 - accuracy) / n) ** 0.5, 6)
+
+
+def clustered_stderr(results: list[dict[str, Any]], total: int) -> float | None:
+    """Returns the SE of accuracy with the rows clustered by question.
+
+    Each question's accuracy over its repeats is one observation, so the SE
+    includes how much the score would move with a different draw of
+    questions, which repeats cannot average away. Errored rows count as
+    incorrect, as in the headline accuracy.
+
+    Returns:
+        The SE, or ``None`` when a row has no ``prompt_index``, when the rows
+        do not cover ``total``, or with fewer than two questions.
+    """
+    if len(results) != total or any("prompt_index" not in r for r in results):
+        return None
+    per_question: dict[Any, list[bool]] = {}
+    for r in results:
+        per_question.setdefault(r["prompt_index"], []).append(
+            bool(r.get("correct"))
+        )
+    q = len(per_question)
+    if q < 2:
+        return None
+    accuracy = sum(sum(v) for v in per_question.values()) / total
+    mean_size = total / q
+    # Weighted by repeats, so unequal repeat counts still center on the
+    # headline accuracy.
+    ss = sum(
+        (len(v) / mean_size * (sum(v) / len(v) - accuracy)) ** 2
+        for v in per_question.values()
+    )
+    return round((ss / (q * (q - 1))) ** 0.5, 6)
+
+
 def exact_match_score(
     results: list[dict[str, Any]], total: int, errors: int
 ) -> dict[str, Any]:
@@ -651,6 +837,8 @@ def exact_match_score(
 
     Errors/timeouts count as incorrect (they stay in ``results`` as rows with an
     ``error`` key) so dropping the hardest problems cannot inflate accuracy.
+    ``retried`` counts the rows that took more than one attempt, answered or
+    not (:func:`count_retried`).
     """
     correct = sum(1 for r in results if r.get("correct"))
     accuracy = correct / total if total else 0.0
@@ -658,12 +846,16 @@ def exact_match_score(
     truncated, mean_finished, p50_finished = truncation_stats(results)
     return {
         "accuracy": accuracy,
+        "stderr_binomial": binomial_stderr(accuracy, total),
+        "stderr_clustered": clustered_stderr(results, total),
         "correct": correct,
         "total": total,
         "answered": total - errors,
         "errors": errors,
+        "retried": count_retried(results),
         "mean_output_tokens": mean_output_tokens,
         "p50_output_tokens": p50_output_tokens,
+        "p90_output_tokens": p90_output_tokens(results),
         "truncated": truncated,
         "stop_ratio": round((total - errors - truncated) / (total - errors), 4)
         if (total - errors) > 0
@@ -681,34 +873,41 @@ def dump_jsonl(out_dir: str, results: list[dict[str, Any]]) -> None:
         f.write("\n".join(json.dumps(r) for r in results))
 
 
-#: Fraction of samples that may error before the score stops meaning anything.
-#: Errors count as incorrect, so an endpoint that rejects every request scores
-#: 0.0 and, without this, reports success. Override for a deliberately lossy
-#: run; 0 disables the check.
-MAX_ERROR_RATE = float(os.environ.get("EVAL_MAX_ERROR_RATE") or 0.10)
+#: The fraction of samples that may still error after the retry rounds; see
+#: :func:`enforce_error_budget`. Parsed at import so a typo fails fast.
+MAX_ERROR_RATE = float(os.environ.get("EVAL_MAX_ERROR_RATE") or 0)
+if not 0 <= MAX_ERROR_RATE <= 1:
+    raise ValueError(
+        f"EVAL_MAX_ERROR_RATE must be between 0 and 1, not {MAX_ERROR_RATE}."
+    )
 
 
 def enforce_error_budget(summary: dict[str, Any]) -> None:
-    """Exits nonzero when too many samples errored to trust the score.
+    """Exits nonzero when samples still errored after the retry rounds.
+
+    A score is valid only when every sample has a real answer: errors count
+    as incorrect, which lowers the score, and leaving them out would raise it
+    when they fall on the hardest questions. So by default one remaining
+    error fails the run. ``EVAL_MAX_ERROR_RATE`` sets the fraction of samples
+    that may still error, for a run that is lossy on purpose; 1 turns the
+    check off.
 
     Hooked into :func:`dump_score` so it covers every eval that writes its
     summary there. Summaries reporting no error count are left alone rather
-    than guessed at, which is also how SciCode escapes it: it writes
-    ``score.json`` itself and discards the count :func:`run_parallel` returns.
+    than guessed at.
     """
     total = summary.get("total")
     errors = summary.get("errors", summary.get("errored"))
     if not isinstance(total, int) or not isinstance(errors, int) or total <= 0:
         return
-    if MAX_ERROR_RATE <= 0:
-        return
     rate = errors / total
     if rate <= MAX_ERROR_RATE:
         return
     print(
-        f"::error::{errors}/{total} samples errored ({rate:.1%}), above the "
-        f"{MAX_ERROR_RATE:.0%} budget. Errors score as incorrect, so this run's "
-        f"score reflects infrastructure, not model quality."
+        f"::error::{errors}/{total} samples still errored after the retry "
+        f"rounds ({rate:.1%}), above the {MAX_ERROR_RATE:.0%} budget. Errors score as "
+        f"incorrect, so this run's score reflects infrastructure, not model "
+        f"quality."
     )
     raise SystemExit(1)
 
@@ -792,7 +991,8 @@ def write_outputs(
     print(
         f"{label}: {summary['accuracy']:.4f} "
         f"({summary['correct']}/{summary['total']}, {summary['errors']} "
-        f"errors/timeouts) mean_output_tokens={summary['mean_output_tokens']} "
+        f"errors/timeouts, {summary['retried']} retried) "
+        f"mean_output_tokens={summary['mean_output_tokens']} "
         f"p50_output_tokens={summary['p50_output_tokens']}"
     )
     append_github_env(

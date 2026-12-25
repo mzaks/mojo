@@ -16,18 +16,16 @@ from std.atomic import Atomic, Ordering, fence
 from std.compile import compile_info
 from std.testing import TestSuite, assert_false, assert_true
 
-from max.gpu.host import get_gpu_target
-from max.gpu.host.info import A100
 
-comptime _MI300X_TARGET = get_gpu_target["mi300x"]()
+from max.gpu.host.info import A100, MI300X
 
 
 def _assert_ordered(text: String, first: String, second: String) raises:
     """Asserts that both substrings appear in `text` and that `first`
     occurs before `second`."""
-    __guard case .Some(first_pos) = text.find(first) else:
+    guard case .some(first_pos) = text.find(first) else:
         raise Error(t"expected to find {first}")
-    __guard case .Some(second_pos) = text.find(second) else:
+    guard case .some(second_pos) = text.find(second) else:
         raise Error(t"expected to find {second}")
     assert_true(
         first_pos < second_pos,
@@ -38,9 +36,9 @@ def _assert_ordered(text: String, first: String, second: String) raises:
 def test_compile_store_nvptx_default_scope() raises:
     # Default (empty) scope maps to NVPTX's system syncscope.
     def my_store(ptr: Pointer[Int32, MutAnyOrigin], v: Int32):
-        Atomic[Int32].store[ordering=Ordering.RELEASE](ptr, v)
+        Atomic[Int32].store[ordering=.release](ptr, v)
 
-    var ptx = String(compile_info[my_store, target=A100.target]())
+    var ptx = String(compile_info[my_store, target=A100]())
 
     assert_true("st.release.sys.global" in ptx)
     # Guards against regressing back to the pre-MOLIB-2603 lowering
@@ -50,9 +48,9 @@ def test_compile_store_nvptx_default_scope() raises:
 
 def test_compile_store_nvptx_device_scope() raises:
     def my_store(ptr: Pointer[Int32, MutAnyOrigin], v: Int32):
-        Atomic[Int32, scope="device"].store[ordering=Ordering.RELEASE](ptr, v)
+        Atomic[Int32, scope="device"].store[ordering=.release](ptr, v)
 
-    var ptx = String(compile_info[my_store, target=A100.target]())
+    var ptx = String(compile_info[my_store, target=A100]())
 
     assert_true("st.release.gpu.global" in ptx)
     assert_false("atom.exch" in ptx)
@@ -63,9 +61,9 @@ def test_compile_load_nvptx_default_scope() raises:
         dst: Pointer[Int32, MutAnyOrigin],
         ptr: Pointer[Int32, MutAnyOrigin],
     ):
-        dst[] = Atomic[Int32].load[ordering=Ordering.ACQUIRE](ptr)
+        dst[] = Atomic[Int32].load[ordering=.acquire](ptr)
 
-    var ptx = String(compile_info[my_load, target=A100.target]())
+    var ptx = String(compile_info[my_load, target=A100]())
 
     assert_true("ld.acquire.sys.global" in ptx)
 
@@ -75,11 +73,9 @@ def test_compile_load_nvptx_device_scope() raises:
         dst: Pointer[Int32, MutAnyOrigin],
         ptr: Pointer[Int32, MutAnyOrigin],
     ):
-        dst[] = Atomic[Int32, scope="device"].load[ordering=Ordering.ACQUIRE](
-            ptr
-        )
+        dst[] = Atomic[Int32, scope="device"].load[ordering=.acquire](ptr)
 
-    var ptx = String(compile_info[my_load, target=A100.target]())
+    var ptx = String(compile_info[my_load, target=A100]())
 
     assert_true("ld.acquire.gpu.global" in ptx)
 
@@ -89,9 +85,9 @@ def test_compile_store_amdgpu_default_scope() raises:
     # SC0/SC1 bypass-cache flags on the `global_store` itself. Memory model:
     # https://llvm.org/docs/AMDGPUUsage.html#memory-model-gfx942.
     def my_store(ptr: Pointer[Int32, MutAnyOrigin], v: Int32):
-        Atomic[Int32].store[ordering=Ordering.RELEASE](ptr, v)
+        Atomic[Int32].store[ordering=.release](ptr, v)
 
-    var asm = String(compile_info[my_store, target=_MI300X_TARGET]())
+    var asm = String(compile_info[my_store, target=MI300X]())
 
     assert_true("buffer_wbl2 sc0 sc1" in asm)
     assert_true("global_store_dword" in asm)
@@ -105,9 +101,9 @@ def test_compile_load_amdgpu_default_scope() raises:
         dst: Pointer[Int32, MutAnyOrigin],
         ptr: Pointer[Int32, MutAnyOrigin],
     ):
-        dst[] = Atomic[Int32].load[ordering=Ordering.ACQUIRE](ptr)
+        dst[] = Atomic[Int32].load[ordering=.acquire](ptr)
 
-    var asm = String(compile_info[my_load, target=_MI300X_TARGET]())
+    var asm = String(compile_info[my_load, target=MI300X]())
 
     assert_true("global_load_dword" in asm)
     assert_true("buffer_inv sc0 sc1" in asm)
@@ -120,9 +116,9 @@ def test_compile_store_amdgpu_agent_scope() raises:
     # scope is no longer required. Absence of that sequence is the
     # concrete witness that scope narrowing reaches AMDGPU codegen.
     def my_store(ptr: Pointer[Int32, MutAnyOrigin], v: Int32):
-        Atomic[Int32, scope="agent"].store[ordering=Ordering.RELEASE](ptr, v)
+        Atomic[Int32, scope="agent"].store[ordering=.release](ptr, v)
 
-    var asm = String(compile_info[my_store, target=_MI300X_TARGET]())
+    var asm = String(compile_info[my_store, target=MI300X]())
 
     assert_true("global_store_dword" in asm)
     assert_false("buffer_wbl2 sc0 sc1" in asm)
@@ -134,13 +130,11 @@ def test_compile_store_load_amdgpu_llvm_ir() raises:
         ptr: Pointer[Int32, MutAnyOrigin],
         v: Int32,
     ):
-        Atomic[Int32].store[ordering=Ordering.RELEASE](ptr, v)
-        dst[] = Atomic[Int32].load[ordering=Ordering.ACQUIRE](ptr)
+        Atomic[Int32].store[ordering=.release](ptr, v)
+        dst[] = Atomic[Int32].load[ordering=.acquire](ptr)
 
     var ir = String(
-        compile_info[
-            my_kernel, target=_MI300X_TARGET, emission_kind="llvm-opt"
-        ]()
+        compile_info[my_kernel, target=MI300X, emission_kind=.llvm_opt]()
     )
 
     assert_true("store atomic" in ir)

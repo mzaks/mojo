@@ -35,20 +35,22 @@ comptime budget = get_defined_int["budget", 16]()
 comptime BLOCK = 256
 
 
-def numeric_canary_kernel(
-    dst: MutPointer[Float32, MutAnyOrigin],
-    inp: MutPointer[Float32, MutAnyOrigin],
+def numeric_canary_kernel[
+    dst_origin: MutOrigin, inp_origin: ImmOrigin
+](
+    dst: MutPointer[Float32, dst_origin],
+    inp: ImmPointer[Float32, inp_origin],
     n_dev: Int32,
 ):
     # `Int` is not device-passable; widen the fixed-width arg.
     var n = Int(n_dev)
     var gid = global_idx.x
     if gid < n:
-        var v = inp[gid] * Float32(2.0)
+        var v = inp.unsafe_offset(gid)[] * Float32(2.0)
         # Deliberate shape-dependent wrong answer: corrupt element 0 for even n.
         if gid == 0 and n % 2 == 0:
             v = v + Float32(5.0)
-        dst[gid] = v
+        dst.unsafe_offset(gid)[] = v
 
 
 @fieldwise_init
@@ -77,7 +79,9 @@ def run_one_case(
     var out_dev = ctx.enqueue_create_buffer[.float32](n)
     ctx.enqueue_copy(in_dev, in_host)
 
-    ctx.enqueue_function[numeric_canary_kernel](
+    ctx.enqueue_function[
+        numeric_canary_kernel[origin_of(out_dev), ImmOrigin(origin_of(in_dev))]
+    ](
         out_dev,
         in_dev,
         Int32(n),

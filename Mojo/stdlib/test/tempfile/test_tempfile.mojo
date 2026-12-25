@@ -22,7 +22,13 @@ from std.tempfile import (
     mkdtemp,
 )
 
-from std.testing import assert_equal, assert_false, assert_true, TestSuite
+from std.testing import (
+    assert_equal,
+    assert_false,
+    assert_raises,
+    assert_true,
+    TestSuite,
+)
 
 
 def test_mkdtemp() raises:
@@ -239,13 +245,66 @@ def test_named_temporary_file_write() raises:
     std.os.remove(file_name)
 
 
+def test_symlinks_are_cleaned_up_on_exit() raises:
+    var path: String
+    with TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        path = std.os.path.join(tmp, "link")
+        var keep = mkdtemp()
+        std.os.symlink(keep, path)
+    assert_false(exists(path), "path is cleaned up " + path)
+
+
+def test_temporary_directory_propagates_error() raises:
+    var tmp_dir = String()
+    with assert_raises(contains="raised in the block"):
+        with TemporaryDirectory() as tmp:
+            tmp_dir = tmp
+            raise Error("raised in the block")
+    assert_false(exists(tmp_dir), "Failed to delete temp dir " + tmp_dir)
+
+
+def test_temporary_directory_propagates_error_ignoring_cleanup_errors() raises:
+    with assert_raises(contains="raised in the block"):
+        with TemporaryDirectory(ignore_cleanup_errors=True):
+            raise Error("raised in the block")
+
+
+def test_temporary_directory_error_hides_cleanup_failure() raises:
+    var tmp = TemporaryDirectory()
+    std.os.rmdir(tmp.name)
+    with assert_raises(contains="raised in the block"):
+        with tmp:
+            raise Error("raised in the block")
+
+
+@fieldwise_init
+struct BlockError(Movable, Writable):
+    var message: String
+
+
+def test_temporary_directory_typed_error_hides_cleanup_failure() raises:
+    var tmp = TemporaryDirectory()
+    std.os.rmdir(tmp.name)
+    with assert_raises(contains="raised in the block"):
+        with tmp:
+            raise BlockError("raised in the block")
+
+
+def test_temporary_directory_raises_cleanup_failure_without_error() raises:
+    var tmp = TemporaryDirectory()
+    std.os.rmdir(tmp.name)
+    with assert_raises():
+        with tmp:
+            pass
+
+
 def test_optional_named_temporary_file_uses_niche() raises:
     comptime assert (
         size_of[Optional[NamedTemporaryFile]]() == size_of[NamedTemporaryFile]()
     )
 
     var maybe = Optional(NamedTemporaryFile())
-    __guard case .Some(temp_file) = maybe else:
+    guard case .some(temp_file) = maybe else:
         raise Error("expected a temporary file")
     var file_path = temp_file.name
     maybe = None

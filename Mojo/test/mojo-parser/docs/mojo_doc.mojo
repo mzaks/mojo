@@ -130,29 +130,6 @@ comptime _private_member = ""
 comptime __double_underscore_private_member = ""
 
 
-# CHECK-LABEL:  "name": "fn_that_async",
-# CHECK:  "overloads":
-# CHECK:      "async": true
-# CHECK:      "returns": {
-# CHECK:        "doc": "An Int.",
-# CHECK:        "path": "{{.*}}",
-# CHECK:        "type": "Int"
-# CHECK:      },
-# CHECK:      "signature": "def fn_that_async() -> Int"
-# CHECK:      "summary": "This is a function summary."
-
-
-__async def fn_that_async() -> Int:
-    """This is a function summary.
-
-    The is some kind of description.
-
-    Returns:
-        An Int.
-    """
-    return 33
-
-
 # CHECK:  "kind": "function",
 # CHECK:  "name": "fn_that_raises",
 # CHECK:  "overloads":
@@ -555,6 +532,50 @@ def variadic_pack[*Ts: AnyType](*vals: *Ts):
     pass
 
 
+# CHECK: "name": "variadic_pack_mut",
+# CHECK: "overloads":
+# CHECK:     "args":
+# CHECK:         "convention": "mut",
+# CHECK-NEXT:    "description": "Variadic pack arguments.",
+# CHECK-NEXT:    "kind": "argument",
+# CHECK-NEXT:    "name": "*vals",
+# CHECK:     "signature": "def variadic_pack_mut[*Ts: AnyType](mut *vals: *Ts.values)",
+
+
+def variadic_pack_mut[*Ts: AnyType](mut *vals: *Ts):
+    """Test the convention of a mut variadic pack argument.
+
+    Parameters:
+        Ts: The list of types.
+
+    Args:
+        vals: Variadic pack arguments.
+    """
+    pass
+
+
+# CHECK: "name": "variadic_pack_var",
+# CHECK: "overloads":
+# CHECK:     "args":
+# CHECK:         "convention": "var",
+# CHECK-NEXT:    "description": "Variadic pack arguments.",
+# CHECK-NEXT:    "kind": "argument",
+# CHECK-NEXT:    "name": "*vals",
+# CHECK:     "signature": "def variadic_pack_var[*Ts: Movable](var *vals: *Ts.values)",
+
+
+def variadic_pack_var[*Ts: Movable](var *vals: *Ts):
+    """Test the convention of an owned variadic pack argument.
+
+    Parameters:
+        Ts: The list of types.
+
+    Args:
+        vals: Variadic pack arguments.
+    """
+    pass
+
+
 # CHECK: "name": "variadic_params_args",
 # CHECK: "overloads":
 # CHECK:     "args":
@@ -729,7 +750,7 @@ def parametric_ref_origin[b: Int](ref c: Int):
 # CHECK:  "convention": "register_passable_trivial",
 struct HMyUnsafePointer[
     T: AnyType,
-    address_space: AddressSpace = .GENERIC,
+    address_space: AddressSpace = .generic,
 ](TrivialRegisterPassable):
     # CHECK: "signature": "def __getitem__(self) -> ref[MutUnsafeAnyOrigin, address_space] T",
     def __getitem__(
@@ -743,7 +764,7 @@ struct HMyUnsafePointer[
         pass
 
 
-# CHECK:  "signature": "struct HMyUnsafePointer[T: AnyType, address_space: AddressSpace = .GENERIC]",
+# CHECK:  "signature": "struct HMyUnsafePointer[T: AnyType, address_space: AddressSpace = .generic]",
 
 
 struct HList[T: ImplicitlyCopyable]:
@@ -983,6 +1004,7 @@ struct DeprecatedStruct:
 # CHECK:      "name": "f_default",
 # CHECK:    "kind": "trait",
 # CHECK:    "name": "Trait",
+# CHECK:    "signature": "trait Trait",
 # CHECK:    "summary": "This is a trait doc."
 
 
@@ -1003,6 +1025,7 @@ trait Trait:
 
 # CHECK: "deprecated": "deprecated trait"
 # CHECK: "name": "DeprecatedTrait"
+# CHECK: "signature": "trait DeprecatedTrait"
 @deprecated("deprecated trait")
 trait DeprecatedTrait:
     pass

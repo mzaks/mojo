@@ -21,11 +21,13 @@
 #include "GraphCompiler/MGPDialect/Dialect/MGPTypes.h"
 #include "GraphCompiler/MGPDialect/Dialect/MGPUtils.h"
 #include "GraphCompiler/MODialect/MODevices.h"
+#include "GraphCompiler/MODialect/MOOps.h"
 #include "GraphCompiler/MODialect/ShapeFunctions.h"
 #include "GraphCompiler/MOGGDialect/Analysis/KernelDeclAdaptor.h"
 #include "GraphCompiler/MOGGDialect/Analysis/MojoRegistry.h"
 #include "GraphCompiler/MOGGDialect/MOGGOps.h"
 #include "GraphCompiler/MOGGDialect/Support/AsmSyntax.h"
+#include "GraphCompiler/MOGGDialect/Support/EmitMojoDeclarativeCall.h"
 #include "GraphCompiler/MOGGDialect/Support/FusionUtils.h"
 #include "GraphCompiler/MOGGDialect/Support/LegacyTileMojoTraits.h"
 #include "GraphCompiler/MOGGDialect/Support/MojoBuilder.h"
@@ -74,8 +76,8 @@ static llvm::StringRef primitiveMojoName(PrimitiveDeclOp decl) {
 
 // Resolves `op`'s call to the `kind` entry point of `adaptor`'s kernel,
 // inferring the parameters from `op` and `kernelParams`. Every call to a
-// kernel's `execute`, `build_graph`, `execute_configuration` or
-// `execute_device` resolves here, so they infer parameters the same way. Two
+// kernel's `execute`, `build_graph`, `execute_configuration`, `execute_device`
+// or `workspace_size` resolves here, so they infer parameters the same way. Two
 // calls don't: an elementwise kernel's (`emitElementwiseCallExpr`) infers its
 // dtype from its output and calls a free function, and a shape function's
 // (`CallShapeOp::emitMojo`) infers against a `ShapeFunctionDeclOp`, which isn't
@@ -106,12 +108,12 @@ LogicalResult CallBuildGraphOp::emitMojo(EmitMojoState &state) {
   // of the device context), and captures the recorded node handle as the op's
   // result.
   KernelDeclOp buildGraphKernelDecl =
-      state.registry.lookupKernelBySymName(getKernelSymName());
+      state.registry.lookupKernelBySymName(getCallee());
 
   KernelDeclAdaptor buildGraphAdaptor(buildGraphKernelDecl);
   if (!buildGraphAdaptor.buildGraphFunction)
     return emitOpError("kernel '")
-           << getKernelSymName() << "' has no 'build_graph' function";
+           << getCallee() << "' has no 'build_graph' function";
 
   // Collect kernel I/Os: DPS outputs, then inputs (mirroring `execute`).
   auto kernelOperands = llvm::map_to_vector(
@@ -369,37 +371,38 @@ LogicalResult FuncOp::emitMojoMOGGABI(EmitMojoState &state) {
   // The MOGG-ABI stub takes raw runtime handles (a `!mogg.pointer` per input
   // then output, the dynamic `!mogg.dim`s, a `!mogg.context`) and emits
   // straight-line Mojo, with no async wrapping or `void**` marshalling.
-  // `mlirTypeToMojoType` renders an opaque as a bare `OpaquePointer`, but here
-  // it crosses as the kernel's own struct (`SIMDPair[4, 8]`).
-  auto typeToMojo = [&](Type type) -> MOGG::MojoValue {
-    if (auto opaqueType = dyn_cast<MO::OpaqueType>(type)) {
-      MOGG::MojoValue baseTy = state.mlirOpaqueTypeToMojoType(opaqueType);
-      auto params = EmitMojoState::getOpaqueTypeParameters(opaqueType);
-      return params.empty() ? baseTy : baseTy[params];
-    }
-    return state.mlirTypeToMojoType(type);
-  };
 
   SmallVector<MOGG::NamedMojoDef> inputTypes;
-  for (BlockArgument arg : getBody().getArguments())
-    inputTypes.push_back(MOGG::NamedMojoDef("arg", typeToMojo(arg.getType())));
+  for (BlockArgument arg : getBody().getArguments()) {
+    MOGG::NamedMojoDef input("arg", state.mlirTypeToMojoType(arg.getType()));
+    // A device-graph recording body records through its builder parameter, and
+    // `DeviceGraphBuilder`'s recording methods take `mut self`.
+    if (isa<MGP::DeviceGraphBuilderType>(arg.getType()))
+      input.argConvention = "mut";
+    inputTypes.push_back(std::move(input));
+  }
 
-  // A shape function's shape, or a kernel-allocated opaque, hands back a value.
+  // A shape function hands back its shape.
+  // A recording body may hand back several; they cross as one Mojo tuple, which
+  // `mogg.call` destructures at the call site.
   MOGG::OutputOp bodyOutput = getBodyTerminator();
-  ASSERT_STREAM(bodyOutput.getNumOperands() <= 1,
-                << "a MOGG-ABI stub returns at most one value, got "
-                << bodyOutput.getNumOperands());
-  const bool returnsByValue = bodyOutput.getNumOperands() == 1;
+  SmallVector<Value> returned(bodyOutput.getOperands());
   std::optional<MOGG::MojoValue> returnType;
-  if (returnsByValue)
-    returnType = typeToMojo(bodyOutput.getOperand(0).getType());
+  if (returned.size() == 1) {
+    returnType = state.mlirTypeToMojoType(returned.front().getType());
+  } else if (returned.size() > 1) {
+    returnType =
+        state.file->tupleType(llvm::map_to_vector(returned, [&](Value value) {
+          return state.mlirTypeToMojoType(value.getType());
+        }));
+  }
 
   bool errOccurred = false;
   state.file->def(
       getSymNameAttr().str(), /*parameters=*/{}, inputTypes, returnType,
       /*exported=*/false,
-      /*raises=*/isThrows(), /*isAlwaysInline=*/false,
-      [&](const MOGG::FunctionBody &functionBody) {
+      /*raises=*/isThrows(state.moduleSymbolTable),
+      /*isAlwaysInline=*/false, [&](const MOGG::FunctionBody &functionBody) {
         for (auto &&[mlirArg, mojoArg] :
              llvm::zip(getBody().getArguments(), functionBody.arguments))
           state.setMojoValueFor(mlirArg, mojoArg.resolvedName);
@@ -407,14 +410,13 @@ LogicalResult FuncOp::emitMojoMOGGABI(EmitMojoState &state) {
         errOccurred = llvm::any_of(getOps(), [&](mlir::Operation &op) {
           return state.lowerOpToMojo(&op).failed();
         });
-        if (!errOccurred && returnsByValue) {
-          MOGG::MojoValue value =
-              state.getMojoValueFor(bodyOutput.getOperand(0));
-          // An opaque struct need not be `ImplicitlyCopyable` (`SIMDPair` is
-          // only `RegisterPassable`), so transfer rather than copy it out.
-          if (isa<MO::OpaqueType>(bodyOutput.getOperand(0).getType()))
-            value = value.transfer();
-          state.file->returnsValue(value);
+        if (!errOccurred && !returned.empty()) {
+          SmallVector<MOGG::MojoValue> values;
+          for (Value value : returned)
+            values.push_back(state.getMojoValueFor(value));
+          state.file->returnsValue(values.size() == 1
+                                       ? values.front()
+                                       : state.file->tupleLiteral(values));
         }
       });
 
@@ -435,19 +437,47 @@ LogicalResult ShapeCreateOp::emitMojo(EmitMojoState &state) {
   return success();
 }
 
-LogicalResult TensorCreateOp::emitMojo(EmitMojoState &state) {
-  // The rank comes from the op's own static shape attr; the opaque
-  // `!mogg.shape` handle carries no attributes of its own.
-  MOSH::ShapeAttr shapeAttr = getShapeAttr();
+// Records the comptime `StaticTensorSpec` of `tensor`: the layout of its tile
+// and `alignment`. A comptime alias in the enclosing scope, so closures and
+// functor instantiations can name it.
+static void recordTensorSpec(EmitMojoState &state, Value tensor,
+                             const MojoValue &dtype,
+                             const MojoValue &alignment) {
+  MojoValue layout = TileTensorRef(state.getMojoValueFor(tensor)).layoutType();
+  MojoValue spec = state.file->comptime(
+      kStructStaticTensorSpec[{dtype, layout.get(kParameterRank), layout}](
+          {alignment, kStructAddressSpace.get(kEnumAddressSpaceGeneric)}));
+  state.setTensorSpecFor(tensor, spec);
+}
 
+// Records the spec of a view that keeps the dtype and alignment of the tensor
+// it views, whose spec is `inputSpec`.
+static void recordViewSpec(EmitMojoState &state, Value view,
+                           const MojoValue &inputSpec) {
+  recordTensorSpec(state, view, inputSpec.get(kParameterDType),
+                   inputSpec.get(kParameterAlignment));
+}
+
+// Records the spec of a slice view of the tensor whose spec is `inputSpec`.
+// The view keeps the dtype, and its static starts and steps bound its
+// alignment.
+static void recordSliceViewSpec(EmitMojoState &state, Value view,
+                                const MojoValue &inputSpec,
+                                const MojoValue &staticStarts,
+                                const MojoValue &staticSteps) {
+  MojoValue dtype = inputSpec.get(kParameterDType);
+  recordTensorSpec(
+      state, view, dtype,
+      kFnMoggSliceViewAlignment[{dtype, inputSpec.get(kParameterStaticLayout),
+                                 staticStarts, staticSteps}](
+          {inputSpec.get(kParameterAlignment)}));
+}
+
+LogicalResult TensorCreateOp::emitMojo(EmitMojoState &state) {
   ErrorOr<DType> dtypeOr = M::MO::fromMLIRType(getElementType());
   ASSERT_STREAM(!dtypeOr.isError(),
                 "Failed to extract dtype from tensor.create element type");
   MojoValue dTypeParam = state.mlirDTypeToMojoType(*dtypeOr);
-  MojoValue rankParam(static_cast<uint64_t>(
-      shapeAttr.getRank() == 0 ? 1 : shapeAttr.getRank()));
-  auto mutParam = getMut();
-  auto ioParam = kStructIO.get(MO::stringifyIOKind(getIo()));
   // Device kind (cpu vs gpu) is on the op's own `$device` attr, so the
   // preferred alignment is picked locally without reaching out to the stub.
   MojoValue alignmentParam(static_cast<uint64_t>(
@@ -458,20 +488,29 @@ LogicalResult TensorCreateOp::emitMojo(EmitMojoState &state) {
       state.file->var(rowMajorLayout(state.getMojoValueFor(getShape())));
 
   // Reuse the legacy `mogg.tensor.__init__` primitive: the two ops build the
-  // same `ManagedTensorSlice`.
+  // same tensor.
   auto tensorInitPrimDecl =
       state.registry.lookupPrimitive(TensorInitOp::getOperationName());
   ASSERT_STREAM(tensorInitPrimDecl,
                 "Primitive not found for " << TensorInitOp::getOperationName());
   MojoValue moggTensorInit(primitiveMojoName(tensorInitPrimDecl));
-  state.setMojoValueFor(
-      getTensor(),
-      state.file->var(moggTensorInit[{dTypeParam, rankParam, mutParam, ioParam,
-                                      alignmentParam}](
-          {OpaquePointerRef(state.getMojoValueFor(getPtr()))
-               .bitcast(kComptimeDTypeNoneType)(),
-           layoutVar})));
+  state.setMojoValueFor(getTensor(),
+                        state.file->var(moggTensorInit[{dTypeParam}](
+                            {state.getMojoValueFor(getPtr()), layoutVar})));
+  recordTensorSpec(state, getTensor(), dTypeParam, alignmentParam);
 
+  return success();
+}
+
+//   var workspace = _MoggWorkspace[type_of(layout)](bytes, layout)
+LogicalResult WorkspaceCreateOp::emitMojo(EmitMojoState &state) {
+  state.declare(kWorkspaceDefinitions);
+  MojoValue layout =
+      state.file->var(rowMajorLayout(state.getMojoValueFor(getSize())));
+  state.setMojoValueFor(
+      getWorkspace(),
+      state.file->var(MojoValue("_MoggWorkspace")[{kFnTypeOf({layout})}](
+          {state.getMojoValueFor(getPtr()), layout})));
   return success();
 }
 
@@ -500,15 +539,48 @@ LogicalResult TensorCreateSliceOp::emitMojo(EmitMojoState &state) {
            state.getMojoValueFor(getStops()),
            state.getMojoValueFor(getSteps())}));
   state.setMojoValueFor(getResult(), result);
+  recordSliceViewSpec(state, getResult(), state.getTensorSpecFor(getInput()),
+                      staticStarts, staticSteps);
+  return success();
+}
+
+LogicalResult TensorCreateStaticSliceOp::emitMojo(EmitMojoState &state) {
+  // Mojo infers dtype/rank from the input.
+  auto primDecl = state.registry.lookupPrimitive(
+      TensorCreateStaticSliceOp::getOperationName());
+  ASSERT_STREAM(primDecl, "Primitive not found for "
+                              << TensorCreateStaticSliceOp::getOperationName());
+  MojoValue primitive(primitiveMojoName(primDecl));
+  SmallVector<int64_t> starts(getStaticStart());
+  SmallVector<int64_t> steps(getStaticStep());
+  // A rank-0 view is emitted as rank 1, which it reads from 0 with step 1.
+  if (starts.empty()) {
+    starts.push_back(0);
+    steps.push_back(1);
+  }
+  MojoValue outputStaticShape = state.file->comptime(
+      EmitMojoState::getAsCoordMojoValue(getStaticOutShape().getIntDims()));
+  MojoValue staticStarts =
+      state.file->comptime(EmitMojoState::getAsCoordMojoValue(starts));
+  MojoValue staticSteps =
+      state.file->comptime(EmitMojoState::getAsCoordMojoValue(steps));
+  MojoValue result = state.file->var(
+      primitive[{kParameterOutputStaticShape.equal(outputStaticShape),
+                 kParameterStaticStarts.equal(staticStarts),
+                 kParameterStaticSteps.equal(staticSteps)}](
+          {state.getMojoValueFor(getInput()),
+           state.getMojoValueFor(getRuntimeOutShape())}));
+  state.setMojoValueFor(getResult(), result);
+  recordSliceViewSpec(state, getResult(), state.getTensorSpecFor(getInput()),
+                      staticStarts, staticSteps);
   return success();
 }
 
 // Prints a view whose layout comes from its output shape at runtime:
 //
 //   comptime static_shape = Coord(...)                                  (1)
-//   var shape = coord_to_index_list(<$runtimeOutShape>)                 (2)
 //   var view = <primitive>[output_static_shape = static_shape](
-//       <$input>, shape)                                                (3)
+//       <$input>, <$runtimeOutShape>)                                   (2)
 //
 // Mojo infers dtype/rank from $input. A broadcast reads its strides from the
 // input but its runtime dims from `$runtimeOutShape`, which a slice composed on
@@ -523,13 +595,12 @@ static LogicalResult emitShapedView(OpT op, EmitMojoState &state) {
   MojoValue outputStaticShape = state.file->comptime(
       EmitMojoState::getAsCoordMojoValue(op.getStaticOutShape().getIntDims()));
   // (2)
-  MojoValue outputShapeValue = state.file->var(
-      coordToIndexList(state.getMojoValueFor(op.getRuntimeOutShape())));
-  // (3)
   MojoValue result = state.file->var(
       primitive[{kParameterOutputStaticShape.equal(outputStaticShape)}](
-          {state.getMojoValueFor(op.getInput()), outputShapeValue}));
+          {state.getMojoValueFor(op.getInput()),
+           state.getMojoValueFor(op.getRuntimeOutShape())}));
   state.setMojoValueFor(op.getResult(), result);
+  recordViewSpec(state, op.getResult(), state.getTensorSpecFor(op.getInput()));
   return success();
 }
 
@@ -542,13 +613,12 @@ LogicalResult TensorCreateReshapeOp::emitMojo(EmitMojoState &state) {
 }
 
 LogicalResult IndexReshapeOp::emitMojo(EmitMojoState &state) {
-  // Per-index reshape (store side, inside an epilogue functor): convert the
-  // `Coord` index to an `IndexList`, remap it to the output shape preserving
-  // the row-major offset via `mogg.index.reshape`, and wrap it back into a
-  // `Coord` for `mogg.tensor.store`. The from/to shapes ride as runtime
-  // `Coord` args: static dims as `Idx[N]` components, dynamic dims' real
-  // values as epilogue shape captures (`$dynamicShapes`), or an all-static
-  // `Coord` built here when the shape is static.
+  // Per-index reshape (store side, inside an epilogue functor): remap the
+  // `Coord` index to the output shape preserving the row-major offset via
+  // `mogg.index.reshape`. The from/to shapes ride as runtime `Coord` args:
+  // static dims as `Idx[N]` components, dynamic dims' real values as epilogue
+  // shape captures (`$dynamicShapes`), or an all-static `Coord` built here
+  // when the shape is static.
   auto primDecl =
       state.registry.lookupPrimitive(IndexReshapeOp::getOperationName());
   ASSERT_STREAM(primDecl, "Primitive not found for "
@@ -559,14 +629,7 @@ LogicalResult IndexReshapeOp::emitMojo(EmitMojoState &state) {
   // emitted, as for `TensorLoadOp`/`TensorStoreOp`.
   MojoBuilder &builder = *state.file;
 
-  // The index carries the store method's abstract rank param, which can't
-  // unify with the primitive's concrete from-rank; rebind it (equal at
-  // every instantiation).
-  MojoValue idxList =
-      builder.var(coordToIndexList(state.getMojoValueFor(getIndex()),
-                                   uint64_t(getFromShape().getRankNonZero())));
-
-  SmallVector<MojoValue> primArgs = {idxList};
+  SmallVector<MojoValue> primArgs = {state.getMojoValueFor(getIndex())};
   if (getDynamicShapes().empty()) {
     // A rank-0 shape is emitted as rank-1 extent-1, here as everywhere else,
     // so the ranks must follow: a `to_rank` of 0 contradicts its own shape.
@@ -582,42 +645,30 @@ LogicalResult IndexReshapeOp::emitMojo(EmitMojoState &state) {
     primArgs.push_back(state.getMojoValueFor(getDynamicShapes()[1]));
   }
 
-  MojoValue newIdxList = builder.var(primitive[{MojoValue("to_rank").equal(
+  MojoValue newCoord = builder.var(primitive[{MojoValue("to_rank").equal(
       uint64_t(getToShape().getRankNonZero()))}](primArgs));
-  MojoValue newCoord = builder.var(kStructCoord({newIdxList}));
   state.setMojoValueFor(getResult(), newCoord);
   return success();
 }
 
 LogicalResult IndexSliceSelectOp::emitMojo(EmitMojoState &state) {
-  // Store-side and per index, like `IndexReshapeOp` above, whose conventions
-  // this follows: statements go through the functor's own builder. The static
+  // Per index, in kernel scope. As for `IndexReshapeOp` above, the static
   // bounds ride as comptime `Coord` params so the primitive folds every
-  // unsliced dim; the in/out shapes ride as runtime `Coord` args -- the
-  // functor's shape-capture fields, or in a foreach the kernel-scope shapes
-  // its closure captures, or an all-static `Coord` built here. The body is
-  // emitted where the primitive's in-slice bit is set, with its argument
-  // bound to the output index.
+  // unsliced dim, and the in/out shapes ride as runtime `Coord` args -- the
+  // kernel-scope shapes the closure captures, or an all-static `Coord` built
+  // here. The body is emitted where the primitive's in-slice bit is set, with
+  // its argument bound to the output index.
   auto primDecl =
       state.registry.lookupPrimitive(IndexSliceSelectOp::getOperationName());
   ASSERT_STREAM(primDecl, "Primitive not found for "
                               << IndexSliceSelectOp::getOperationName());
   MojoValue primitive(primitiveMojoName(primDecl));
 
-  // Inside the epilogue functor, `output()` is the functor body being
-  // emitted.
   MojoBuilder &builder = *state.file;
 
-  // The index carries the store method's abstract rank param, which can't
-  // unify with the primitive's concrete rank; rebind it (equal at every
-  // instantiation).
-  MojoValue idxList =
-      builder.var(coordToIndexList(state.getMojoValueFor(getIndex()),
-                                   uint64_t(getInShape().getRankNonZero())));
-  SmallVector<MojoValue> args = {idxList};
-  // The shapes are already `Coord` values: functor shape-capture fields, or
-  // kernel-scope `!mogg.shape` Coords a foreach closure captures. A static
-  // shape (no captures) is built here.
+  SmallVector<MojoValue> args = {state.getMojoValueFor(getIndex())};
+  // The shapes are already `Coord` values: kernel-scope `!mogg.shape` Coords
+  // the closure captures. A static shape (no captures) is built here.
   if (getDynamicShapes().empty()) {
     args.push_back(
         builder.var(state.getShapeAsCoordMojoValue(getInShape(), {})));
@@ -635,8 +686,7 @@ LogicalResult IndexSliceSelectOp::emitMojo(EmitMojoState &state) {
                  kParameterStaticSteps.equal(comptimeTuple(getStaticStep()))}](
           args));
   Block &body = getBody().front();
-  state.setMojoValueFor(body.getArgument(0),
-                        builder.var(kStructCoord({inverse[uint64_t(0)]})));
+  state.setMojoValueFor(body.getArgument(0), builder.var(inverse[uint64_t(0)]));
   MojoValue inSlice = builder.var(inverse[uint64_t(1)]);
 
   // The body runs on the false edge of `not in_slice`, the branch sense of an
@@ -653,16 +703,15 @@ LogicalResult IndexSliceSelectOp::emitMojo(EmitMojoState &state) {
   return failure(failed);
 }
 
-// Input `r`'s extent on the select's axis: the static one, or the runtime one
-// read from the input's shape, a kernel-scope `Coord`.
+// Input `r`'s extent on the select's axis: the static one as an `Idx`, or the
+// runtime one read from the input's shape, a kernel-scope `Coord`.
 static MojoValue concatExtent(EmitMojoState &state, IndexConcatSelectOp select,
                               unsigned r) {
   int64_t extent = select.getStaticConcatSizes().getIntDims()[r];
   if (!ShapedType::isDynamic(extent))
-    return MojoValue(extent);
+    return EmitMojoState::getComptimeIdx(extent);
   Value shape = select.getDynamicShapes()[r];
-  return MojoValue(kFnCoordToIndexList)(
-      {state.getMojoValueFor(shape)})[MojoValue(uint64_t(select.getAxis()))];
+  return state.getMojoValueFor(shape)[uint64_t(select.getAxis())];
 }
 
 LogicalResult IndexConcatSelectOp::emitMojo(EmitMojoState &state) {
@@ -672,10 +721,10 @@ LogicalResult IndexConcatSelectOp::emitMojo(EmitMojoState &state) {
   // picks the input holding the vector at `$index`, rebases the index and
   // calls the branch. Sharing the width lets a region use values the
   // enclosing closure computed, such as a constant hoisted out of it.
-  // Only a foreach closure holds a select so far: it enters an
-  // `ElementwiseLambdaRegion` with the width used here, and its launch keeps
-  // every vector inside one input (`CallForeachOp::emitMojo`), so a rebased
-  // index keeps the vector's alignment.
+  // A select sits in a foreach's closure or, fused into a reduction, in a
+  // phase's or the row tile's. Each enters an `ElementwiseLambdaRegion` with
+  // the width used here, and its launch keeps every vector inside one input
+  // (the width limit), so a rebased index keeps the vector's alignment.
   auto primDecl =
       state.registry.lookupPrimitive(IndexConcatSelectOp::getOperationName());
   ASSERT_STREAM(primDecl, "Primitive not found for "
@@ -683,20 +732,15 @@ LogicalResult IndexConcatSelectOp::emitMojo(EmitMojoState &state) {
   MojoValue primitive(primitiveMojoName(primDecl));
 
   ASSERT_STREAM(state.findRegion<ElementwiseLambdaRegion>(),
-                "IndexConcatSelectOp::emitMojo reached outside a foreach "
-                "closure; a concat select is not lowered into functors yet");
+                "IndexConcatSelectOp::emitMojo reached outside a closure; "
+                "a concat select has no functor lowering");
   MojoValue width = state.currentRegion<ElementwiseLambdaRegion>().width();
   MojoBuilder &builder = *state.file;
 
   ErrorOr<DType> dtypeOr = M::MO::fromMLIRType(
       cast<SimdType>(getResult().getType()).getElementType());
-  if (dtypeOr.isError())
-    return emitOpError("concat select yields a non-scalar value");
+  ASSERT_STREAM(!dtypeOr.isError(), "the verifier requires a !mogg.simd");
   MojoValue dtype = state.mlirDTypeToMojoType(*dtypeOr);
-
-  // A foreach closure's index is a `Coord` of the loop's own rank.
-  MojoValue idxList = builder.var(
-      MojoValue(kFnCoordToIndexList)({state.getMojoValueFor(getIndex())}));
 
   MojoValue simdType = MojoValue(kStructSIMD)[{dtype, width}];
   bool failed = false;
@@ -704,7 +748,7 @@ LogicalResult IndexConcatSelectOp::emitMojo(EmitMojoState &state) {
       "concat_inputs", {NamedMojoDef::asVerbatim("input_index", kStructInt)},
       {NamedMojoDef::asVerbatim("i", kStructCoord)},
       /*returnType=*/simdType, MojoBuilder::LambdaInline::kAlways,
-      /*isAsync=*/false, /*raises=*/false,
+      /*raises=*/false,
       /*captureConvention=*/"var", [&](const FunctionBody &fb) {
         auto emitRegion = [&](Region &region) {
           return [&, regionPtr = &region] {
@@ -739,24 +783,15 @@ LogicalResult IndexConcatSelectOp::emitMojo(EmitMojoState &state) {
   // Every input's extent: the primitive picks the input from all but the
   // last's, and checks a debug build's reads against each. The runtime ones
   // are read only where a static one is unknown.
-  unsigned numInputs = getInputs().size();
-  SmallVector<int64_t> staticSizes(getStaticConcatSizes().getIntDims());
-  SmallVector<MojoValue> args = {idxList, closure};
-  if (!getDynamicShapes().empty()) {
-    SmallVector<MojoValue> extents;
-    for (unsigned r = 0; r < numInputs; ++r)
-      extents.push_back(concatExtent(state, *this, r));
-    args.push_back(builder.var(MojoValue(
-        kStructIndexList)[MojoValue(uint64_t(extents.size()))](extents)));
-  }
+  SmallVector<MojoValue> extents;
+  for (unsigned r = 0, e = getInputs().size(); r < e; ++r)
+    extents.push_back(concatExtent(state, *this, r));
+  MojoValue sizes = builder.var(kStructCoord(extents));
 
   MojoValue result = builder.var(primitive[{
       MojoValue("dtype").equal(dtype), MojoValue("width").equal(width),
-      MojoValue("num_inputs").equal(MojoValue(uint64_t(numInputs))),
-      MojoValue("axis").equal(MojoValue(uint64_t(getAxis()))),
-      MojoValue("static_sizes")
-          .equal(builder.comptime(
-              EmitMojoState::getAsCoordMojoValue(staticSizes)))}](args));
+      MojoValue("axis").equal(MojoValue(uint64_t(getAxis())))}](
+      {state.getMojoValueFor(getIndex()), closure, sizes}));
   state.setMojoValueFor(getResult(), result);
   return success();
 }
@@ -765,7 +800,7 @@ LogicalResult TensorCreateTransposeOp::emitMojo(EmitMojoState &state) {
   // Mojo infers dtype/rank/perm_type from $input/$perm.
   // output_static_shape/static_permutations carry the compile-time-known parts
   // (`?` where runtime-only); the runtime `$perm` supplies the rest, and a
-  // fully static perm never reads it.
+  // fully static perm has none.
   auto transposeCreatePrimDecl = state.registry.lookupPrimitive(
       TensorCreateTransposeOp::getOperationName());
   ASSERT_STREAM(transposeCreatePrimDecl,
@@ -776,12 +811,39 @@ LogicalResult TensorCreateTransposeOp::emitMojo(EmitMojoState &state) {
       EmitMojoState::getAsCoordMojoValue(getOutShape().getIntDims()));
   MojoValue staticPermutations = state.file->comptime(
       EmitMojoState::getAsCoordMojoValue(getStaticPermutations()));
+  SmallVector<MojoValue> args = {state.getMojoValueFor(getInput())};
+  if (Value permutations = getPermutations())
+    args.push_back(state.getMojoValueFor(permutations));
   MojoValue result = state.file->var(
       primitive[{kParameterOutputStaticShape.equal(outputStaticShape),
                  kParameterStaticPermutations.equal(staticPermutations)}](
-          {state.getMojoValueFor(getInput()),
-           state.getMojoValueFor(getPermutations())}));
+          args));
   state.setMojoValueFor(getResult(), result);
+  recordViewSpec(state, getResult(), state.getTensorSpecFor(getInput()));
+  return success();
+}
+
+LogicalResult TensorCreateCollapseOp::emitMojo(EmitMojoState &state) {
+  auto primDecl = state.registry.lookupPrimitive(
+      TensorCreateCollapseOp::getOperationName());
+  ASSERT_STREAM(primDecl, "Primitive not found for "
+                              << TensorCreateCollapseOp::getOperationName());
+  MojoValue primitive(primitiveMojoName(primDecl));
+  MojoValue outputStaticShape = state.file->comptime(
+      EmitMojoState::getAsCoordMojoValue(getOutShape().getIntDims()));
+  MojoValue groups =
+      state.file->comptime(EmitMojoState::getAsCoordMojoValue(getGroups()));
+  // The rank as a literal: Mojo can't fold a rank read off
+  // `output_static_shape` when it unifies it with the rank a kernel's other
+  // tensors bind.
+  MojoValue result = state.file->var(primitive[{
+      kParameterOutputStaticShape.equal(outputStaticShape),
+      MojoValue("groups").equal(groups),
+      MojoValue("out_rank")
+          .equal(MojoValue(std::to_string(getOutShape().getRank())))}](
+      {state.getMojoValueFor(getInput())}));
+  state.setMojoValueFor(getResult(), result);
+  recordViewSpec(state, getResult(), state.getTensorSpecFor(getInput()));
   return success();
 }
 namespace {} // namespace
@@ -799,12 +861,11 @@ prepareDeclarativeCall(Operation *op, EmitMojoState &state, ValueRange outputs,
   SmallVector<Value> operandValues(outputs.begin(), outputs.end());
   llvm::append_range(operandValues, inputs);
   for (Value value : operandValues) {
-    if (!isa<MOGG::TensorType, MOGG::BufferType, MOGG::ScalarType>(
-            value.getType())) {
-      op->emitOpError()
-          << "a declarative launch passes only tensors, buffers and scalars "
-             "to the device, but got "
-          << value.getType();
+    if (!isa<MOGG::TensorType, MOGG::BufferType, MOGG::ScalarType,
+             MOGG::WorkspaceType>(value.getType())) {
+      op->emitOpError() << "a declarative launch passes only tensors, buffers, "
+                           "scalars, and a workspace to the device, but got "
+                        << value.getType();
       return failure();
     }
     if (isa<MOGG::ScalarType>(value.getType())) {
@@ -860,12 +921,12 @@ prepareDeclarativeCall(Operation *op, EmitMojoState &state, ValueRange outputs,
 //   def execute_device_N(a0: T0.device_type, a1: T1, a2: T2.device_type):
 //       Kernel[...].execute_device[...](T0(a0), a1, a2)
 static MojoValue
-emitDeviceKernel(MojoBuilder &builder, const DeviceKernelArgs &args,
+emitDeviceKernel(MojoBuilder &builder, ArrayRef<NamedMojoDef> arguments,
                  std::function<void(const FunctionBody &)> &&body) {
-  return builder.lambda("execute_device_", /*parameters=*/{}, args.parameters,
+  return builder.lambda("execute_device_", /*parameters=*/{}, arguments,
                         /*returnType=*/std::nullopt,
                         MojoBuilder::LambdaInline::kAutomatic,
-                        /*isAsync=*/false, /*raises=*/false,
+                        /*raises=*/false,
                         /*captureConvention=*/"", std::move(body));
 }
 
@@ -874,10 +935,10 @@ emitDeviceKernel(MojoBuilder &builder, const DeviceKernelArgs &args,
 //
 //   mogg_launch_declarative[execute_device_N](ctx, config, operand0, operand1)
 static void emitLaunch(EmitMojoState &state, const MojoValue &ctx,
-                       const MojoValue &kernel, const DeviceKernelArgs &args,
+                       const MojoValue &kernel, ArrayRef<MojoValue> kernelArgs,
                        const MojoValue &config) {
   SmallVector<MojoValue> launchArgs{ctx, config};
-  llvm::append_range(launchArgs, args.launchArgs);
+  llvm::append_range(launchArgs, kernelArgs);
   state.file->call(kFnMoggLaunchDeclarative, {kernel}, launchArgs);
   state.genAllKeepAliveStatements();
 }
@@ -904,27 +965,27 @@ static LogicalResult emitDeclarativeLaunch(CallOpaqueOp op,
 
   MojoBuilder &builder = *state.file;
   MojoValue ctx = state.getMojoValueFor(op.getDeviceContexts().front());
+  // Only `execute_device` takes the workspace.
+  ArrayRef<MojoValue> configOperands =
+      adaptor.executeDeviceFunction->dropWorkspaceInput(
+          ArrayRef<MojoValue>(call->operands));
   MojoValue config =
-      builder.var(call->executeConfiguration(call->operands), /*cache=*/false);
+      builder.var(call->executeConfiguration(configOperands), /*cache=*/false);
   DeviceKernelArgs args;
   SmallVector<unsigned> indices = args.add(builder, *call);
   MojoValue kernel =
-      emitDeviceKernel(builder, args, [&](const FunctionBody &body) {
+      emitDeviceKernel(builder, args.parameters, [&](const FunctionBody &body) {
         builder.call(call->executeDevice.function,
                      call->executeDevice.parameters,
                      args.rebuild(body, indices));
       });
-  emitLaunch(state, ctx, kernel, args, config);
+  emitLaunch(state, ctx, kernel, args.launchArgs, config);
   return success();
 }
 
 // Emits a call to the kernel's `execute`, which launches the kernel itself:
 //
 //   Kernel[...].execute[...](output0, input0, ctx)
-//
-// or, for a kernel that returns an `!mo.opaque`, binds the result:
-//
-//   var result = Kernel[...].execute[...](input0, ctx)
 static LogicalResult emitExecuteCall(CallOpaqueOp op, EmitMojoState &state,
                                      KernelDeclAdaptor &adaptor) {
   // DPS: outputs, then inputs, then `$device_contexts` (wired by `MAPToMOGG`)
@@ -944,13 +1005,7 @@ static LogicalResult emitExecuteCall(CallOpaqueOp op, EmitMojoState &state,
   if (failed(execute))
     return failure();
 
-  // A kernel returning an `!mo.opaque` returns it by value, so bind the call's
-  // result to a var the enclosing `mogg.output` can forward, instead of
-  // emitting the call as a bare statement.
-  if (Value opaqueRes = op.getOpaqueResult())
-    state.setMojoValueFor(opaqueRes, state.file->var((*execute)(operands)));
-  else
-    state.file->call(execute->function, execute->parameters, operands);
+  state.file->call(execute->function, execute->parameters, operands);
   state.genAllKeepAliveStatements();
   return success();
 }
@@ -968,92 +1023,146 @@ LogicalResult CallOpaqueOp::emitMojo(EmitMojoState &state) {
   return emitExecuteCall(*this, state, adaptor);
 }
 
-// Emits the call's `execute_configuration` and adds the call to the enclosing
-// blob, which launches it.
+// Returns a declarative call's operands in the order its entry points take
+// them: the outputs, then the inputs.
+static SmallVector<MojoValue> declarativeOperands(EmitMojoState &state,
+                                                  ValueRange outputs,
+                                                  ValueRange inputs) {
+  SmallVector<MojoValue> operands;
+  for (ValueRange values : {outputs, inputs})
+    for (Value value : values)
+      operands.push_back(state.getMojoValueFor(value));
+  return operands;
+}
+
+// The call is in a launch's kernel, with operands it built there in their
+// roles:
+//
+//   Kernel[...].execute_device[...](output0, input0, ...)
 LogicalResult CallExecuteDeviceOp::emitMojo(EmitMojoState &state) {
   KernelDeclAdaptor adaptor(state.registry.lookupKernelBySymName(getCallee()));
-  FailureOr<DeclarativeCall> call = prepareDeclarativeCall(
-      *this, state, getOutputs(), getInputs(), adaptor, getKernelParamAttr());
-  if (failed(call))
+  FailureOr<KernelCallee> executeDevice = resolveKernelCallee(
+      *this, state, adaptor, KernelFunctionKind::ExecuteDevice,
+      getKernelParamAttr());
+  if (failed(executeDevice))
     return failure();
-
-  // The call's parent blob pushed its context before emitting its body, and
-  // the blob's verifier gave every call the same context.
-  GraphBlobRegion &blob = state.currentRegion<GraphBlobRegion>();
-  blob.ctx = getDeviceContext();
-  MojoBuilder &builder = *state.file;
-  MojoValue config =
-      builder.var(call->executeConfiguration(call->operands), /*cache=*/false);
-  SmallVector<unsigned> indices = blob.args.add(builder, *call);
-  blob.members.push_back({std::move(*call), std::move(indices), config});
+  state.file->call(executeDevice->function, executeDevice->parameters,
+                   declarativeOperands(state, getOutputs(), getInputs()));
   return success();
 }
 
-// Emits the body's declarative calls as one launch on every core and thread of
-// the device, which `_graph_blob.launch_config` gets from the device's target.
-// Each call runs its `execute_device` only on the first blocks of the launch,
-// as many as its own grid has:
-//
-//   var config0 = Kernel0[...].execute_configuration[...](operands0...)
-//   var config1 = Kernel1[...].execute_configuration[...](operands1...)
-//   comptime T0 = type_of(operand0)  # one per distinct operand
-//   var launch = _graph_blob.launch_config(ctx)
-//   def execute_device_N(a0: T0.device_type, ..., a5: Int32, a6: Int32):
-//       if _graph_blob.is_thread_active(a5):
-//           Kernel0[...].execute_device[...](T0(a0), ...)
-//       _graph_blob.barrier()
-//       if _graph_blob.is_thread_active(a6):
-//           Kernel1[...].execute_device[...](...)
-//   mogg_launch_declarative[execute_device_N](
-//       ctx, launch, operand0, ...,
-//       _graph_blob.active_threads(config0.get_grid_dim(),
-//                                  config0.get_block_dim(),
-//                                  launch.get_grid_dim(),
-//                                  launch.get_block_dim()), ...)
-//
-// Every thread reaches every barrier, so a barrier sits outside the guards.
-LogicalResult GraphBlobOp::emitMojo(EmitMojoState &state) {
-  // Each body op emits through `lowerOpToMojo`, which passes it only the state,
-  // so the state carries the blob for each call to add itself to. The scope
-  // pops it on every return; nothing needs the outer value back, because the
-  // verifier keeps a blob out of another.
-  auto blobScope = state.enterRegion<GraphBlobRegion>();
-  for (Operation &op : getBody().getOps())
-    if (failed(state.lowerOpToMojo(&op)))
-      return failure();
-  GraphBlobRegion &blob = state.currentRegion<GraphBlobRegion>();
-  ASSERT_STREAM(!blob.members.empty(), "the verifier requires a call");
+//   var config = Kernel[...].execute_configuration[...](output0, input0, ...)
+LogicalResult CallExecuteConfigurationOp::emitMojo(EmitMojoState &state) {
+  KernelDeclAdaptor adaptor(state.registry.lookupKernelBySymName(getCallee()));
+  FailureOr<KernelCallee> executeConfiguration = resolveKernelCallee(
+      *this, state, adaptor, KernelFunctionKind::ExecuteConfiguration,
+      getKernelParamAttr());
+  if (failed(executeConfiguration))
+    return failure();
+  MojoValue config =
+      state.file->var((*executeConfiguration)(declarativeOperands(
+                          state, getOutputs(), getInputs())),
+                      /*cache=*/false);
+  state.setMojoValueFor(getConfig(), config);
+  return success();
+}
 
-  MojoBuilder &builder = *state.file;
-  MojoValue graphBlob(kGraphBlobModuleAlias);
-  MojoValue ctx = state.getMojoValueFor(blob.ctx);
+//   var launch = _graph_blob_launch_config(ctx)
+LogicalResult GraphBlobLaunchConfigOp::emitMojo(EmitMojoState &state) {
+  MojoValue launchConfig(
+      primitiveMojoName(state.registry.lookupPrimitive(getOperationName())));
   MojoValue launch =
-      builder.var(graphBlob.get("launch_config")({ctx}), /*cache=*/false);
+      state.file->var(launchConfig({state.getMojoValueFor(getDeviceContext())}),
+                      /*cache=*/false);
+  state.setMojoValueFor(getConfig(), launch);
+  return success();
+}
 
-  SmallVector<unsigned> active;
-  for (const GraphBlobRegion::Member &member : blob.members) {
-    MojoValue threads = graphBlob.get("active_threads")(
-        {member.config.get("get_grid_dim")(),
-         member.config.get("get_block_dim")(), launch.get("get_grid_dim")(),
-         launch.get("get_block_dim")()});
-    active.push_back(blob.args.addScalar(threads, "Int32"));
+//   var active = _graph_blob_active_threads(
+//       config.get_grid_dim(), config.get_block_dim(),
+//       launch.get_grid_dim(), launch.get_block_dim())
+LogicalResult GraphBlobActiveThreadsOp::emitMojo(EmitMojoState &state) {
+  MojoValue activeThreads(
+      primitiveMojoName(state.registry.lookupPrimitive(getOperationName())));
+  MojoValue config = state.getMojoValueFor(getConfig());
+  MojoValue launch = state.getMojoValueFor(getLaunch());
+  MojoValue active = state.file->var(
+      activeThreads(
+          {config.get("get_grid_dim")(), config.get("get_block_dim")(),
+           launch.get("get_grid_dim")(), launch.get("get_block_dim")()}),
+      /*cache=*/false);
+  state.setMojoValueFor(getActive(), active);
+  return success();
+}
+
+// Emits the region as one kernel and launches it with the operands. A dim
+// crosses as `Int64`, because GPU launches reject `Int` arguments:
+//
+//   comptime T0 = type_of(operand0)  # one per operand that isn't a dim
+//   def execute_device_N(a0: T0.device_type, a1: Int64, ...):
+//       ...  # the region, which reads a1 as Int(a1)
+//   mogg_launch_declarative[execute_device_N](ctx, config, operand0,
+//                                             Int64(dim1), ...)
+LogicalResult GraphBlobLaunchOp::emitMojo(EmitMojoState &state) {
+  MojoBuilder &builder = *state.file;
+  SmallVector<NamedMojoDef> kernelParams;
+  SmallVector<MojoValue> kernelArgs;
+  for (Value arg : getArgs()) {
+    MojoValue value = state.getMojoValueFor(arg);
+    if (isa<DimType>(arg.getType())) {
+      kernelParams.emplace_back("operand", kStructInt64);
+      kernelArgs.push_back(kStructInt64({value}));
+      continue;
+    }
+    kernelParams.emplace_back(
+        "operand", builder.comptime(kFnTypeOf({value})).get("device_type"));
+    kernelArgs.push_back(value);
   }
 
+  bool failedToLower = false;
   MojoValue kernel =
-      emitDeviceKernel(builder, blob.args, [&](const FunctionBody &body) {
-        for (auto [i, member] : llvm::enumerate(blob.members)) {
-          if (i > 0)
-            builder.call(graphBlob.get("barrier"));
-          MojoValue isActive = graphBlob.get("is_thread_active")(
-              {body.arguments[active[i]].resolvedName});
-          const KernelCallee &executeDevice = member.call.executeDevice;
-          builder.if_(isActive, [&] {
-            builder.call(executeDevice.function, executeDevice.parameters,
-                         blob.args.rebuild(body, member.indices));
-          });
-        }
+      emitDeviceKernel(builder, kernelParams, [&](const FunctionBody &body) {
+        EmitMojoState::ValueScope scope(state);
+        for (auto [blockArg, param] :
+             llvm::zip_equal(getBody().getArguments(), body.arguments))
+          state.setMojoValueFor(blockArg, isa<DimType>(blockArg.getType())
+                                              ? kStructInt({param.resolvedName})
+                                              : param.resolvedName);
+        for (Operation &op : getBody().getOps())
+          if (failed(state.lowerOpToMojo(&op))) {
+            failedToLower = true;
+            return;
+          }
       });
-  emitLaunch(state, ctx, kernel, blob.args, launch);
+  if (failedToLower)
+    return failure();
+  emitLaunch(state, state.getMojoValueFor(getDeviceContext()), kernel,
+             kernelArgs, state.getMojoValueFor(getConfig()));
+  return success();
+}
+
+//   if _graph_blob_is_thread_active(active):
+//       ...  # the region
+LogicalResult GraphBlobCallOp::emitMojo(EmitMojoState &state) {
+  PrimitiveDeclOp isThreadActive =
+      state.registry.lookupPrimitive(kMoggGraphBlobIsThreadActiveRegistration);
+  MojoValue isActive = MojoValue(primitiveMojoName(isThreadActive))(
+      {state.getMojoValueFor(getActive())});
+  bool failedToLower = false;
+  state.file->if_(isActive, [&] {
+    for (Operation &op : getBody().getOps())
+      if (failed(state.lowerOpToMojo(&op))) {
+        failedToLower = true;
+        return;
+      }
+  });
+  return failure(failedToLower);
+}
+
+//   _graph_blob_barrier()
+LogicalResult GraphBlobBarrierOp::emitMojo(EmitMojoState &state) {
+  state.file->call(MojoValue(
+      primitiveMojoName(state.registry.lookupPrimitive(getOperationName()))));
   return success();
 }
 
@@ -1112,22 +1221,16 @@ static MojoValue simdLoadFromCapture(const FusedTensorArg &arg,
                                      const MojoValue &width,
                                      const MojoValue &alignment,
                                      const MojoValue &coord) {
-  // The pointer-based load wants an `IndexList[rank]`, sized by the capture's
-  // own static spec.
-  MojoValue indices = coordToIndexList(coord, arg.spec.get(kParameterRank));
-  return kFnMsSimdLoadFromTensorPointer[{
-      kParameterStaticSpec.equal(arg.spec), kParameterSimdWidth.equal(width),
-      kParameterElementAlignment.equal(alignment)}](
-      {arg.ptr, arg.shape, arg.strides, indices});
+  return kFnSimdLoadFromTile[{kParameterAlignment.equal(arg.alignment),
+                              kParameterSimdWidth.equal(width),
+                              kParameterElementAlignment.equal(alignment)}](
+      {arg.tile, coord});
 }
 
 LogicalResult TensorLoadOp::emitMojo(EmitMojoState &state) {
   // The enclosing lambda installs its width and alignment, so they are read
   // from the state rather than assumed. Every fusion lane records its
-  // receiver's decomposed `ManagedTensorSlice` (ptr/shape/strides + comptime
-  // `StaticTensorSpec`) via `setFusedTensorArgFor`, so
-  // `simd_load_from_tensor_pointer` honors the spec's static layout
-  // (stride-correct for fused views) and alignment.
+  // receiver's tile and static alignment via `setFusedTensorArgFor`.
   const FusedTensorArg &arg = state.getFusedTensorArgFor(getTensor());
   const MojoValue &idx = state.getMojoValueFor(getIndex());
   const ElementwiseLambdaRegion &parameters =
@@ -1149,18 +1252,14 @@ LogicalResult TensorStoreOp::emitMojo(EmitMojoState &state) {
       state.currentRegion<ElementwiseLambdaRegion>();
 
   // The method's generic `dtype` comptime parameter isn't statically known to
-  // equal the store target's own spec dtype, so the stored value needs an
-  // explicit rebind to the capture spec's own dtype.
-  MojoValue rebound = value.rebind(
-      kStructSIMD[{arg.spec.get(kParameterDType), parameters.width()}]);
-  // The loop index arrives as a `Coord`; the pointer-based store wants an
-  // `IndexList[rank]`, sized by the capture's own static spec.
-  MojoValue indices = coordToIndexList(idx, arg.spec.get(kParameterRank));
-  state.file->call(kFnMsSimdStoreIntoTensorPointer,
-                   {kParameterStaticSpec.equal(arg.spec),
-                    kParameterSimdWidth.equal(parameters.width()),
+  // equal the store target's own dtype, so the stored value needs an explicit
+  // rebind to the tile's dtype.
+  MojoValue rebound = value.rebind(kStructSIMD[{
+      kFnTypeOf({arg.tile}).get(kParameterDType), parameters.width()}]);
+  state.file->call(kFnSimdStoreIntoTile,
+                   {kParameterAlignment.equal(arg.alignment),
                     kParameterElementAlignment.equal(parameters.alignment())},
-                   {arg.ptr, arg.shape, arg.strides, indices, rebound});
+                   {arg.tile, idx, rebound});
   return success();
 }
 
@@ -1178,13 +1277,9 @@ LogicalResult TileStoreOp::emitMojo(EmitMojoState &) {
 /// `!mogg.tensor` is opaque, so shape / dtype / mutability are read from the
 /// op that creates the capture, as in `CallForeachOp::emitMojo`.
 struct FusedCaptureInfo {
-  /// The capture's `ManagedTensorSlice`, decomposed into device-passable parts:
-  /// pointer and runtime shape/strides as enclosing-function locals, and
-  /// `spec`, the comptime `StaticTensorSpec`. Load/store go through
-  /// `simd_{load_from,store_into}` on these.
-  MojoValue ptr;
-  MojoValue shape;
-  MojoValue strides;
+  /// The capture's `TileTensor`, an enclosing-function local, and `spec`, its
+  /// comptime `StaticTensorSpec`, which carries the static alignment.
+  MojoValue tile;
   MojoValue spec;
   /// Literals, baked directly into the functor's field/param types.
   MojoValue dtype;
@@ -1210,46 +1305,31 @@ collectFusedCaptureInfos(EmitMojoState &state, Operation *op,
     if (capDtypeOr.isError())
       return op->emitOpError("failed to convert capture dtype to Mojo");
 
-    // Views have already folded their access pattern into the decomposed
-    // pointer/shape/strides. `spec` is a comptime alias in the enclosing scope
-    // so it is nameable where the functor is instantiated and inside a
-    // trivially-capturing foreach closure (where `mts.static_spec` would
-    // reference the uncaptured slice).
-    ManagedTensorSliceRef capRef(state.getMojoValueFor(cap));
-    // `unsafe_ptr()` erases the origin to `MutAnyOrigin`, matching the
-    // functor's pointer field and `simd_*_tensor_pointer`'s `ptr` parameter.
-    MojoValue ptr = state.file->var(capRef.unsafePtr());
-    MojoValue shape = state.file->var(capRef.shape());
-    MojoValue strides = state.file->var(capRef.strides());
-    MojoValue spec = state.file->comptime(capRef.staticSpec());
-    infos.push_back({ptr, shape, strides, spec,
+    // Views have already folded their access pattern into the tile's layout.
+    infos.push_back({state.getMojoValueFor(cap), state.getTensorSpecFor(cap),
                      state.mlirDTypeToMojoType(*capDtypeOr), create.getMut()});
   }
   return infos;
 }
 
-// Builds a `ManagedTensorSlice` over `ptr` with `layout`/`dtype`/`rank`, via
-// the `mogg.tensor.__init__` primitive. `ptr` may be a real base pointer (so an
-// accumulating kernel can accumulate through it) or a dangling one (for a
-// kernel that only reads shape and never touches the pointer).
-static MojoValue emitBaseSliceFromPtr(EmitMojoState &state, MojoValue dtype,
-                                      unsigned rank, MojoValue layout,
-                                      MojoValue alignment, MojoValue ptr) {
+// Builds a tensor over `bytes` with `layout` and `dtype`, via the
+// `mogg.tensor.__init__` primitive.
+static MojoValue emitBaseTensorFromBytes(EmitMojoState &state, MojoValue dtype,
+                                         MojoValue layout, MojoValue bytes) {
   auto tensorInitPrimDecl =
       state.registry.lookupPrimitive(TensorInitOp::getOperationName());
   ASSERT_STREAM(tensorInitPrimDecl,
                 "Primitive not found for " << TensorInitOp::getOperationName());
-  return state.file->var(MojoValue(primitiveMojoName(tensorInitPrimDecl))[{
-      dtype, static_cast<uint64_t>(rank), false,
-      kStructIO.get(MO::stringifyIOKind(MO::IOKind::Input)), alignment}](
-      {OpaquePointerRef(ptr).bitcast(kComptimeDTypeNoneType)(), layout}));
+  return state.file->var(MojoValue(primitiveMojoName(
+      tensorInitPrimDecl))[{dtype}]({std::move(bytes), layout}));
 }
 
 LogicalResult TensorGetPtrOp::emitMojo(EmitMojoState &state) {
-  // Read the raw base pointer of the input slice. This op lives in the kernel
-  // body (outside any fusion lambda), so `state.file->` is the right scope.
-  ManagedTensorSliceRef mts(state.getMojoValueFor(getTensor()));
-  state.setMojoValueFor(getResult(), state.file->var(mts.rawPtr()));
+  // This op lives in the kernel body (outside any fusion lambda), so
+  // `state.file->` is the right scope.
+  state.setMojoValueFor(getResult(),
+                        state.file->var(kFnMoggTensorBytes(
+                            {state.getMojoValueFor(getTensor())})));
   return success();
 }
 
@@ -1266,8 +1346,8 @@ static FailureOr<unsigned> fusedRegionRank(Operation *op, Value shape) {
 /// The `Coord` type a fused-region op's `$shape` operand has, spelled from
 /// the feeding `shape.create`'s static/dynamic split: static dims as
 /// `layout.ComptimeInt[n]`, dynamic ones as `Int`. The functor's shape-
-/// capture fields carry it so the reshape/slice-select primitives the body
-/// calls see the split in the field's own type.
+/// capture fields carry it so the reshape primitive the body calls sees the
+/// split in the field's own type.
 static FailureOr<MojoValue> fusedRegionShapeCoordType(Operation *op,
                                                       Value shape) {
   auto shapeCreate = shape.getDefiningOp<ShapeCreateOp>();
@@ -1319,9 +1399,9 @@ emitMapFusionFunctor(EmitMojoState &state, Region &region,
   MojoValue structNameVal = state.file.declarations().newVar(
       state.file.declarations().getIdentifier(lane.structName.str()));
   // One comptime `StaticTensorSpec` param per capture with a concrete dtype
-  // (so `simd_*_tensor_pointer` infers it) but inferred rank/layout (`_`: a
-  // view's symbolic rank wouldn't unify with a literal). Read back as
-  // `sb.parameters[j]`.
+  // but inferred rank/layout (`_`: a view's symbolic rank wouldn't unify with
+  // a literal). It types the capture's tile field and carries its alignment.
+  // Read back as `sb.parameters[j]`.
   SmallVector<NamedMojoDef> structParams;
   for (unsigned j = 0; j < numCaptures; ++j)
     structParams.push_back(NamedMojoDef(
@@ -1333,12 +1413,10 @@ emitMapFusionFunctor(EmitMojoState &state, Region &region,
   // `Coord` fields, typed by each capture's static/dynamic split.
   SmallVector<MojoValue> shapeCaptureFields(numShapeCaptures);
 
-  // Functor-side names per capture: the (ptr, shape, strides) fields and the
-  // `Self.`-qualified spec param, minted in the struct callback below and read
-  // back in the method body.
-  SmallVector<MojoValue> selfPtrFields(numCaptures);
-  SmallVector<MojoValue> selfShapeFields(numCaptures);
-  SmallVector<MojoValue> selfStridesFields(numCaptures);
+  // Functor-side names per capture: the tile field and the `Self.`-qualified
+  // spec param, minted in the struct callback below and read back in the
+  // method body.
+  SmallVector<MojoValue> selfTileFields(numCaptures);
   SmallVector<MojoValue> selfSpecParams(numCaptures);
 
   bool errOccurred = false;
@@ -1346,28 +1424,14 @@ emitMapFusionFunctor(EmitMojoState &state, Region &region,
     auto declarations = state.file.enterDeclarations();
     state.file.declarations().structDecl(
         structNameVal, structParams,
-        {lane.traitName, "TrivialRegisterPassable"},
+        {lane.traitName, "ImplicitlyCopyable", "RegisterPassable"},
         [&](const MojoBuilder::StructBody &sb) {
           for (unsigned j = 0; j < numCaptures; ++j) {
             FusedCaptureInfo &capture = captureInfos[j];
             selfSpecParams[j] = MojoValue("Self").get(sb.parameters[j]);
-            // Shape/strides fields are sized by the spec's own rank, so they
-            // unify with the runtime `shape()`/`strides()` instance args (both
-            // from the same slice) -- symbolic rank and all.
-            MojoValue indexListType =
-                kStructIndexList[selfSpecParams[j].get(kParameterRank)];
-            MojoValue scalarType = scalarOfDType(capture.dtype);
-            // A `MutAnyOrigin` pointer field (mutable-any, matching
-            // `simd_*_tensor_pointer`'s `ptr` parameter) needs the legacy
-            // any-origin opt-in the Mojo parser otherwise rejects.
-            state.file.declarations().verbatim(
-                "@__allow_legacy_any_origin_fields");
-            selfPtrFields[j] = state.file.declarations().varDecl(
-                kStructPointer[{scalarType, kComptimeMutAnyOrigin}]);
-            selfShapeFields[j] =
-                state.file.declarations().varDecl(indexListType);
-            selfStridesFields[j] =
-                state.file.declarations().varDecl(indexListType);
+            selfTileFields[j] = state.file.declarations().varDecl(
+                TileTensorRef::captureFieldType(capture.dtype.text,
+                                                selfSpecParams[j].text));
           }
           for (unsigned k = 0; k < numShapeCaptures; ++k)
             shapeCaptureFields[k] =
@@ -1429,19 +1493,16 @@ emitMapFusionFunctor(EmitMojoState &state, Region &region,
                 }
 
                 for (unsigned j = 0; j < numCaptures; ++j) {
-                  // Each capture gets a fresh block arg. Record its decomposed
-                  // MTS components off the struct's fields/param for the body's
-                  // loads/stores; the spec carries the static alignment.
-                  Value captureArg = region.getArgument(captureBase + j);
+                  // Each capture's block arg reads its tile field; the spec
+                  // carries the static alignment.
                   state.setFusedTensorArgFor(
-                      captureArg, {kParameterSelf.get(selfPtrFields[j]),
-                                   kParameterSelf.get(selfShapeFields[j]),
-                                   kParameterSelf.get(selfStridesFields[j]),
-                                   selfSpecParams[j]});
+                      region.getArgument(captureBase + j),
+                      {kParameterSelf.get(selfTileFields[j]),
+                       selfSpecParams[j].get(kParameterAlignment)});
                 }
 
                 // Shape captures follow the tensor captures as trailing block
-                // args; each resolves straight to its own `IndexList` field.
+                // args; each resolves straight to its own `Coord` field.
                 for (unsigned k = 0; k < numShapeCaptures; ++k)
                   state.setMojoValueFor(
                       region.getArgument(captureBase + numCaptures + k),
@@ -1473,18 +1534,16 @@ emitMapFusionFunctor(EmitMojoState &state, Region &region,
     return failure();
 
   // Instantiate the functor: per capture, the comptime `StaticTensorSpec` and
-  // the (ptr, shape, strides) instance fields, in the declared order. The spec
-  // param's inferred rank/layout are resolved from each passed spec.
+  // the tile field, in the declared order. The spec param's inferred
+  // rank/layout are resolved from each passed spec.
   SmallVector<MojoValue> comptimeArgs;
   SmallVector<MojoValue> instanceArgs;
   for (const FusedCaptureInfo &capture : captureInfos) {
     comptimeArgs.push_back(capture.spec);
-    instanceArgs.push_back(capture.ptr);
-    instanceArgs.push_back(capture.shape);
-    instanceArgs.push_back(capture.strides);
+    instanceArgs.push_back(capture.tile);
   }
-  // Shape captures' `IndexList`s follow the (ptr, shape, strides) triples, in
-  // the trailing field order the struct was declared with.
+  // Shape captures' `Coord`s follow the tiles, in the trailing field order the
+  // struct was declared with.
   for (MojoValue shapeArg : shapeCaptureArgs)
     instanceArgs.push_back(shapeArg);
   return state.file->var(structNameVal[comptimeArgs](instanceArgs));
@@ -1498,14 +1557,15 @@ monoidType(EmitMojoState &state, RowwiseReduceOp fold, const MojoValue &width) {
       state.registry.lookupKernelBySymName(fold.getMonoid()));
   StringRef widthParam = adaptor.reduction->getWidthParam().getValue();
   DictionaryAttr bound = fold.getParamsAttr();
-  if (widthParam.empty() || !bound)
-    return fold.emitOpError("has no width parameter or bound params");
+  ASSERT_STREAM(!widthParam.empty() && bound,
+                "`declVerifyReduction` requires a width parameter and "
+                "`mogg-rowwise-bind-monoids` binds the parameters");
   SmallVector<MojoValue> params;
   for (NamedAttribute param : bound) {
     ErrorOr<DType> dtype =
         M::MO::fromMLIRType(cast<TypeAttr>(param.getValue()).getValue());
-    if (dtype.isError())
-      return fold.emitOpError("binds a parameter to a non-dtype type");
+    ASSERT_STREAM(!dtype.isError(),
+                  "`mogg-rowwise-bind-monoids` binds dtype parameters only");
     params.push_back(MojoValue(param.getName().getValue())
                          .equal(state.mlirDTypeToMojoType(*dtype)));
   }
@@ -1533,6 +1593,9 @@ static LogicalResult bindRowValues(EmitMojoState &state, Region &region,
         return failure();
       continue;
     }
+    // A cache is the Row's handle, not a value of the row.
+    if (value.getDefiningOp<RowwiseCacheOp>())
+      continue;
     // <value>.slice[width]()
     state.setMojoValueFor(value,
                           state.getMojoValueFor(value).get("slice")[width]({}));
@@ -1541,12 +1604,18 @@ static LogicalResult bindRowValues(EmitMojoState &state, Region &region,
 }
 
 // Lowers the body of `phase` inside a phase lambda of width `width`, at the
-// element index `idx`, reading the row's tile as `tile`.
+// element index `idx`, reading the row's tile as `tile`. Its loads use the
+// Row's alignment:
+//
+//   comptime al = Context[params].element_alignment[dtype, w]()
 static LogicalResult lowerPhaseBody(EmitMojoState &state,
                                     RowwisePhaseOpInterface phase,
                                     const MojoValue &width,
-                                    const MojoValue &alignment,
                                     const MojoValue &tile) {
+  const RowwiseBodyRegion &info = state.currentRegion<RowwiseBodyRegion>();
+  MojoValue alignment =
+      state.file->comptime(kStructRowwiseContext[info.params].get(
+          kParameterElementAlignment)[{info.dtype, width}]({}));
   auto parametersScope =
       state.enterRegion<ElementwiseLambdaRegion>(width, alignment);
   state.setMojoValueFor(phase.getIndexArg(), "idx");
@@ -1557,6 +1626,41 @@ static LogicalResult lowerPhaseBody(EmitMojoState &state,
     if (failed(state.lowerOpToMojo(&op)))
       return failure();
   return success();
+}
+
+// What a phase's closure reads as `tile`: the row's tile, or the cache it
+// reads. A phase that reads a cache calls the Row's cached overload, which
+// takes the cache first and the cache's `compute` last:
+//
+//   row.<call>(<closure>, load)                     the tile
+//   row.<call>(cache, <closure>, load, compute)     a cache
+struct PhaseTile {
+  MojoValue dtype;
+  RowwiseCacheOp cache;
+
+  SmallVector<MojoValue> callArgs(EmitMojoState &state,
+                                  const MojoValue &closure) {
+    const RowwiseBodyRegion &info = state.currentRegion<RowwiseBodyRegion>();
+    if (!cache)
+      return {closure, info.load};
+    return {state.getMojoValueFor(cache.getResult()), closure, info.load,
+            info.cacheComputes.lookup(cache.getResult())};
+  }
+};
+
+// The Mojo dtype `cache` keeps; its verifier checks it is one.
+static MojoValue cachedDType(EmitMojoState &state, RowwiseCacheOp cache) {
+  ErrorOr<DType> dtype = M::MO::fromMLIRType(cache.getType().getElementType());
+  ASSERT_STREAM(!dtype.isError(), << "a verified cache keeps a dtype");
+  return state.mlirDTypeToMojoType(*dtype);
+}
+
+static PhaseTile phaseTile(EmitMojoState &state,
+                           RowwisePhaseOpInterface phase) {
+  RowwiseCacheOp cache = phase.getReadCache();
+  return {cache ? cachedDType(state, cache)
+                : state.currentRegion<RowwiseBodyRegion>().dtype,
+          cache};
 }
 
 // Appends a launch's width limit to its arguments: a static one as an `Idx`,
@@ -1570,8 +1674,8 @@ static void appendMaxSimdWidthArg(SmallVectorImpl<MojoValue> &arguments,
     arguments.push_back(kArgMaxSimdWidth.equal(kAliasIdx[*maxSimdWidth]));
   if (!dynamicMaxSimdWidth)
     return;
-  MojoValue dims = coordToIndexList(state.getMojoValueFor(dynamicMaxSimdWidth));
-  MojoValue divisor = state.file->var(kFnPow2DivisorOfDims({dims}));
+  MojoValue divisor = state.file->var(
+      kFnPow2DivisorOfDims({state.getMojoValueFor(dynamicMaxSimdWidth)}));
   MojoValue scalarInt = scalarOfDType(kStructDType.get(kEnumDTypeInt));
   arguments.push_back(kArgMaxSimdWidth.equal(scalarInt({divisor})));
 }
@@ -1599,13 +1703,15 @@ rowwiseLaunchArgs(CallRowwiseOp op, EmitMojoState &state, MojoValue bodyFn,
 //       body, shape, ctx)
 LogicalResult CallRowwiseOp::emitMojo(EmitMojoState &state) {
   RowwiseTileOp tile = getTile();
-  if (!tile || !getAccum() || !getNumPhases() || !getDtypeSize() ||
-      !getSimdMonoid())
-    return emitOpError("isn't legalized for the Row API");
+  ASSERT_STREAM(tile && getAccum() && getNumPhases() && getDtypeSize() &&
+                    getSimdMonoid(),
+                "a rowwise body reaches emit only after "
+                "`mogg-rowwise-set-launch-params`");
   ErrorOr<DType> dtypeOr = M::MO::fromMLIRType(tile.getType().getElementType());
   ErrorOr<DType> accumOr = M::MO::fromMLIRType(*getAccum());
-  if (dtypeOr.isError() || accumOr.isError())
-    return emitOpError("has a non-dtype `dtype` or `accum`");
+  ASSERT_STREAM(!dtypeOr.isError() && !accumOr.isError(),
+                "`mogg-rowwise-set-launch-params` binds the tile's dtype and "
+                "accumulation dtype");
   MojoValue dtype = state.mlirDTypeToMojoType(*dtypeOr);
   MojoValue accum = state.mlirDTypeToMojoType(*accumOr);
 
@@ -1620,15 +1726,15 @@ LogicalResult CallRowwiseOp::emitMojo(EmitMojoState &state) {
   ArrayRef<BlockArgument> args = body.getArguments();
   for (auto [arg, info] : llvm::zip(args, *captureInfosOr))
     state.setFusedTensorArgFor(arg,
-                               {info.ptr, info.shape, info.strides, info.spec});
+                               {info.tile, info.spec.get(kParameterAlignment)});
 
   SmallVector<RowwiseReduceOp> folds =
       llvm::to_vector(body.getOps<RowwiseReduceOp>());
   auto simdFold = llvm::find_if(folds, [&](RowwiseReduceOp fold) {
     return fold.getMonoidAttr() == getSimdMonoidAttr();
   });
-  if (simdFold == folds.end())
-    return emitOpError("has no fold for its SIMD monoid");
+  ASSERT_STREAM(simdFold != folds.end(),
+                "`mogg-rowwise-set-launch-params` picks a bound fold's monoid");
   FailureOr<MojoValue> simdMonoid = monoidType(state, *simdFold, 1);
   if (failed(simdMonoid))
     return failure();
@@ -1649,7 +1755,7 @@ LogicalResult CallRowwiseOp::emitMojo(EmitMojoState &state) {
       {NamedMojoDef::asVerbatim("params", kStructRowwiseContextParams)},
       {NamedMojoDef::asVerbatim("row_coords", kStructCoord), rowCtxArg},
       /*returnType=*/std::nullopt, MojoBuilder::LambdaInline::kAlways,
-      /*isAsync=*/false, /*raises=*/false,
+      /*raises=*/false,
       /*captureConvention=*/"var", [&](const FunctionBody &) {
         EmitMojoState::ValueScope bodyScope(state);
         MojoValue params("params");
@@ -1708,7 +1814,7 @@ LogicalResult RowwiseTileOp::emitMojo(EmitMojoState &state) {
        NamedMojoDef::asVerbatim(kParameterAlignment, kStructInt)},
       {NamedMojoDef::asVerbatim("idx", info.rowCoord)},
       kStructSIMD[{info.dtype, kParameterWidth}],
-      MojoBuilder::LambdaInline::kAlways, false, false, "var",
+      MojoBuilder::LambdaInline::kAlways, false, "var",
       [&](const FunctionBody &functionBody) {
         auto parametersScope = state.enterRegion<ElementwiseLambdaRegion>(
             /*width=*/functionBody.parameter(kParameterWidth),
@@ -1778,14 +1884,20 @@ LogicalResult RowwiseSplatLaneOp::emitMojo(EmitMojoState &state) {
 //
 //   @inline(.always)
 //   def contribute[w](tile: SIMD[dtype, w], idx) -> SIMD[accum, w]:     (1)
+//     comptime al = Context[params].element_alignment[dtype, w]()
 //     <fold body, reading `tile`>
+//     return contribution.cast[accum]()   # only when narrower than accum
 //   var acc = row.reduce[Monoid[..., W = params.simd_width]](           (2)
 //       contribute, load)
+//
+// `dtype` and the call's arguments are a cache's when the fold reads one
+// (`PhaseTile`).
 LogicalResult RowwiseReduceOp::emitMojo(EmitMojoState &state) {
-  if (!getFieldsAttr())
-    return emitOpError("has no bound fields");
+  ASSERT_STREAM(getFieldsAttr(),
+                "a fold reaches emit only after `mogg-rowwise-bind-monoids`");
   const RowwiseBodyRegion &info = state.currentRegion<RowwiseBodyRegion>();
   auto yield = cast<YieldOp>(getBody().front().getTerminator());
+  PhaseTile tile = phaseTile(state, *this);
 
   // (1) def contribute[w](tile: SIMD[dtype, w], idx) -> SIMD[accum, w]:
   bool failedToLower = false;
@@ -1793,20 +1905,25 @@ LogicalResult RowwiseReduceOp::emitMojo(EmitMojoState &state) {
       "contribute_",
       {NamedMojoDef::asVerbatim(kParameterTileWidth, kStructInt)},
       {NamedMojoDef::asVerbatim("tile",
-                                kStructSIMD[{info.dtype, kParameterTileWidth}]),
+                                kStructSIMD[{tile.dtype, kParameterTileWidth}]),
        NamedMojoDef::asVerbatim("idx", info.rowCoord)},
       kStructSIMD[{info.accum, kParameterTileWidth}],
-      MojoBuilder::LambdaInline::kAlways, false, false, "var",
+      MojoBuilder::LambdaInline::kAlways, false, "var",
       [&](const FunctionBody &functionBody) {
         EmitMojoState::ValueScope scope(state);
-        if (failed(lowerPhaseBody(state, *this,
-                                  functionBody.parameter(kParameterTileWidth),
-                                  1, functionBody.arguments[0].resolvedName))) {
+        MojoValue width = functionBody.parameter(kParameterTileWidth);
+        if (failed(lowerPhaseBody(state, *this, width,
+                                  functionBody.arguments[0].resolvedName))) {
           failedToLower = true;
           return;
         }
-        // return <contribution>
-        state.file->returnsValue(state.getMojoValueFor(yield.getOperand(0)));
+        // return <contribution>, in the call's accumulation type
+        Value contribution = yield.getOperand(0);
+        MojoValue returned = state.getMojoValueFor(contribution);
+        if (cast<SimdType>(contribution.getType()).getElementType() !=
+            *getOperation()->getParentOfType<CallRowwiseOp>().getAccum())
+          returned = SIMDRef(returned).cast(info.accum);
+        state.file->returnsValue(returned);
       });
   if (failedToLower)
     return failure();
@@ -1816,9 +1933,9 @@ LogicalResult RowwiseReduceOp::emitMojo(EmitMojoState &state) {
       monoidType(state, *this, info.params.get(kParameterSimdWidth));
   if (failed(monoid))
     return failure();
-  MojoValue folded =
-      state.file->var(info.row.get("reduce")[*monoid]({contribute, info.load}),
-                      /*cache=*/false);
+  MojoValue folded = state.file->var(
+      info.row.get("reduce")[*monoid](tile.callArgs(state, contribute)),
+      /*cache=*/false);
   // acc.<field>
   for (auto [result, field] : llvm::zip(getResults(), getFieldsAttr()))
     state.setMojoValueFor(result,
@@ -1835,6 +1952,7 @@ LogicalResult RowwiseReduceOp::emitMojo(EmitMojoState &state) {
 //   row.elementwise(elementwise, load)                                  (2)
 LogicalResult RowwiseMapOp::emitMojo(EmitMojoState &state) {
   const RowwiseBodyRegion &info = state.currentRegion<RowwiseBodyRegion>();
+  PhaseTile tile = phaseTile(state, *this);
 
   // (1) def elementwise[w](tile: SIMD[dtype, w], idx):
   bool failedToLower = false;
@@ -1842,25 +1960,99 @@ LogicalResult RowwiseMapOp::emitMojo(EmitMojoState &state) {
       "elementwise_",
       {NamedMojoDef::asVerbatim(kParameterTileWidth, kStructInt)},
       {NamedMojoDef::asVerbatim("tile",
-                                kStructSIMD[{info.dtype, kParameterTileWidth}]),
+                                kStructSIMD[{tile.dtype, kParameterTileWidth}]),
        NamedMojoDef::asVerbatim("idx", info.rowCoord)},
       /*returnType=*/std::nullopt, MojoBuilder::LambdaInline::kAlways, false,
-      false, "var", [&](const FunctionBody &functionBody) {
+      "var", [&](const FunctionBody &functionBody) {
         EmitMojoState::ValueScope scope(state);
         MojoValue width = functionBody.parameter(kParameterTileWidth);
-        // comptime al = Context[params].element_alignment[dtype, w]()
-        MojoValue alignment =
-            state.file->comptime(kStructRowwiseContext[info.params].get(
-                kParameterElementAlignment)[{info.dtype, width}]({}));
-        failedToLower =
-            failed(lowerPhaseBody(state, *this, width, alignment,
-                                  functionBody.arguments[0].resolvedName));
+        failedToLower = failed(lowerPhaseBody(
+            state, *this, width, functionBody.arguments[0].resolvedName));
       });
   if (failedToLower)
     return failure();
 
   // (2) row.elementwise(elementwise, load)
-  state.file->call(info.row.get("elementwise"), {}, {elementwise, info.load});
+  state.file->call(info.row.get("elementwise"), {},
+                   tile.callArgs(state, elementwise));
+  return success();
+}
+
+// Prints the cache as the Row's `cache`, which runs `compute` once per
+// element and keeps the result for the phases that read it:
+//
+//   @inline(.always)
+//   def compute[w](tile: SIMD[dtype, w], idx) -> SIMD[T, w]:           (1)
+//     comptime al = Context[params].element_alignment[dtype, w]()
+//     <cache body, reading `tile` and row values as .slice[w]()>
+//     return <the yielded value>
+//   var cache = row.cache[T, shared](compute)                           (2)
+LogicalResult RowwiseCacheOp::emitMojo(EmitMojoState &state) {
+  RowwiseBodyRegion &info = state.currentRegion<RowwiseBodyRegion>();
+  MojoValue cached = cachedDType(state, *this);
+  auto yield = cast<YieldOp>(getBody().front().getTerminator());
+
+  // (1) def compute[w](tile: SIMD[dtype, w], idx) -> SIMD[T, w]:
+  bool failedToLower = false;
+  MojoValue compute = state.file->lambda(
+      "compute_", {NamedMojoDef::asVerbatim(kParameterTileWidth, kStructInt)},
+      {NamedMojoDef::asVerbatim("tile",
+                                kStructSIMD[{info.dtype, kParameterTileWidth}]),
+       NamedMojoDef::asVerbatim("idx", info.rowCoord)},
+      kStructSIMD[{cached, kParameterTileWidth}],
+      MojoBuilder::LambdaInline::kAlways, false, "var",
+      [&](const FunctionBody &functionBody) {
+        EmitMojoState::ValueScope scope(state);
+        MojoValue width = functionBody.parameter(kParameterTileWidth);
+        if (failed(lowerPhaseBody(state, *this, width,
+                                  functionBody.arguments[0].resolvedName))) {
+          failedToLower = true;
+          return;
+        }
+        // return <the yielded value>
+        state.file->returnsValue(state.getMojoValueFor(yield.getOperand(0)));
+      });
+  if (failedToLower)
+    return failure();
+
+  // (2) var cache = row.cache[T, shared](compute)
+  info.cacheComputes[getResult()] = compute;
+  MojoValue cache = info.row.get(
+      "cache")[{cached, MojoValue("shared").equal(MojoValue(getShared()))}](
+      {compute});
+  state.setMojoValueFor(getResult(), state.file->var(cache, /*cache=*/false));
+  return success();
+}
+
+// The phase's closure gets the cached value as its argument, so a read at its
+// own element prints nothing (1). Another element of a shared cache is read
+// from the row it keeps (2):
+//
+//   tile                                                                (1)
+//   cache.load[w](at_axis[axis](idx, Int(idx[axis]) + offset),          (2)
+//                 load, compute)
+LogicalResult RowwiseCacheLoadOp::emitMojo(EmitMojoState &state) {
+  RowwiseBodyRegion &info = state.currentRegion<RowwiseBodyRegion>();
+  // (1) tile
+  if (getOffset() == 0) {
+    state.setMojoValueFor(getResult(), info.tile);
+    return success();
+  }
+  // (2) cache.load[w](at_axis[axis](idx, Int(idx[axis]) + offset), ...)
+  auto phase = getOperation()->getParentOfType<RowwisePhaseOpInterface>();
+  MojoValue idx = state.getMojoValueFor(phase.getIndexArg());
+  MojoValue axis(
+      uint64_t(getOperation()->getParentOfType<CallRowwiseOp>().getAxis()));
+  MojoValue column =
+      MojoValue(kStructInt)({idx[axis]}) + MojoValue(getOffsetAttr().getInt());
+  MojoValue moved = kFuncRowwiseAtAxis[axis]({idx, column});
+  MojoValue width = state.currentRegion<ElementwiseLambdaRegion>().width();
+  state.setMojoValueFor(
+      getResult(),
+      state.file->var(
+          state.getMojoValueFor(getCache())
+              .get("load")[width](
+                  {moved, info.load, info.cacheComputes.lookup(getCache())})));
   return success();
 }
 
@@ -1880,7 +2072,7 @@ LogicalResult RowwiseEmitOp::emitMojo(EmitMojoState &state) {
   MojoValue write = state.file->lambda(
       "write_", {}, {NamedMojoDef::asVerbatim("oc", info.rowCoord)},
       /*returnType=*/std::nullopt, MojoBuilder::LambdaInline::kAlways, false,
-      false, "var", [&](const FunctionBody &) {
+      "var", [&](const FunctionBody &) {
         auto parametersScope =
             state.enterRegion<ElementwiseLambdaRegion>(emitWidth, 1);
         EmitMojoState::ValueScope scope(state);
@@ -2006,6 +2198,8 @@ static MOSH::ShapeAttr captureShape(Value tensor) {
     return op.getShapeAttr();
   if (auto op = dyn_cast_or_null<TensorCreateSliceOp>(def))
     return op.getOutShape();
+  if (auto op = dyn_cast_or_null<TensorCreateStaticSliceOp>(def))
+    return op.getStaticOutShape();
   if (auto op = dyn_cast_or_null<TensorCreateBroadcastOp>(def))
     return op.getStaticOutShape();
   if (auto op = dyn_cast_or_null<TensorCreateTransposeOp>(def))
@@ -2016,14 +2210,13 @@ static MOSH::ShapeAttr captureShape(Value tensor) {
 }
 namespace {
 
-/// The tile fusion-struct flavors, one per trait in managed_tensor_slice.mojo.
+/// The tile epilogue fusion-struct flavors, one per trait in
+/// tile_fusion_traits.mojo.
 enum class TileFusionKind {
   /// `ComputeOutputFusionTile`: returns the tile for the kernel to store.
   Compute,
   /// `OutputFusionTile`: owns the store.
   Store,
-  /// `ElementwiseFusionTile`: a standalone body, whose driver stores the tile.
-  Elementwise,
 };
 
 struct TileCapture {
@@ -2053,7 +2246,7 @@ static FailureOr<TileCapture> makeTileCapture(Operation *op, Value tensor,
 }
 
 /// The tile of `field` at `tile_coords`, `get_kernel_tile_shape` big. The
-/// kernel must use the same shape (TODO(GEX-3905)).
+/// kernel must use the same shape (TODO(GEX-4467)).
 static MojoValue emitCaptureTileAt(MojoBuilder &declarations,
                                    const MojoValue &field, unsigned rank,
                                    StringRef device) {
@@ -2091,7 +2284,7 @@ static MojoValue emitTileCopierLoad(MojoBuilder &declarations,
 }
 
 /// The trait method's signature for `lane`, which must match the trait
-/// (managed_tensor_slice.mojo).
+/// (tile_fusion_traits.mojo).
 static void
 emitTileFusionMethodSignature(TileFusionKind lane,
                               SmallVectorImpl<NamedMojoDef> &methodParameters,
@@ -2114,15 +2307,14 @@ emitTileFusionMethodSignature(TileFusionKind lane,
 
   methodArgs.push_back(NamedMojoDef::asVerbatim(kParameterSelf));
   methodArgs.push_back(NamedMojoDef::asVerbatim(
-      kParameterTileCoords, kStructIndexList[kParameterRank]));
+      kParameterTileCoords,
+      kAliasDynamicCoord[{kStructDType.get(kEnumDTypeInt), kParameterRank}]));
   methodArgs.push_back(
       NamedMojoDef::asVerbatim(kParameterCopier, kParameterCopierType));
   if (isStore)
     methodArgs.push_back(NamedMojoDef::asVerbatim(kParameterStoreCopier,
                                                   kParameterStoreCopierType));
-  methodArgs.push_back(NamedMojoDef::asVerbatim(
-      lane == TileFusionKind::Elementwise ? kParameterDst : kParameterVal,
-      tileTensorType));
+  methodArgs.push_back(NamedMojoDef::asVerbatim(kParameterVal, tileTensorType));
   if (!isStore)
     returnType = tileTensorType;
 }
@@ -2136,8 +2328,6 @@ emitTileFusionStruct(Operation *op, EmitMojoState &state, TileFusionKind lane,
                      Value value, Value storeTarget, DType dtype,
                      StringRef device) {
   bool isStore = lane == TileFusionKind::Store;
-  bool isElementwise = lane == TileFusionKind::Elementwise;
-  StringRef dstArg = isElementwise ? kParameterDst : kParameterVal;
 
   // Local staging tiles are allocated with the method's `dtype`.
   for (const TileCapture &cap : captures)
@@ -2165,9 +2355,8 @@ emitTileFusionStruct(Operation *op, EmitMojoState &state, TileFusionKind lane,
     captureFor[cap.arg] = &cap;
   }
 
-  StringRef traitName = isStore         ? kTraitOutputFusionTile
-                        : isElementwise ? kTraitElementwiseFusionTile
-                                        : kTraitComputeOutputFusionTile;
+  StringRef traitName =
+      isStore ? kTraitOutputFusionTile : kTraitComputeOutputFusionTile;
 
   MojoBuilder &declarations = state.file.declarations();
   MojoValue name =
@@ -2201,9 +2390,10 @@ emitTileFusionStruct(Operation *op, EmitMojoState &state, TileFusionKind lane,
                 if (load.getCoord() != index || fieldIt == fieldFor.end())
                   return unsupported(load, "a load must read a capture at "
                                            "the loop index");
-                tileFor[load.getResult()] = emitTileCopierLoad(
-                    declarations, fieldIt->second,
-                    captureFor[load.getTensor()]->rank(), dstArg, device);
+                tileFor[load.getResult()] =
+                    emitTileCopierLoad(declarations, fieldIt->second,
+                                       captureFor[load.getTensor()]->rank(),
+                                       kParameterVal, device);
                 continue;
               }
               if (auto constant = dyn_cast<ConstantScalarOp>(bodyOp)) {
@@ -2220,11 +2410,6 @@ emitTileFusionStruct(Operation *op, EmitMojoState &state, TileFusionKind lane,
                 if (!ewAdaptor.isTileElementwise())
                   return unsupported(call, "the kernel has no TileTensor "
                                            "elementwise overload");
-                // One tile argument more than the op's operands is a
-                // destination to fill (`mo.cast`).
-                bool takesDestination =
-                    ewAdaptor.tileElementwiseFunction->inputArguments.size() ==
-                    call.getInputs().size() + 1;
                 SmallVector<MojoValue> inputs;
                 // A constant operand is a comptime parameter of the
                 // overload.
@@ -2243,8 +2428,6 @@ emitTileFusionStruct(Operation *op, EmitMojoState &state, TileFusionKind lane,
                                              "be a tile or a constant");
                   inputs.push_back(it->second);
                 }
-                if (takesDestination && isElementwise)
-                  inputs.insert(inputs.begin(), kParameterDst);
                 FailureOr<MojoValue> expr = emitElementwiseCallExpr(
                     state, call, KernelFunctionKind::TileElementwise, inputs,
                     scalarParams);
@@ -2302,16 +2485,15 @@ emitTileFusionStruct(Operation *op, EmitMojoState &state, TileFusionKind lane,
   return name;
 }
 
-/// Instantiates the struct from each capture's spec and `to_tile_tensor()`.
+/// Instantiates the struct from each capture's spec and tile.
 static MojoValue instantiateTileFusionStruct(EmitMojoState &state,
                                              const MojoValue &name,
                                              ArrayRef<TileCapture> captures) {
   SmallVector<MojoValue> comptimeArgs;
   SmallVector<MojoValue> instanceArgs;
   for (const TileCapture &cap : captures) {
-    ManagedTensorSliceRef mts(state.getMojoValueFor(cap.tensor));
-    comptimeArgs.push_back(mts.staticSpec());
-    instanceArgs.push_back(state.file->var(mts.toTileTensor()));
+    comptimeArgs.push_back(state.getTensorSpecFor(cap.tensor));
+    instanceArgs.push_back(state.getMojoValueFor(cap.tensor));
   }
   return state.file->var(name[comptimeArgs](instanceArgs));
 }
@@ -2321,57 +2503,51 @@ static MojoValue instantiateTileFusionStruct(EmitMojoState &state,
 /// (LegacyTileMojoTraits.h). The struct is emitted even when nothing is fused,
 /// because the kernel calls `store` or `compute` on every tile. Remove with the
 /// legacy tile traits.
-static LogicalResult emitLegacyTileTraitEpilogue(TileCreateEpilogueOp op,
-                                                 EmitMojoState &state) {
+LogicalResult
+TileCreateEpilogueOp::emitLegacyTileTraitEpilogue(EmitMojoState &state) {
   state.declare(kLegacyTileFusionDefs);
   MojoBuilder &builder = *state.file;
-  ErrorOr<DType> dtypeOr = M::MO::fromMLIRType(op.getElementType());
+  ErrorOr<DType> dtypeOr = M::MO::fromMLIRType(getElementType());
   if (dtypeOr.isError())
-    return op.emitOpError("failed to convert epilogue element type to Mojo");
-  Block &body = op.getBody().front();
-  FailureOr<unsigned> rank = fusedRegionRank(op, op.getShape());
+    return emitOpError("failed to convert epilogue element type to Mojo");
+  Block &body = getBody().front();
+  FailureOr<unsigned> rank = fusedRegionRank(*this, getShape());
   if (failed(rank))
     return failure();
-  bool isCompute = op.getLane() == TileFusionLane::Compute;
+  bool isCompute = getLane() == TileFusionLane::Compute;
 
   // Body args are (value, index, captures...); capture 0 is the store target.
   SmallVector<TileCapture> captures;
-  for (auto [i, cap] : llvm::enumerate(op.getCaptures())) {
+  for (auto [i, cap] : llvm::enumerate(getCaptures())) {
     FailureOr<TileCapture> capture =
-        makeTileCapture(op, cap, body.getArgument(2 + i), i);
+        makeTileCapture(*this, cap, body.getArgument(2 + i), i);
     if (failed(capture))
       return failure();
     captures.push_back(*capture);
   }
   FailureOr<MojoValue> name = emitTileFusionStruct(
-      op, state, isCompute ? TileFusionKind::Compute : TileFusionKind::Store,
+      *this, state, isCompute ? TileFusionKind::Compute : TileFusionKind::Store,
       body, captures, /*index=*/body.getArgument(1),
       /*value=*/body.getArgument(0), /*storeTarget=*/body.getArgument(2),
-      *dtypeOr, op.getDevice());
+      *dtypeOr, getDevice());
   if (failed(name))
     return failure();
   MojoValue fusion = instantiateTileFusionStruct(state, *name, captures);
 
-  StringRef deviceLabel = op.getDevice();
+  StringRef deviceLabel = getDevice();
   bool devicePassable = deviceLabel != kCPULabel;
   MojoValue dtypeParam = state.mlirDTypeToMojoType(*dtypeOr);
   MojoValue alignmentParam(static_cast<uint64_t>(
       M::Driver::getPreferredAlignment(deviceLabel.str())));
   MojoValue layoutVar =
-      builder.var(rowMajorLayout(state.getMojoValueFor(op.getShape())));
+      builder.var(rowMajorLayout(state.getMojoValueFor(getShape())));
   MojoValue layoutType = kFnTypeOf({layoutVar});
   MojoValue fusionType = kFnTypeOf({fusion});
   MojoValue wrapper;
   if (isCompute) {
-    MojoValue baseSlice = emitBaseSliceFromPtr(
-        state, dtypeParam, *rank, layoutVar, alignmentParam,
-        state.getMojoValueFor(op.getOutputPtr()));
-    // The wrapper's `handle` is `Pointer[Scalar[dtype], MutUntrackedOrigin]`;
-    // a slice's `unsafe_ptr()` yields `MutAnyOrigin`, so retag the origin.
-    MojoValue basePtr = builder.var(MojoValue(
-        llvm::formatv("{0}.unsafe_origin_cast[MutUntrackedOrigin]()",
-                      ManagedTensorSliceRef(baseSlice).unsafePtr().text)
-            .str()));
+    MojoValue baseTensor = emitBaseTensorFromBytes(
+        state, dtypeParam, layoutVar, state.getMojoValueFor(getOutputPtr()));
+    MojoValue basePtr = builder.var(TileTensorRef(baseTensor).unsafePtr());
     wrapper = MojoValue(kStructMoggLegacyTileTransformFusionTensor)[{
         dtypeParam, layoutType, alignmentParam, true, fusionType,
         devicePassable, !devicePassable}]({fusion, layoutVar, basePtr});
@@ -2380,19 +2556,471 @@ static LogicalResult emitLegacyTileTraitEpilogue(TileCreateEpilogueOp op,
         dtypeParam, layoutType, alignmentParam, fusionType, devicePassable,
         !devicePassable}]({fusion, layoutVar});
   }
-  state.setMojoValueFor(op.getTensor(), builder.var(wrapper));
+  state.setMojoValueFor(getTensor(), builder.var(wrapper));
   return success();
 }
 
 LogicalResult TileCreateEpilogueOp::emitMojo(EmitMojoState &state) {
   // TODO(GEX-4340): the legacy tile traits are the only tile epilogue form
   // until GEX-4467.
-  return emitLegacyTileTraitEpilogue(*this, state);
+  return emitLegacyTileTraitEpilogue(state);
 }
 
-/// Drives a standalone elementwise body through an `ElementwiseFusionTile`
-/// struct with `foreach_fusion_tile`, which stores each tile `compute` returns
-/// into the output.
+/// The tile elementwise function of `opName`'s kernel on `device`. Errors are
+/// reported on `op`.
+static FailureOr<MojoValue> tileFnOf(Operation *op, EmitMojoState &state,
+                                     DeviceRefAttr device, StringRef opName) {
+  if (!state.registry.containsKernel(opName))
+    return op->emitOpError("in a tile fusion: no kernel for ") << opName;
+  ErrorOr<KernelDeclOp> decl = state.registry.getResolvedKernel(opName, device);
+  if (decl.isError())
+    return op->emitOpError(decl.getError());
+  KernelDeclAdaptor adaptor(*decl);
+  if (!adaptor.isTileElementwise())
+    return op->emitOpError("in a tile fusion: ")
+           << opName << " has no TileTensor elementwise overload";
+  return MojoValue(adaptor.tileElementwiseFunction->fullyResolvedName.strref());
+}
+
+/// The element dtype of a tile operand or result, if it has one.
+static std::optional<DType> tileDtypeOf(Value value) {
+  auto typed = dyn_cast<ElementTypeInterface>(value.getType());
+  if (!typed)
+    return std::nullopt;
+  ErrorOr<DType> dtype = M::MO::fromMLIRType(typed.getElementType());
+  if (dtype.isError())
+    return std::nullopt;
+  return *dtype;
+}
+
+/// Declares the `TileCompute` function for a standalone body and returns its
+/// name. It sets `scratchDtypes` to the dtype of each of its scratch tiles, and
+/// `storedSlot` to the slot that holds the result, which the loop stores. It
+/// names each tile by slot: `tile0` is `dst`, `tile1` to `tileN` are the staged
+/// operands in capture order, and later slots are scratch tiles. Each slot has
+/// one dtype: `dst`'s, its operand's, or, for a scratch tile, the dtype it was
+/// made for.
+///
+/// A tile op without a destination writes its result into its first tile
+/// operand's slot, so it computes in that dtype, and a comparison leaves a 0/1
+/// mask in the dtype it compared in. An operand in another dtype is converted
+/// into a free slot first, and an operand that a later op still reads is
+/// copied into a free slot first. An op with a destination (`mo.cast`) writes
+/// a free slot of its result's dtype. A cast to `bool` writes a mask slot: the
+/// target's layout plugin sets the dtype of a mask of the operand's tiles
+/// (`MaskDType`) and fills the slot with `x != 0` (`fill_mask`).
+static FailureOr<MojoValue>
+emitTileComputeFusion(Operation *op, EmitMojoState &state, Block &body,
+                      ArrayRef<TileCapture> inputs, Value index,
+                      Value storeTarget, DType dtype, DeviceRefAttr device,
+                      SmallVectorImpl<MojoValue> &scratchDtypes,
+                      unsigned &storedSlot) {
+  // Every load of a capture reads the same staged slot, so a load stands for
+  // its capture.
+  auto keyOf = [](Value value) -> Value {
+    if (auto load = value.getDefiningOp<TileLoadOp>())
+      return load.getTensor();
+    return value;
+  };
+  DenseMap<Value, unsigned> lastUse;
+  for (auto [opIndex, bodyOp] : llvm::enumerate(body))
+    for (Value operand : bodyOp.getOperands())
+      lastUse[keyOf(operand)] = opIndex;
+  // The loop reads the stored tile after the body has run.
+  for (auto store : body.getOps<TileStoreOp>())
+    lastUse[keyOf(store.getValue())] = body.getOperations().size();
+  auto usedFrom = [&](Value key, unsigned opIndex) {
+    auto it = lastUse.find(key);
+    return it != lastUse.end() && it->second >= opIndex;
+  };
+
+  // A slot's dtype. A mask slot holds a mask of `dtype` tiles, in the dtype
+  // that the target's layout plugin gives such a mask.
+  struct SlotDType {
+    DType dtype;
+    bool mask;
+    SlotDType(DType dtype, bool mask = false) : dtype(dtype), mask(mask) {}
+    bool operator==(const SlotDType &other) const {
+      return dtype == other.dtype && mask == other.mask;
+    }
+    bool operator!=(const SlotDType &other) const { return !(*this == other); }
+  };
+  // The device's layout plugin: the one for the target that its driver plugin
+  // names, or the default plugin when the driver names none.
+  StringRef mojoTarget = state.getMojoTargetFor(device);
+  MojoValue layoutPlugin(kStructDefaultLayoutPlugin);
+  if (!mojoTarget.empty()) {
+    MojoValue target = MojoValue(mojoTarget)().get("_mlir_value");
+    layoutPlugin = MojoValue(kComptimeLayoutPluginForTarget)[target];
+  }
+  auto spellDtype = [&](SlotDType slotDtype) {
+    MojoValue spelled = state.mlirDTypeToMojoType(slotDtype.dtype);
+    return slotDtype.mask ? layoutPlugin.get("MaskDType")[spelled] : spelled;
+  };
+  SmallVector<Value> slotHolds(1 + inputs.size());
+  SmallVector<SlotDType> slotDtypes(1 + inputs.size(), dtype);
+  DenseMap<Value, unsigned> slotOf;
+  DenseSet<Value> captureArgs;
+  for (auto [inputIndex, cap] : llvm::enumerate(inputs)) {
+    slotHolds[inputIndex + 1] = cap.arg;
+    slotDtypes[inputIndex + 1] = cap.dtype;
+    slotOf[cap.arg] = inputIndex + 1;
+    captureArgs.insert(cap.arg);
+  }
+  // Slot 0 is `dst`. The body binds `tile0` only when a statement uses it.
+  bool dstNamed = false;
+  auto slotName = [&](unsigned slot) {
+    dstNamed |= slot == 0;
+    return MojoValue("tile" + std::to_string(slot));
+  };
+  // A slot of dtype `want`, outside `taken`, that no op from `opIndex` on
+  // reads, so not an operand of op `opIndex`; a new scratch tile otherwise.
+  auto freeSlot = [&](unsigned opIndex, SlotDType want,
+                      ArrayRef<unsigned> taken) -> unsigned {
+    for (auto [slot, held] : llvm::enumerate(slotHolds))
+      if (slotDtypes[slot] == want && !llvm::is_contained(taken, slot) &&
+          (!held || !usedFrom(held, opIndex)))
+        return slot;
+    slotHolds.push_back(Value());
+    slotDtypes.push_back(want);
+    return slotHolds.size() - 1;
+  };
+
+  // The body's statements, each written into the body when it is declared.
+  SmallVector<std::function<void(MojoBuilder &)>> statements;
+  auto addStatement = [&](MojoValue statement) {
+    statements.push_back(
+        [statement](MojoBuilder &builder) { builder.verbatim(statement); });
+  };
+  // A copy or a conversion is a `Cast`, a tile op that each target implements
+  // for its own tiles.
+  std::optional<MojoValue> castFn;
+  auto copyStatement = [&](unsigned to, unsigned from) -> FailureOr<MojoValue> {
+    if (!castFn) {
+      FailureOr<MojoValue> fn =
+          tileFnOf(op, state, device, MO::CastOp::getOperationName());
+      if (failed(fn))
+        return failure();
+      castFn = *fn;
+    }
+    return MojoValue("_ = " + (*castFn)({slotName(to), slotName(from)}).text);
+  };
+  auto emitCopy = [&](unsigned to, unsigned from) -> LogicalResult {
+    FailureOr<MojoValue> copy = copyStatement(to, from);
+    if (failed(copy))
+      return failure();
+    addStatement(*copy);
+    return success();
+  };
+  // An op's tile arguments. A mask slot and a slot of the mask's own dtype
+  // differ only when the target's `MaskDType` changes that dtype. The emitter
+  // can't tell, so the body checks `sameDtypes`: when they hold, the op takes
+  // `uncopiedArgs`; otherwise it runs `maskCopies` and takes `args`.
+  struct OpArgs {
+    SmallVector<MojoValue> args;
+    SmallVector<MojoValue> uncopiedArgs;
+    SmallVector<MojoValue> maskCopies;
+    SmallVector<std::string> sameDtypes;
+  };
+  // The arguments of an op that writes `target` and reads `operands`. Its
+  // copies and conversions take slots from `takeFreeSlot`. An op that fills no
+  // destination reads each operand in `target`'s dtype, so a mask compared in
+  // another dtype converts; 0 and 1 convert exactly.
+  auto stageArgs = [&](unsigned target, ArrayRef<Value> operands,
+                       bool takesDestination,
+                       llvm::function_ref<unsigned(SlotDType)> takeFreeSlot)
+      -> FailureOr<OpArgs> {
+    OpArgs staged;
+    staged.args.push_back(slotName(target));
+    staged.uncopiedArgs.push_back(slotName(target));
+    for (Value key : operands) {
+      unsigned slot = slotOf[key];
+      if (!takesDestination && slotDtypes[slot] != slotDtypes[target]) {
+        unsigned converted = takeFreeSlot(slotDtypes[target]);
+        if (slotDtypes[slot].dtype == slotDtypes[target].dtype) {
+          FailureOr<MojoValue> copy = copyStatement(converted, slot);
+          if (failed(copy))
+            return failure();
+          staged.maskCopies.push_back(*copy);
+          std::string same = spellDtype(slotDtypes[slot]).text +
+                             " == " + spellDtype(slotDtypes[target]).text;
+          if (!llvm::is_contained(staged.sameDtypes, same))
+            staged.sameDtypes.push_back(same);
+          staged.uncopiedArgs.push_back(slotName(slot).rebind(
+              MojoValue("type_of(" + slotName(target).text + ")")));
+          staged.args.push_back(slotName(converted));
+          continue;
+        }
+        if (failed(emitCopy(converted, slot)))
+          return failure();
+        slot = converted;
+      }
+      staged.args.push_back(slotName(slot));
+      staged.uncopiedArgs.push_back(slotName(slot));
+    }
+    return staged;
+  };
+  // Writes `call` on `staged`, under a `comptime if` that skips its mask
+  // copies when the body does not need them.
+  auto emitCall = [&](CallElementwiseOp call, const OpArgs &staged,
+                      ArrayRef<MojoValue> scalarParams) -> LogicalResult {
+    auto callStatement =
+        [&](ArrayRef<MojoValue> callArgs) -> FailureOr<MojoValue> {
+      FailureOr<MojoValue> expr = emitElementwiseCallExpr(
+          state, call, KernelFunctionKind::TileElementwise, callArgs,
+          scalarParams);
+      if (failed(expr))
+        return failure();
+      return MojoValue("_ = " + expr->text);
+    };
+    FailureOr<MojoValue> copied = callStatement(staged.args);
+    if (failed(copied))
+      return failure();
+    if (staged.maskCopies.empty()) {
+      addStatement(*copied);
+      return success();
+    }
+    FailureOr<MojoValue> uncopied = callStatement(staged.uncopiedArgs);
+    if (failed(uncopied))
+      return failure();
+    statements.push_back([same =
+                              MojoValue(llvm::join(staged.sameDtypes, " and ")),
+                          uncopied = *uncopied, maskCopies = staged.maskCopies,
+                          copied = *copied](MojoBuilder &builder) {
+      builder.if_(same, [&] { builder.verbatim(uncopied); }, /*comptime=*/true);
+      builder.else_([&] {
+        for (const MojoValue &copy : maskCopies)
+          builder.verbatim(copy);
+        builder.verbatim(copied);
+      });
+    });
+    return success();
+  };
+  DenseMap<Value, MojoValue> scalarFor;
+  std::optional<unsigned> resultSlot;
+  for (auto [opIndex, bodyOp] : llvm::enumerate(body)) {
+    if (auto load = dyn_cast<TileLoadOp>(bodyOp)) {
+      if (load.getCoord() != index || !captureArgs.contains(load.getTensor()))
+        return load.emitOpError(
+            "in a tile fusion: a load must read a capture at the loop index");
+      continue;
+    }
+    if (auto constant = dyn_cast<ConstantScalarOp>(bodyOp)) {
+      std::optional<MojoValue> literal =
+          scalarConstantAttrToMojoLiteral(constant.getValue());
+      ErrorOr<DType> constDtype = M::MO::fromMLIRType(
+          getElementTypeOrSelf(constant.getValue().getType()));
+      if (!literal || constDtype.isError())
+        return constant.emitOpError(
+            "in a tile fusion: unsupported scalar type");
+      // Spelled at its use, in the op's dtype: a `bool` constant can meet a
+      // mask held in another dtype. So `true` is 1 here, not the -1 that
+      // `scalarConstantAttrToMojoLiteral` gives a sign-extended `i1`.
+      if (*constDtype == DType::kBool)
+        literal =
+            MojoValue(int(*MO::tryGetConstantInt(constant.getValue()) != 0));
+      scalarFor[constant.getResult()] = *literal;
+      continue;
+    }
+    if (auto call = dyn_cast<CallElementwiseOp>(bodyOp)) {
+      KernelDeclAdaptor ewAdaptor(
+          state.registry.lookupKernelBySymName(call.getCallee()));
+      if (!ewAdaptor.isTileElementwise())
+        return call.emitOpError("in a tile fusion: the kernel has no "
+                                "TileTensor elementwise overload");
+      // One tile argument more than the op's operands is a destination to
+      // fill (`mo.cast`).
+      bool takesDestination =
+          ewAdaptor.tileElementwiseFunction->inputArguments.size() ==
+          call.getInputs().size() + 1;
+      // A tile scalar overload computes `tile <op> scalar`, so a constant can
+      // come before a tile operand only when the op is commutative.
+      std::optional<mlir::RegisteredOperationName> moOp =
+          mlir::RegisteredOperationName::lookup(call.getMoOpName(),
+                                                call.getContext());
+      bool commutative = moOp && moOp->hasTrait<mlir::OpTrait::IsCommutative>();
+      SmallVector<Value> tileKeys;
+      SmallVector<MojoValue> scalarLiterals;
+      Value firstTileOperand;
+      for (Value in : call.getInputs()) {
+        if (auto it = scalarFor.find(in); it != scalarFor.end()) {
+          scalarLiterals.push_back(it->second);
+          continue;
+        }
+        if (!scalarLiterals.empty() && !commutative)
+          return call.emitOpError("in a tile fusion: a constant before a tile "
+                                  "operand needs a commutative op");
+        Value key = keyOf(in);
+        if (!slotOf.count(key))
+          return call.emitOpError("in a tile fusion: every elementwise operand "
+                                  "must be a tile or a constant");
+        if (!firstTileOperand)
+          firstTileOperand = in;
+        tileKeys.push_back(key);
+      }
+      if (tileKeys.empty())
+        return call.emitOpError(
+            "in a tile fusion: an elementwise op needs a tile operand");
+      // An op that fills no destination leaves its result in its first tile
+      // operand's slot, so the result must keep that operand's dtype, or be
+      // the `bool` of a comparison, which the slot holds as 0 and 1.
+      std::optional<DType> resultDtype = tileDtypeOf(call.getOutputs().front());
+      if (!resultDtype)
+        return call.emitOpError("in a tile fusion: unsupported result dtype");
+      if (!takesDestination && *resultDtype != DType::kBool &&
+          resultDtype != tileDtypeOf(firstTileOperand))
+        return call.emitOpError("in a tile fusion: an op without a destination "
+                                "must keep its operand's dtype or give a bool");
+      // The op computes in its first tile operand's dtype, and a scalar takes
+      // it too. A bare literal would default to Float64.
+      MojoValue opDtype = spellDtype(slotDtypes[slotOf[tileKeys.front()]]);
+      SmallVector<MojoValue> scalarParams;
+      for (const MojoValue &literal : scalarLiterals)
+        scalarParams.push_back(
+            MojoValue("scalar").equal(scalarOfDType(opDtype)({literal})));
+
+      // The slots that this op's copies and conversions take.
+      SmallVector<unsigned> taken;
+      auto takeFreeSlot = [&](SlotDType want) {
+        taken.push_back(freeSlot(opIndex, want, taken));
+        return taken.back();
+      };
+      // The dtype of the destination that the op fills. A `bool` result goes
+      // to a mask slot of the operand's dtype. A cast to `bool` fills it with
+      // the plugin's `fill_mask`, unless its operand is in a mask slot
+      // already; any other op fills it itself.
+      std::optional<SlotDType> destDtype;
+      bool toMask = false;
+      if (takesDestination) {
+        SlotDType from = slotDtypes[slotOf[tileKeys.front()]];
+        toMask = *resultDtype == DType::kBool && !from.mask &&
+                 call.getMoOpName() == MO::CastOp::getOperationName();
+        destDtype = *resultDtype == DType::kBool
+                        ? SlotDType(from.dtype, /*mask=*/true)
+                        : SlotDType(*resultDtype);
+      }
+      unsigned target;
+      if (destDtype) {
+        target = takeFreeSlot(*destDtype);
+      } else {
+        target = slotOf[tileKeys.front()];
+        if (usedFrom(tileKeys.front(), opIndex + 1) ||
+            llvm::is_contained(ArrayRef(tileKeys).drop_front(),
+                               tileKeys.front())) {
+          unsigned copy = takeFreeSlot(slotDtypes[target]);
+          if (failed(emitCopy(copy, target)))
+            return failure();
+          target = copy;
+        }
+        tileKeys.erase(tileKeys.begin());
+      }
+      FailureOr<OpArgs> staged =
+          stageArgs(target, tileKeys, takesDestination, takeFreeSlot);
+      if (failed(staged))
+        return failure();
+      if (toMask)
+        addStatement(layoutPlugin.get("fill_mask")[opDtype](staged->args));
+      else if (failed(emitCall(call, *staged, scalarParams)))
+        return failure();
+      Value result = call.getOutputs().front();
+      slotHolds[target] = result;
+      slotOf[result] = target;
+      continue;
+    }
+    if (auto store = dyn_cast<TileStoreOp>(bodyOp)) {
+      Value key = keyOf(store.getValue());
+      if (store.getCoord() != index || store.getTensor() != storeTarget ||
+          !slotOf.count(key))
+        return store.emitOpError("in a tile fusion: a store must write a tile "
+                                 "to the output at the loop index");
+      resultSlot = slotOf[key];
+      continue;
+    }
+    if (isa<YieldOp>(bodyOp))
+      continue;
+    return bodyOp.emitOpError("in a tile fusion: unsupported op");
+  }
+  if (!resultSlot)
+    return op->emitOpError("in a tile fusion: the body must store its result");
+  // The loop stores the result from its slot. A result in another dtype than
+  // `dst`'s converts as it is copied into `dst`.
+  storedSlot = *resultSlot;
+  if (slotDtypes[storedSlot] != dtype) {
+    if (failed(emitCopy(0, storedSlot)))
+      return failure();
+    storedSlot = 0;
+  }
+  for (SlotDType scratchDtype :
+       ArrayRef(slotDtypes).drop_front(1 + inputs.size()))
+    scratchDtypes.push_back(spellDtype(scratchDtype));
+
+  // One concrete tile type for each dtype: the tile ops need it (a scalar
+  // operand's dtype must match its tile's), and the aliasing rule needs
+  // `MutAnyOrigin` to pass one slot's view twice. `dst`'s dtype is `Tile`;
+  // another is `Tile_<dtype>`, or `Tile_mask_<dtype>` for a mask slot.
+  auto tileAlias = [&](SlotDType tileDtype) -> std::string {
+    if (tileDtype == dtype)
+      return "Tile";
+    std::string spelled = state.mlirDTypeToMojoType(tileDtype.dtype).text;
+    return (tileDtype.mask ? "Tile_mask_" : "Tile_") +
+           spelled.substr(spelled.rfind('.') + 1);
+  };
+  auto tileType = [&](StringRef spelledDtype) {
+    return llvm::formatv("{0}[{1}, type_of(dst)._LayoutType, {2}, "
+                         "Engine=type_of(dst)._Engine, "
+                         "address_space=type_of(dst).address_space]",
+                         kStructTileTensor.text, spelledDtype,
+                         kComptimeMutAnyOrigin.text)
+        .str();
+  };
+  SmallVector<SlotDType> otherDtypes;
+  for (SlotDType slotDtype : slotDtypes)
+    if (slotDtype != dtype && !llvm::is_contained(otherDtypes, slotDtype))
+      otherDtypes.push_back(slotDtype);
+
+  MojoBuilder &declarations = state.file.declarations();
+  MojoValue name =
+      declarations.newVar(declarations.getIdentifier("tile_fusion"));
+  auto declarationScope = state.file.enterDeclarations();
+  declarations.def(
+      name,
+      {NamedMojoDef::asVerbatim(kParameterOutDType, kStructDType),
+       NamedMojoDef::asVerbatim("//"),
+       NamedMojoDef::asVerbatim("*StagedTypes", kTraitTileTensorLike)},
+      {NamedMojoDef::asVerbatim("index", kStructCoord),
+       NamedMojoDef::asVerbatim(
+           kParameterDst, MojoValue(llvm::formatv("{0}[mut=True, {1}, ...]",
+                                                  kStructTileTensor.text,
+                                                  kParameterOutDType.text)
+                                        .str())),
+       NamedMojoDef::asVerbatim("operands", MojoValue("Tuple[*StagedTypes]"))},
+      /*returnType=*/std::nullopt, /*exported=*/false, /*raises=*/false,
+      /*isAlwaysInline=*/true, [&](const FunctionBody &) {
+        declarations.verbatim(
+            MojoValue("comptime Tile = " +
+                      tileType(state.mlirDTypeToMojoType(dtype).text)));
+        for (SlotDType otherDtype : otherDtypes)
+          declarations.verbatim(MojoValue(
+              llvm::formatv("comptime {0} = {1}", tileAlias(otherDtype),
+                            tileType(spellDtype(otherDtype).text))
+                  .str()));
+        if (dstNamed)
+          declarations.verbatim(MojoValue("var tile0 = rebind[Tile](dst)"));
+        for (unsigned slot = 1; slot < slotHolds.size(); ++slot)
+          declarations.verbatim(
+              MojoValue(llvm::formatv("var {0} = rebind[{1}](operands[{2}])",
+                                      slotName(slot).text,
+                                      tileAlias(slotDtypes[slot]), slot - 1)
+                            .str()));
+        for (auto &statement : statements)
+          statement(declarations);
+      });
+  return name;
+}
+
+/// Runs a standalone elementwise body with `foreach_fusion_tile`, which stages
+/// each operand tile, calls the generated `TileCompute` function and stores
+/// the tile that holds the result.
 LogicalResult CallForeachTileOp::emitMojo(EmitMojoState &state) {
   Block &body = getBody().front();
   ValueRange capturing = getCapturing();
@@ -2416,23 +3044,70 @@ LogicalResult CallForeachTileOp::emitMojo(EmitMojoState &state) {
     inputs.push_back(*input);
   }
 
-  FailureOr<MojoValue> name = emitTileFusionStruct(
-      *this, state, TileFusionKind::Elementwise, body, inputs,
-      /*index=*/body.getArguments().back(), /*value=*/Value(),
-      /*storeTarget=*/storeArg, outCapture->dtype, getDevice());
-  if (failed(name))
+  DeviceRefAttr device =
+      DeviceRefAttr::get((*this)->getContext(), getDevice(), 0);
+  SmallVector<MojoValue> scratchDtypes;
+  unsigned storedSlot = 0;
+  FailureOr<MojoValue> expr = emitTileComputeFusion(
+      *this, state, body, inputs, /*index=*/body.getArguments().back(),
+      /*storeTarget=*/storeArg, outCapture->dtype, device, scratchDtypes,
+      storedSlot);
+  if (failed(expr))
     return failure();
-  MojoValue functor = instantiateTileFusionStruct(state, *name, inputs);
+  MojoBuilder &builder = *state.file;
+  // Generated tensors are already `TileTensor`s.
+  auto tileOf = [&](Value tensor) { return state.getMojoValueFor(tensor); };
+  SmallVector<MojoValue> loopArgs{tileOf(output)};
+  for (const TileCapture &cap : inputs)
+    loopArgs.push_back(tileOf(cap.tensor));
+  loopArgs.push_back(
+      kParameterForeachCtx.equal(state.getMojoValueFor(getContext())));
 
-  auto driverDecl =
-      state.registry.lookupPrimitive(kMoggForeachTileRegistration);
-  ASSERT_STREAM(driverDecl,
+  auto loopDecl = state.registry.lookupPrimitive(kMoggForeachTileRegistration);
+  ASSERT_STREAM(loopDecl,
                 "Primitive not found for " << kMoggForeachTileRegistration);
-  state.file->call(
-      primitiveMojoName(driverDecl), {},
-      {kParameterForeachTensor.equal(state.getMojoValueFor(output)),
-       kParameterForeachElem.equal(functor),
-       kParameterForeachCtx.equal(state.getMojoValueFor(getContext()))});
+  SmallVector<MojoValue> loopParams{*expr};
+  if (!scratchDtypes.empty())
+    loopParams.push_back(kParameterScratchDTypes.equal(
+        MojoValue(kStructParameterListOf)[scratchDtypes]({})));
+  if (storedSlot != 0)
+    loopParams.push_back(kParameterResultSlot.equal(
+        MojoValue(static_cast<int64_t>(storedSlot))));
+  builder.call(primitiveMojoName(loopDecl), loopParams, loopArgs);
+  return success();
+}
+
+/// Copies a view the device cannot read in place into its output through the
+/// registered `view_copy_impl` primitive, which reads the view through the
+/// source tensor's strides:
+///
+///   view_copy_impl(<$output>, <$input>, <$context>)
+LogicalResult CallViewCopyOp::emitMojo(EmitMojoState &state) {
+  auto viewCopyPrimDecl =
+      state.registry.lookupPrimitive(kMoggViewCopyRegistration);
+  ASSERT_STREAM(viewCopyPrimDecl,
+                "Primitive not found for " << kMoggViewCopyRegistration);
+
+  // A `TileTensor` does not carry its alignment, so each comes from the spec
+  // tracked for that tensor.
+  auto inferParam = [&](StringRef paramName) -> ErrorOr<MojoValue> {
+    if (paramName == "z_alignment")
+      return state.getTensorSpecFor(getOutput()).get(kParameterAlignment);
+    if (paramName == "x_alignment")
+      return state.getTensorSpecFor(getInput()).get(kParameterAlignment);
+    return state.inferDefaultKernelParamValue(*this, paramName);
+  };
+  auto maybeParams = inferKernelParameters(viewCopyPrimDecl, inferParam);
+  if (maybeParams.isError())
+    return emitOpError() << "Failed to infer all the view-copy parameters: "
+                         << maybeParams.takeError();
+
+  state.file->call(MojoValue(primitiveMojoName(viewCopyPrimDecl)),
+                   maybeParams->functionParameters,
+                   {state.getMojoValueFor(getOutput()),
+                    state.getMojoValueFor(getInput()),
+                    state.getMojoValueFor(getContext())});
+  state.genAllKeepAliveStatements();
   return success();
 }
 
@@ -2479,11 +3154,12 @@ LogicalResult TensorCreateEpilogueOp::emitMojo(EmitMojoState &state) {
 
   // A `_LegacyComputeOutput` slot (`Some[Output & Fused &
   // _LegacyComputeOutput]`) gets a compute lambda only when `MAPToMOGG` could
-  // build one, which it marks by yielding. Otherwise (a cast, reshape, or
-  // multi-store epilogue) the slot is downgraded to a store fusion.
+  // build one, which it marks by yielding. Otherwise (a cast or reshape) the
+  // slot is downgraded to a store fusion.
   bool isComputeOutputSlot =
-      getContract() && bitEnumContainsAny(getContract()->getAccess(),
-                                          MOGG::TensorArgAccessKind::transform);
+      getContract() &&
+      bitEnumContainsAny(getContract()->getAccess(),
+                         MOGG::TensorArgAccessKind::legacy_compute);
 
   // A trait-ABI fused output (`Some[Output & Fused & StoreAccess]`, `$contract`
   // stamped at MAP lowering), or a downgraded compute-output slot, wants the
@@ -2501,20 +3177,20 @@ LogicalResult TensorCreateEpilogueOp::emitMojo(EmitMojoState &state) {
   };
 
   // A compute-output slot that got a compute lambda wants the functor in the
-  // inline `TransformFusion` shape (Coord `__call__` RETURNING the transformed
-  // value) wrapped in `_MoggTransformFusionTensor`, which also holds the real
+  // inline `LegacyComputeFusion` shape (Coord `__call__` RETURNING the computed
+  // value) wrapped in `_MoggLegacyComputeTensor`, which also holds the real
   // output buffer for the kernel's own store.
-  bool wrapTransform = isComputeOutputSlot && isCompute;
-  if (!wrapStore && !wrapTransform)
+  bool wrapLegacyCompute = isComputeOutputSlot && isCompute;
+  if (!wrapStore && !wrapLegacyCompute)
     return emitOpError("expected a fused trait argument contract");
-  const FusionLambdaInfo traitTransformLane = {
-      /*structName=*/"TransformFunctor",
-      /*traitName=*/"TransformFusion",
+  const FusionLambdaInfo traitLegacyComputeLane = {
+      /*structName=*/"LegacyComputeFunctor",
+      /*traitName=*/"LegacyComputeFusion",
       /*methodName=*/"__call__",
       /*takesValue=*/true,
   };
-  if (wrapTransform)
-    state.declare(kTransformFusionDefinitions);
+  if (wrapLegacyCompute)
+    state.declare(kLegacyComputeFusionDefinitions);
 
   // Inner-dynamic store-index reshapes carry their runtime from/to shapes as
   // trailing shape captures: each `!mogg.shape` Coord is passed whole, and
@@ -2531,16 +3207,16 @@ LogicalResult TensorCreateEpilogueOp::emitMojo(EmitMojoState &state) {
 
   FailureOr<MojoValue> functorOr = emitMapFusionFunctor(
       state, getBody(), captureInfos,
-      wrapTransform ? traitTransformLane : traitStoreLane, inputDtypeParam,
-      shapeCaptureTypes, shapeCaptureArgs);
+      wrapLegacyCompute ? traitLegacyComputeLane : traitStoreLane,
+      inputDtypeParam, shapeCaptureTypes, shapeCaptureArgs);
   if (failed(functorOr))
     return failure();
   MojoValue functorInstance = *functorOr;
 
-  if (wrapTransform) {
-    // Wrap the transform functor in `_MoggTransformFusionTensor`, which also
+  if (wrapLegacyCompute) {
+    // Wrap the compute functor in `_MoggLegacyComputeTensor`, which also
     // holds the real output buffer (`$outputPtr`): the wrapper stores the
-    // transformed value through it. Sourced from this op's own device/shape.
+    // computed value through it. Sourced from this op's own device/shape.
     StringRef deviceLabel = getDevice();
     bool devicePassable = deviceLabel != kCPULabel;
     MojoValue alignmentParam(static_cast<uint64_t>(
@@ -2550,16 +3226,10 @@ LogicalResult TensorCreateEpilogueOp::emitMojo(EmitMojoState &state) {
       return failure();
     MojoValue layoutVar =
         state.file->var(rowMajorLayout(state.getMojoValueFor(getShape())));
-    MojoValue baseSlice = emitBaseSliceFromPtr(
-        state, dtypeParam, *baseRankT, layoutVar, alignmentParam,
-        state.getMojoValueFor(getOutputPtr()));
-    // The wrapper's `handle` is `Pointer[Scalar[dtype], MutUntrackedOrigin]`;
-    // a slice's `unsafe_ptr()` yields `MutAnyOrigin`, so retag the origin.
-    MojoValue basePtr = state.file->var(
-        llvm::formatv("{0}.unsafe_origin_cast[MutUntrackedOrigin]()",
-                      ManagedTensorSliceRef(baseSlice).unsafePtr().text)
-            .str());
-    MojoValue wrapper = kStructMoggTransformFusionTensor[{
+    MojoValue baseTensor = emitBaseTensorFromBytes(
+        state, dtypeParam, layoutVar, state.getMojoValueFor(getOutputPtr()));
+    MojoValue basePtr = state.file->var(TileTensorRef(baseTensor).unsafePtr());
+    MojoValue wrapper = kStructMoggLegacyComputeTensor[{
         dtypeParam, kFnTypeOf({layoutVar}), alignmentParam, true,
         kFnTypeOf({functorInstance}), devicePassable, !devicePassable}](
         {functorInstance, layoutVar, basePtr});
@@ -2686,37 +3356,40 @@ static FailureOr<MojoValue> collectDtypesTuple(EmitMojoState &state,
       dtypeMojoValues);
 }
 
-LogicalResult CallForeachOp::emitMojo(EmitMojoState &state) {
-  // Emits the per-index closure directly, then calls `_foreach` with it.
-  // `_foreach`'s `Lambda` parameter needs a blanket `{var}` capture clause, the
-  // only convention that works for a closure capturing register-passable
-  // values (see `MojoBuilder::lambda`'s `captureConvention`). As in the fusion
-  // functors, each source is captured as its decomposed `ManagedTensorSlice`
-  // components, so loads/stores go through
-  // `simd_{load_from,store_into}_tensor_pointer`.
-  //
-  // The closure's comptime parameters are `[width, element_alignment]`;
-  // `TensorLoadOp`/`TensorStoreOp` read them from the context pushed below.
-  MojoValue shape = state.getMojoValueFor(getShape());
-  MojoValue context = state.getMojoValueFor(getDeviceContext());
-  ValueRange capturing = getCapturing();
+// A loop's per-index closure, and the dtypes its body touches, from which the
+// loop picks its SIMD width.
+struct ForeachClosure {
+  MojoValue lambda;
+  MojoValue dtypes;
+};
 
-  // Decompose each capture into the (ptr, layout) the closure captures plus its
-  // static alignment, exactly as `emitMapFusionFunctor` does. Built here, in
-  // the enclosing scope, so the `{var}` closure captures the (ptr, layout)
-  // locals (not the slice) and can name the comptime alignment alias.
+// Emits the per-index closure that runs `body`, a loop's body over
+// `capturing`. The loop primitive's `Lambda` parameter needs a blanket `{var}`
+// capture clause, the only convention that works for a closure capturing
+// register-passable values (see `MojoBuilder::lambda`'s `captureConvention`).
+// As in the fusion functors, each source is captured as its tile, so
+// loads/stores go through `simd_{load_from,store_into}_tile`.
+//
+// The closure's comptime parameters are `[width, element_alignment]`;
+// `TensorLoadOp`/`TensorStoreOp` read them from the context pushed below.
+static FailureOr<ForeachClosure> emitForeachClosure(EmitMojoState &state,
+                                                    Operation *op,
+                                                    ValueRange capturing,
+                                                    Region &body) {
+  // Project each capture to the tile the closure captures plus its static
+  // alignment, exactly as `emitMapFusionFunctor` does. Built here, in the
+  // enclosing scope, so the `{var}` closure captures the tile locals (not the
+  // slice) and can name the comptime spec alias.
   FailureOr<SmallVector<FusedCaptureInfo>> captureInfosOr =
-      collectFusedCaptureInfos(state, *this, capturing);
+      collectFusedCaptureInfos(state, op, capturing);
   if (failed(captureInfosOr))
     return failure();
   SmallVector<FusedCaptureInfo> captureInfos = *captureInfosOr;
 
-  // Infer simd_width from all dtypes touched anywhere in the closure body.
-  FailureOr<MojoValue> dtypesTuple = collectDtypesTuple(state, getBody());
+  // The SIMD width comes from every dtype touched anywhere in the body.
+  FailureOr<MojoValue> dtypesTuple = collectDtypesTuple(state, body);
   if (failed(dtypesTuple))
-    return emitOpError("mogg.call.foreach: could not determine capture dtype");
-  MojoValue simdWidth =
-      kFnGetSimdWidthForDtypes[{*dtypesTuple, context.get("target")}]({});
+    return op->emitOpError("could not determine capture dtype");
 
   bool errOccurred = false;
   // Blanket `{var}` capture -- see the capture-convention note above.
@@ -2726,52 +3399,75 @@ LogicalResult CallForeachOp::emitMojo(EmitMojoState &state) {
        NamedMojoDef::asVerbatim(kParameterElementAlignment, kStructInt, 1)},
       {NamedMojoDef::asVerbatim("idx", kStructCoord)},
       /*returnType=*/std::nullopt, MojoBuilder::LambdaInline::kAutomatic,
-      /*isAsync=*/false, /*raises=*/false, /*captureConvention=*/"var",
+      /*raises=*/false, /*captureConvention=*/"var",
       [&](const FunctionBody &functionBody) {
         auto parametersScope = state.enterRegion<ElementwiseLambdaRegion>(
             /*width=*/functionBody.parameter(kParameterWidth),
             /*alignment=*/functionBody.parameter(kParameterElementAlignment));
 
-        Block &body = getBody().front();
-        ArrayRef<BlockArgument> args = body.getArguments();
+        Block &block = body.front();
+        ArrayRef<BlockArgument> args = block.getArguments();
         for (unsigned i = 0; i < captureInfos.size(); ++i) {
-          // Record the captured decomposed MTS components for the body's
-          // loads/stores; the closure captures trivial values only, so all are
-          // nameable here.
+          // Record the captured tile for the body's loads/stores; the
+          // closure captures trivial values only, so all are nameable here.
           const FusedCaptureInfo &info = captureInfos[i];
           state.setFusedTensorArgFor(
-              args[i], {info.ptr, info.shape, info.strides, info.spec});
+              args[i], {info.tile, info.spec.get(kParameterAlignment)});
         }
         state.setMojoValueFor(args.back(),
                               functionBody.arguments[0].resolvedName);
 
-        errOccurred = llvm::any_of(body, [&](Operation &op) {
-          return state.lowerOpToMojo(&op).failed();
+        errOccurred = llvm::any_of(block, [&](Operation &bodyOp) {
+          return state.lowerOpToMojo(&bodyOp).failed();
         });
       });
   if (errOccurred)
     return failure();
+  return ForeachClosure{lambdaVal, *dtypesTuple};
+}
 
-  // `_foreach` picks a width that divides the limit: at compile time when it
-  // is an `Idx`, at launch when it is known only at run time. Widths are
-  // powers of two, so a run-time limit only needs the largest power of two
-  // dividing its dims, not their GCD.
-  SmallVector<MojoValue> parameters = {
-      kParameterPreferredSimdWidth.equal(simdWidth)};
-  SmallVector<MojoValue> arguments = {shape, lambdaVal, context};
+// The loop primitive picks a width that divides the limit: at compile time
+// when it is an `Idx`, at launch when it is known only at run time. Widths are
+// powers of two, so a run-time limit only needs the largest power of two
+// dividing its dims, not their GCD.
+LogicalResult CallForeachOp::emitMojo(EmitMojoState &state) {
+  MojoValue context = state.getMojoValueFor(getDeviceContext());
+  FailureOr<ForeachClosure> closure =
+      emitForeachClosure(state, *this, getCapturing(), getBody());
+  if (failed(closure))
+    return failure();
+  MojoValue simdWidth =
+      kFnGetSimdWidthForDtypes[{closure->dtypes, context.get("target")}]({});
+  SmallVector<MojoValue> arguments = {state.getMojoValueFor(getShape()),
+                                      closure->lambda, context};
   appendMaxSimdWidthArg(arguments, getMaxSimdWidth(), getDynamicMaxSimdWidth(),
                         state);
-  state.file->call(getCallee(), parameters, arguments);
+  state.file->call(getCallee(), {kParameterPreferredSimdWidth.equal(simdWidth)},
+                   arguments);
   return success();
 }
 
-//===----------------------------------------------------------------------===//
-// ToMGPFromOpaqueOp
-//===----------------------------------------------------------------------===//
-
-LogicalResult ToMGPFromOpaqueOp::emitMojo(EmitMojoState &state) {
-  // In the emit-mojo path mo.opaque and mgp.opaque are the same value.
-  state.setMojoValueFor(getDataPointer(), state.getMojoValueFor(getInput()));
+// The registered primitive picks the SIMD width from the dtypes on the target
+// the kernel compiles for:
+//
+//   def lambda_N[width: Int, element_alignment: Int = 1](idx: Coord) {var}:
+//       ...  # the body
+//   _graph_blob_foreach[dtypes = StaticTuple[DType, N](...)](shape, lambda_N)
+LogicalResult GraphBlobForeachOp::emitMojo(EmitMojoState &state) {
+  PrimitiveDeclOp primitive =
+      state.registry.lookupPrimitive(getOperationName());
+  if (!primitive)
+    return emitOpError("no primitive is registered for this op");
+  FailureOr<ForeachClosure> closure =
+      emitForeachClosure(state, *this, getCapturing(), getBody());
+  if (failed(closure))
+    return failure();
+  SmallVector<MojoValue> arguments = {state.getMojoValueFor(getShape()),
+                                      closure->lambda};
+  appendMaxSimdWidthArg(arguments, getMaxSimdWidth(), getDynamicMaxSimdWidth(),
+                        state);
+  state.file->call(MojoValue(primitiveMojoName(primitive)),
+                   {kParameterDtypes.equal(closure->dtypes)}, arguments);
   return success();
 }
 
@@ -2819,10 +3515,18 @@ LogicalResult AsyncUnpackOp::emitMojo(EmitMojoState &state) {
 
     // The graph's device is static, so type the context by it instead of
     // leaving every consumer to cast.
+    llvm::StringRef mojoTarget = state.getMojoTargetFor(context.getDevice());
     MojoValue asyncUnpackFunc{kFnUnpackDeviceCtx};
     MojoValue deviceKind = MojoValue(context.getDevice().getLabel()).quote();
-    unpackedValue =
-        asyncUnpackFunc[{deviceKind}]({state.getMojoValueFor((input))});
+    if (!mojoTarget.empty()) {
+      // The device's driver plugin names its target, so the context type
+      // never depends on `default_accelerator()`.
+      unpackedValue = asyncUnpackFunc[{deviceKind, MojoValue(mojoTarget)()}](
+          {state.getMojoValueFor(input)});
+    } else {
+      unpackedValue =
+          asyncUnpackFunc[{deviceKind}]({state.getMojoValueFor((input))});
+    }
 
   } else if (isa<MGP::ContextType>(inputType)) {
 
@@ -2840,22 +3544,7 @@ LogicalResult AsyncUnpackOp::emitMojo(EmitMojoState &state) {
         state.getMojoValueFor(input));
   }
 
-  MojoValue finalValue = state.file->var(unpackedValue);
-
-  // Opaque types: bitcast from LegacyOpaquePointer to the parameterized type,
-  // then dereference at the use site:
-  //   var_XX = value.unsafe_bitcast[Type]()
-  //   ... later: var_XX[]
-  if (auto opaqueType = dyn_cast<MO::OpaqueType>(getType())) {
-    MojoValue baseTy = state.mlirOpaqueTypeToMojoType(opaqueType);
-    auto params = EmitMojoState::getOpaqueTypeParameters(opaqueType);
-    MojoValue opaqueTypeStr = params.empty() ? baseTy : baseTy[params];
-    OpaquePointerRef opaquePtr(finalValue);
-    MojoValue ptrVar = state.file->var(opaquePtr.bitcast(opaqueTypeStr)());
-    finalValue = state.file->var(OpaquePointerRef(ptrVar).takePointee());
-  }
-
-  state.setMojoValueFor(getResult(), finalValue);
+  state.setMojoValueFor(getResult(), state.file->var(unpackedValue));
   return success();
 }
 
@@ -2868,25 +3557,21 @@ LogicalResult RebindOp::emitMojo(EmitMojoState &state) {
   // codegen handle a MOGG-ABI stub argument expects.
   Type resultType = getOutput().getType();
 
-  // Context / dim / opaque casts are code-generation no-ops:
-  // `mogg.async.unpack` already produced the Mojo type the stub expects (a
-  // `DeviceContext`, an `Int`, or the kernel's own struct), so forward it
-  // unchanged.
-  if (isa<MOGG::ContextType, MOGG::DimType, MO::OpaqueType>(resultType)) {
+  // Context / dim casts are code-generation no-ops: `mogg.async.unpack`
+  // already produced the Mojo type the stub expects (a `DeviceContext` or an
+  // `Int`), so forward it unchanged.
+  if (isa<MOGG::ContextType, MOGG::DimType>(resultType)) {
     state.setMojoValueFor(getResult(), state.getMojoValueFor(getInput()));
     return success();
   }
 
-  // Pointer cast: the input is the `OwnedByteBuffer` an `!mgp.buffer` unpacks
-  // to, but the MOGG-ABI stub takes a raw `OpaquePointer[MutAnyOrigin]` (it
-  // does `ptr.bitcast[NoneType]()` in `tensor.create`). Take the buffer's data
-  // pointer and bitcast it to the opaque pointer type.
+  // The input is the `OwnedByteBuffer` an `!mgp.buffer` unpacks to, and the
+  // MOGG-ABI stub takes its byte view.
   if (isa<MOGG::PointerType>(resultType)) {
-    MojoValue rawPtr =
-        OwnedByteBufferRef(state.getMojoValueFor(getInput())).unsafePtr();
-    MojoValue opaquePtr =
-        OpaquePointerRef(rawPtr).bitcast(kComptimeDTypeNoneType)();
-    state.setMojoValueFor(getResult(), state.file->var(opaquePtr));
+    state.setMojoValueFor(
+        getResult(),
+        state.file->var(
+            OwnedByteBufferRef(state.getMojoValueFor(getInput())).view()));
     return success();
   }
 
@@ -2918,9 +3603,11 @@ LogicalResult AsyncPackOp::emitMojo(EmitMojoState &state) {
     // warnings, or fails to compile when the emitter produced a literal
     // rather than a var.
     //
-    // Opaque Mojo values may be move-only, so the pack must consume them.
+    // These types hold Mojo values that may be move-only, so the pack must
+    // consume them.
     bool isMoveOnly =
-        isa<MO::OpaqueType, MGP::OpaqueType, MGP::DeviceGraphType>(inputType);
+        isa<MGP::WeightsRegistryType, MGP::StringType, MGP::DeviceGraphType>(
+            inputType);
     if (!isa<mlir::IndexType, mlir::IntegerType, KGEN::SIMDType>(inputType) &&
         (isMoveOnly || getInput().hasOneUse()))
       input = input.transfer();
@@ -2937,27 +3624,19 @@ LogicalResult AsyncPackOp::emitMojo(EmitMojoState &state) {
 // TensorInitOp
 //===----------------------------------------------------------------------===//
 
-/// The data pointer of an `!mgp.buffer` value as an untyped Mojo pointer.
-static MojoValue bufferDataPointer(EmitMojoState &state, Value buffer) {
-  return OpaquePointerRef(
-             ManagedTensorSliceRef(state.getMojoValueFor(buffer)).unsafePtr())
-      .bitcast(kComptimeDTypeNoneType)();
+/// The byte view of an `!mgp.buffer` value.
+static MojoValue bufferBytes(EmitMojoState &state, Value buffer) {
+  return OwnedByteBufferRef(state.getMojoValueFor(buffer)).view();
 }
 
 /// Emits the call to the `mogg_tensor_init`-family primitive `primitiveName`,
 /// binding `op`'s single result.
 static void emitTensorInitPrimitiveCall(EmitMojoState &state, Operation *op,
                                         StringRef primitiveName,
-                                        Type resultType, bool mut,
-                                        MO::IOKind io, ValueRange dims,
+                                        Type resultType, ValueRange dims,
                                         MojoValue storage) {
   auto tensorTy = MO::dynCastFromTensorLike(resultType);
   MojoValue dTypeParam = state.mlirDTypeToMojoType(tensorTy.getDtype());
-  auto ioParam = kStructIO.get(MO::stringifyIOKind(io));
-  MojoValue rankParam = static_cast<uint64_t>(tensorTy.getRankNonZero());
-  MojoValue alignmentParam(
-      static_cast<uint64_t>(M::Driver::getPreferredAlignment(
-          MO::getDeviceOrDefaultAny(tensorTy).getLabel().str())));
   // Encode the shape as a `Coord` (static dims as `Idx[N]`, dynamic dims as
   // `Scalar[DType.int](<dim>)`) and build a row-major `Layout`, whose Coord
   // element types convey the static/dynamic structure to `mogg_tensor_init`.
@@ -2967,17 +3646,14 @@ static void emitTensorInitPrimitiveCall(EmitMojoState &state, Operation *op,
   auto primDecl = state.registry.lookupPrimitive(primitiveName);
   ASSERT_STREAM(primDecl, "Primitive not found for " << primitiveName.str());
   MojoValue primitive(primitiveMojoName(primDecl));
-  state.setMojoValueFor(
-      op->getResult(0),
-      state.file->var(
-          primitive[{dTypeParam, rankParam, mut, ioParam, alignmentParam}](
-              {std::move(storage), layoutVar})));
+  state.setMojoValueFor(op->getResult(0),
+                        state.file->var(primitive[{dTypeParam}](
+                            {std::move(storage), layoutVar})));
 }
 
 LogicalResult TensorInitOp::emitMojo(EmitMojoState &state) {
   emitTensorInitPrimitiveCall(state, *this, getOperationName(), getType(),
-                              getMut(), getIo(), getDims(),
-                              bufferDataPointer(state, getBuffer()));
+                              getDims(), bufferBytes(state, getBuffer()));
   return success();
 }
 
@@ -3047,10 +3723,10 @@ LogicalResult TensorArgInitOp::emitMojo(EmitMojoState &state) {
     MojoValue alignmentParam(
         static_cast<uint64_t>(M::Driver::getPreferredAlignment(
             MO::getDeviceOrDefaultAny(tensorTy).getLabel().str())));
-    MojoValue ptr = OpaquePointerRef(ManagedTensorSliceRef(
-                                         state.getMojoValueFor(getBuffer()))
-                                         .unsafePtr())
-                        .bitcast(kComptimeDTypeNoneType)();
+    MojoValue ptr =
+        OpaquePointerRef(
+            OwnedByteBufferRef(state.getMojoValueFor(getBuffer())).unsafePtr())
+            .bitcast(kComptimeDTypeNoneType)();
     state.setMojoValueFor(getResult(),
                           emitShapeTensorArg(state, dTypeParam, layoutType,
                                              alignmentParam, dataVisible, ptr,
@@ -3061,10 +3737,10 @@ LogicalResult TensorArgInitOp::emitMojo(EmitMojoState &state) {
   // Region→stub boundary: emit minimal buffer capture (pointer + layout).
   state.declare(kTensorBufferCaptureDefinitions);
   MojoValue rawUnsafePtr =
-      ManagedTensorSliceRef(state.getMojoValueFor(getBuffer())).unsafePtr();
+      OwnedByteBufferRef(state.getMojoValueFor(getBuffer())).unsafePtr();
   MojoValue ptr = state.file->var(
       llvm::formatv("{0}.unsafe_bitcast[Scalar[{1}]]().unsafe_mut_cast[True]()"
-                    ".unsafe_origin_cast[MutUntrackedOrigin]()",
+                    ".unsafe_origin_cast[MutUnsafeUntrackedOrigin]()",
                     rawUnsafePtr.text, dTypeParam.text)
           .str());
   MojoValue structName("_MoggTensorBufferCapture");
@@ -3076,20 +3752,21 @@ LogicalResult TensorArgInitOp::emitMojo(EmitMojoState &state) {
 }
 
 LogicalResult TraitCreateOp::emitMojo(EmitMojoState &state) {
-  // Re-present the codegen tensor (a `ManagedTensorSlice` from
-  // `mogg.tensor.create`, or a view) as the trait argument, sourcing pointer
-  // and layout off the slice so any producer works, including a non-row-major
-  // view. A slice over a stable `!mgp.tensor` holds the slot address as its
-  // pointer, which is what a `Stable` argument wraps.
-  MojoValue slice = state.getMojoValueFor(getTensor());
+  // Re-present the codegen tensor (a `TileTensor` from `mogg.tensor.create`,
+  // or a view) as the trait argument, sourcing pointer and layout off the
+  // tensor so any producer works, including a non-row-major view. A tensor
+  // over a stable `!mgp.tensor` holds the slot address as its pointer, which
+  // is what a `Stable` argument wraps.
+  TileTensorRef tensor(state.getMojoValueFor(getTensor()));
   MOGG::TensorArgContractAttr contract = getContract();
 
-  MojoValue dTypeParam(llvm::formatv("type_of({0}).dtype", slice.text).str());
-  MojoValue layoutArg = state.file->var(slice.get("runtime_layout")());
+  MojoValue dTypeParam(
+      llvm::formatv("type_of({0}).dtype", tensor.value.text).str());
+  MojoValue layoutArg = state.file->var(tensor.layout());
   MojoValue layoutType = kFnTypeOf({layoutArg});
   MojoValue ptrArg = state.file->var(
       llvm::formatv("{0}.unsafe_bitcast[NoneType]().as_unsafe_any_origin()",
-                    ManagedTensorSliceRef(slice).unsafePtr().text)
+                    tensor.unsafePtr().text)
           .str());
 
   // Device is on the op (like `mogg.tensor.create`), so alignment and the
@@ -3168,14 +3845,20 @@ getStubCallOperands(EmitMojoState &state, Operation::operand_range ops) {
 }
 
 LogicalResult CallOp::emitMojo(EmitMojoState &state) {
+  SmallVector<MojoValue> operands = state.getMojoValuesFor(getInputs());
   state.file->newline();
   MojoValue func(getName());
-  if (getNumResults()) {
-    state.setMojoValueFor(
-        getResult(0),
-        state.file->var(func(getStubCallOperands(state, getOperands()))));
+  if (getNumResults() > 1) {
+    // A stub with several results returns them as one tuple; bind one value
+    // per result so each consumer sees a single SSA value.
+    MojoValue tuple = state.file->var(func(operands));
+    for (auto [idx, result] : llvm::enumerate(getResults()))
+      state.setMojoValueFor(result,
+                            state.file->var(tuple[MojoValue(uint64_t(idx))]));
+  } else if (getNumResults() == 1) {
+    state.setMojoValueFor(getResult(0), state.file->var(func(operands)));
   } else {
-    state.file->call(func, {}, getStubCallOperands(state, getOperands()));
+    state.file->call(func, {}, operands);
   }
   state.file->newline();
 
@@ -3189,23 +3872,15 @@ LogicalResult CallAsyncOp::emitMojo(EmitMojoState &state) {
   MojoValue errorVar = state.file->var(kComptimeOptionalErrorEmpty,
                                        /*cache=*/false);
 
-  // 2. Create async wrapper closure that calls the stub
+  // 2. Create the body that calls the stub.
   SmallVector<MojoValue> stubArgs = getStubCallOperands(state, getOperands());
-  MojoValue stubFunc(getCallee().getSymNameAttr().str());
+  MojoValue stubFunc(getName().str());
 
-  // TODO(MOCO-5158): an async closure whose captures are all
-  // register-passable is invoked with a pointer to a by-value context.
-  // Capturing a String makes the context memory-only; drop it with the fix.
-  MojoValue memoryOnly = state.file->var(kStructString({}), /*cache=*/false);
-  std::string captures =
-      llvm::formatv("var {0}, mut {1}, imm", memoryOnly.text, errorVar.text)
-          .str();
+  std::string captures = llvm::formatv("mut {0}, imm", errorVar.text).str();
   MojoValue wrapper = state.file->lambda(
       "wrapper", /*parameters=*/{}, /*arguments=*/{},
       /*returnType=*/kComptimeNone, MojoBuilder::LambdaInline::kAlways,
-      /*isAsync=*/true,
       /*raises=*/false, captures, [&](const FunctionBody &) {
-        state.file->keepAlive(memoryOnly);
         state.file
             ->try_([&]() {
               state.file->call(stubFunc, /*parameters=*/{}, stubArgs);
@@ -3215,34 +3890,25 @@ LogicalResult CallAsyncOp::emitMojo(EmitMojoState &state) {
             });
       });
 
-  // 3. Launch the task. GPU launches pin it to the device's NUMA-affine CPU
-  // worker via `_create_task`; otherwise `create_task` (desired_worker_id=-1).
-  // The device ID is `$affinity_device_id` (I64Attr) because codegen device
-  // refs are label-only.
-  MojoValue taskVar;
-  auto affinityId = getAffinityDeviceIdAttr();
-  if (affinityId) {
+  // 3. Start the body. GPU launches pin it to the device's NUMA-affine CPU
+  // worker; otherwise any worker takes it. The device ID is
+  // `$affinity_device_id` (I64Attr) because codegen device refs are
+  // label-only.
+  //   var task_N = std.runtime._asyncrt.Fork(wrapper_N)
+  //   task_N.start([desired_worker_id=worker_id_N])
+  MojoValue taskVar = state.file->var(kStructFork({wrapper}), /*cache=*/false);
+  SmallVector<MojoValue, 1> startArgs;
+  if (auto affinityId = getAffinityDeviceIdAttr()) {
     int64_t deviceId = affinityId.getInt();
     // var worker_id_N = max.runtime.asyncrt.task_id_for_device(<deviceId>)
     MojoValue workerIdVar = state.file->var(kFnTaskIdForDevice({deviceId}),
                                             /*cache=*/false);
-    // var task_N = std.runtime._asyncrt._create_task(
-    //     wrapper_N(), desired_worker_id=worker_id_N)
-    // MojoBuilder has no built-in keyword-argument support, so we construct
-    // the call text directly.
-    taskVar = state.file->var(llvm::formatv("{}({}, desired_worker_id={})",
-                                            kFnCreateTaskWithAffinity,
-                                            wrapper({}).text, workerIdVar.text)
-                                  .str(),
-                              /*cache=*/false);
-  } else {
-    // var task_N = std.runtime._asyncrt.create_task(wrapper_N())
-    taskVar = state.file->var(kFnCreateTask({wrapper({})}),
-                              /*cache=*/false);
+    startArgs.push_back(MojoForkRef::desiredWorkerIdArg(workerIdVar));
   }
+  state.file->call(MojoForkRef(taskVar).start(), /*parameters=*/{}, startArgs);
 
   // 4. Record task handle info for AsyncJoinOp to consume
-  state.taskHandleInfos[getTaskHandle()] = {taskVar, errorVar, wrapper};
+  state.taskHandleInfos[getTaskHandle()] = {taskVar, errorVar};
 
   state.file->newline();
   return success();
@@ -3265,10 +3931,8 @@ LogicalResult AsyncJoinOp::emitMojo(EmitMojoState &state) {
     auto it = state.taskHandleInfos.find(taskHandle);
     if (it == state.taskHandleInfos.end())
       return emitOpError("missing TaskHandleInfo for operand");
-    state.file->keepAlive(MojoTaskRef(it->second.task).wait());
+    state.file->keepAlive(MojoForkRef(it->second.task).wait());
   }
-  for (Value taskHandle : getTaskHandles())
-    state.file->keepAlive(state.taskHandleInfos[taskHandle].wrapper);
 
   auto checkTaskErrPrimDecl =
       state.registry.lookupPrimitive(getOperationName());
@@ -3303,12 +3967,6 @@ LogicalResult ChainSinkOp::emitMojo(EmitMojoState &) {
 LogicalResult CallElementwiseOp::emitMojo(EmitMojoState &state) {
   SmallVector<MojoValue> inputs = state.getMojoValuesFor(getInputs());
 
-  // `$index` (present only if `CallElementwiseOp::lowerToMOGG` wanted it) is a
-  // `layout.Coord`, the only form `CallForeachOp::emitMojo`'s closure produces,
-  // so convert it to the kernel's `IndexList`.
-  if (Value index = getIndex())
-    inputs.push_back(coordToIndexList(state.getMojoValueFor(index)));
-
   KernelDeclAdaptor ewAdaptor(
       state.registry.lookupKernelBySymName(getCallee()));
   FailureOr<MojoValue> call = emitElementwiseCallExpr(
@@ -3327,14 +3985,7 @@ LogicalResult CallElementwiseOp::emitMojo(EmitMojoState &state) {
 //===----------------------------------------------------------------------===//
 
 LogicalResult EmptyBufferOp::emitMojo(EmitMojoState &state) {
-  // Represent the empty buffer with a dangling pointer.
-  MojoValue danglingPointer =
-      kStructPointer[{scalarOfDType(kStructDType.get(kEnumDTypeInt8)),
-                      kComptimeMutAnyOrigin}]
-          .get(OpaquePointerRef::kUnsafeDangling)();
-  MojoValue zeroShape = kStructIndexList["1"]({"0"});
-  state.setMojoValueFor(getResult(), state.file->var(kComptimeMutByteBuffer(
-                                         {danglingPointer, zeroShape})));
+  state.setMojoValueFor(getResult(), state.file->var(kFnMgpEmptyBuffer({})));
   return success();
 }
 
@@ -3355,11 +4006,85 @@ LogicalResult CallShapeOp::emitMojo(EmitMojoState &state) {
     return emitError() << "Failed to infer all the kernel parameters: "
                        << maybeParams.takeError();
 
+  // `shape_func_result` erases the static dims of the shape function's
+  // `Coord` to give the `!mogg.shape_func_result` form.
   MojoValue shapeFn(getCallee());
-  state.setMojoValueFor(
-      getResult(), state.file->var(shapeFn[maybeParams->structParameters]
-                                          [maybeParams->functionParameters](
-                                              kernelOperands)));
+  MojoValue shape =
+      shapeFn[maybeParams->structParameters][maybeParams->functionParameters](
+          kernelOperands);
+  state.setMojoValueFor(getResult(),
+                        state.file->var(kFnShapeFuncResult({shape})));
+  state.genAllKeepAliveStatements();
+  return success();
+}
+
+//   var size = Coord(Scalar[DType.int](
+//       Kernel[...].workspace_size[...](tensor0, ...)))
+LogicalResult CallWorkspaceSizeOp::emitMojo(EmitMojoState &state) {
+  KernelDeclAdaptor adaptor(state.registry.lookupKernelBySymName(getCallee()));
+  ArrayRef<KernelDeclOperandAdaptor> arguments =
+      adaptor.workspaceSizeFunction->inputArguments;
+
+  // `workspace_size` binds each tensor by `Tensor` alone, so it gets the shape
+  // and no data.
+  MojoValue noData =
+      kStructPointer[{scalarOfDType(kStructDType.get(kEnumDTypeInt8)),
+                      kComptimeMutAnyOrigin}]
+          .get(OpaquePointerRef::kUnsafeDangling)()
+          .get(OpaquePointerRef::kBitcast)[kComptimeDTypeNoneType]();
+  SmallVector<MojoValue> tensors;
+  for (auto [shape, type] : llvm::zip_equal(
+           getShapes(), getInputTypes().getAsValueRange<TypeAttr>())) {
+    MojoValue layout =
+        state.file->var(rowMajorLayout(state.getMojoValueFor(shape)));
+    tensors.push_back(emitShapeTensorArg(
+        state, state.mlirDTypeToMojoType(cast<MO::TensorType>(type).getDtype()),
+        kFnTypeOf({layout}), /*alignment=*/MojoValue(uint64_t(1)),
+        /*dataVisible=*/false, noData, layout));
+  }
+
+  // `mogg-verify-kernels` allows one `TensorTuple` among the inputs, so it
+  // takes the tensors the single arguments leave.
+  size_t numSingle =
+      llvm::count_if(arguments, [](const KernelDeclOperandAdaptor &arg) {
+        return !arg.isVariadicTensorType();
+      });
+  bool hasTuple = numSingle != arguments.size();
+  if (hasTuple ? tensors.size() < numSingle : tensors.size() != numSingle)
+    return emitOpError("got ")
+           << tensors.size() << " tensor(s) for the " << arguments.size()
+           << " argument(s) of '"
+           << adaptor.workspaceSizeFunction->fullyResolvedName.strref() << "'";
+  size_t tupleSize = tensors.size() - numSingle;
+
+  SmallVector<MojoValue> operands;
+  ArrayRef<MojoValue> remaining = tensors;
+  for (const KernelDeclOperandAdaptor &arg : arguments) {
+    size_t count = arg.isVariadicTensorType() ? tupleSize : 1;
+    ArrayRef<MojoValue> taken = remaining.take_front(count);
+    remaining = remaining.drop_front(count);
+    if (!arg.isVariadicTensorType()) {
+      operands.push_back(taken.front());
+      continue;
+    }
+    SmallVector<MojoValue> elementTypes;
+    for (const MojoValue &tensor : taken)
+      elementTypes.push_back(kFnTypeOf({tensor}));
+    operands.push_back(
+        state.file->var(kStructTensorTuple[elementTypes](taken)));
+  }
+
+  FailureOr<KernelCallee> workspaceSize = resolveKernelCallee(
+      *this, state, adaptor, KernelFunctionKind::WorkspaceSize,
+      getKernelParamAttr());
+  if (failed(workspaceSize))
+    return failure();
+  // The size is a shape of rank 1, which `mogg.shape_result.__getitem__`
+  // indexes.
+  MojoValue scalarInt = scalarOfDType(kStructDType.get(kEnumDTypeInt));
+  MojoValue shape = kStructCoord({scalarInt({(*workspaceSize)(operands)})});
+  state.setMojoValueFor(getResult(),
+                        state.file->var(kFnShapeFuncResult({shape})));
   state.genAllKeepAliveStatements();
   return success();
 }
@@ -3369,7 +4094,7 @@ LogicalResult ShapeResultGetItemOp::emitMojo(EmitMojoState &state) {
   int64_t index = getIndex().getValue().getSExtValue();
 
   MojoValue indexValue = std::to_string(index);
-  state.setMojoValueFor(getResult(), shapeValue[{indexValue}]);
+  state.setMojoValueFor(getResult(), kStructInt({shapeValue[{indexValue}]}));
 
   return success();
 }
@@ -3467,29 +4192,11 @@ LogicalResult YieldOp::emitMojo(EmitMojoState &state) {
     return success();
 
   for (auto [operand, result] :
-       llvm::zip_equal(getOperands(), parent->getResults())) {
-    MojoValue value = state.getMojoValueFor(operand);
-    // An opaque struct need not be `ImplicitlyCopyable` (`SIMDPair` is only
-    // `RegisterPassable`), so transfer it into the result variable rather than
-    // copying -- as `emitMojoMOGGABI` does when returning one.
-    if (isa<MO::OpaqueType>(operand.getType()))
-      value = value.transfer();
-    state.file->assign(state.getMojoValueFor(result), value);
-  }
+       llvm::zip_equal(getOperands(), parent->getResults()))
+    state.file->assign(state.getMojoValueFor(result),
+                       state.getMojoValueFor(operand));
 
   return success();
-}
-
-/// Renders a value crossing a stub boundary, where an opaque is the kernel's
-/// own struct rather than the `Pointer[NoneType]` `mlirTypeToMojoType` erases
-/// it to. Same mapping `emitMojoMOGGABI` builds inline.
-static MojoValue boundaryTypeToMojo(EmitMojoState &state, Type type) {
-  auto opaqueType = dyn_cast<MO::OpaqueType>(type);
-  if (!opaqueType)
-    return state.mlirTypeToMojoType(type);
-  MojoValue baseTy = state.mlirOpaqueTypeToMojoType(opaqueType);
-  auto params = EmitMojoState::getOpaqueTypeParameters(opaqueType);
-  return params.empty() ? baseTy : baseTy[params];
 }
 
 LogicalResult WithTraceOp::emitMojo(EmitMojoState &state) {
@@ -3541,8 +4248,8 @@ LogicalResult WithTraceOp::emitMojo(EmitMojoState &state) {
   // assign it and the op consuming this trace's results still sees it in scope.
   // Same shape `TryOp::emitMojo` uses for a non-MGP ABI.
   for (OpResult result : getResults())
-    state.setMojoValueFor(result, state.file->varDecl(boundaryTypeToMojo(
-                                      state, result.getType())));
+    state.setMojoValueFor(result, state.file->varDecl(state.mlirTypeToMojoType(
+                                      result.getType())));
 
   bool errOccurred = false;
   state.file->with_(traceExpr, [&]() {
@@ -3659,7 +4366,7 @@ LogicalResult TryOp::emitMojo(EmitMojoState &state) {
         isMGPAbi
             ? state.file->var(kStructAnyAsyncValueRef(),
                               /*cache=*/false)
-            : state.file->varDecl(boundaryTypeToMojo(state, result.getType()));
+            : state.file->varDecl(state.mlirTypeToMojoType(result.getType()));
     state.setMojoValueFor(result, resultVar);
   }
 
@@ -3723,7 +4430,7 @@ LogicalResult AsyncErrorOp::emitMojo(EmitMojoState &state) {
 
 LogicalResult ShapeInitOp::emitMojo(EmitMojoState &state) {
   MojoValue shapeValue =
-      state.getShapeAsIndexListMojoValue(getShape(), getDynamicDims());
+      state.getShapeAsCoordMojoValue(getShape(), getDynamicDims());
   state.setMojoValueFor(getResult(), shapeValue);
   return success();
 }

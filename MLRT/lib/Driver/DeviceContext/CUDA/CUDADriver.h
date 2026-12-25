@@ -22,7 +22,7 @@
 #include "Support/ErrorOr.h"
 #include "Support/Preprocessor.h"
 #include "Support/SymbolExport.h"
-#include "Support/max_license/Tracy/Tracy.h"
+#include "Support/max_license/Profiling/ProfileRange.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Support/Process.h"
 #include "llvm/Support/raw_ostream.h"
@@ -70,8 +70,11 @@ enum class CUdevice_attribute {
   PCI_DOMAIN_ID = 50,
   COMPUTE_CAPABILITY_MAJOR = 75,
   COMPUTE_CAPABILITY_MINOR = 76,
+  MAX_SHARED_MEMORY_PER_BLOCK_OPTIN = 97,
+  PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES = 100,
   HANDLE_TYPE_POSIX_FILE_DESCRIPTOR_SUPPORTED = 103,
   GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED = 110,
+  DMA_BUF_SUPPORTED = 124,
   MULTICAST_SUPPORTED = 132,
 };
 
@@ -216,6 +219,7 @@ enum class CUjit_option {
 };
 
 enum class CUfunction_attribute {
+  FUNC_ATTRIBUTE_SHARED_SIZE_BYTES = 1,
   FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES = 8,
   FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED = 14
 };
@@ -498,6 +502,38 @@ using CUmemcpyAttributes = struct CUmemcpyAttributes_st {
   unsigned int flags;
 };
 
+using CUgreenCtx = struct CUgreenCtx_st *;
+using CUdevResourceDesc = struct CUdevResourceDesc_st *;
+
+enum class CUdevResourceType : int {
+  CU_DEV_RESOURCE_TYPE_INVALID = 0,
+  CU_DEV_RESOURCE_TYPE_SM = 1,
+};
+
+/// Required by cuGreenCtxCreate.
+inline constexpr unsigned int CU_GREEN_CTX_DEFAULT_STREAM = 0x1;
+
+struct CUdevSmResource {
+  unsigned int smCount;
+  unsigned int minSmPartitionSize;
+  unsigned int smCoscheduledAlignment;
+  unsigned int flags;
+};
+
+/// Mirrors cuda.h's CUdevResource (RESOURCE_ABI_VERSION 1): the driver writes
+/// the whole struct.
+struct CUdevResource {
+  CUdevResourceType type;
+  unsigned char internalPadding[92];
+  union {
+    CUdevSmResource sm;
+    unsigned char oversize[40];
+  };
+  CUdevResource *nextResource;
+};
+static_assert(sizeof(CUdevResource) == 144,
+              "CUdevResource must match the driver ABI");
+
 /// Check if CUDA API logging is enabled at runtime via MLRT_CUDA_DEBUG env var.
 inline bool isCUDADebugLoggingEnabled() {
   static const bool enabled =
@@ -528,7 +564,7 @@ public:
 #define CUDA_FUNC(name, ret, ...)                                              \
   ret name(EXPAND_PARAMS(__VA_ARGS__)) const {                                 \
     CUDA_DRIVER_CALL_LOG();                                                    \
-    TRACY_ZONE_SCOPED_NC(#name, TRACY_COLOR_GREEN);                            \
+    M_PROFILE_TRACY_ZONE(#name, M_PROFILE_COLOR_GREEN);                        \
     ret result = name##_(EXPAND_ARGS(__VA_ARGS__));                            \
     if (isCUDADebugLoggingEnabled()) {                                         \
       llvm::errs() << "[CUDA] " << #name << " -> " << result << "\n";          \
@@ -559,6 +595,13 @@ public:
   /// device graphs can carry programmatic edges.
   bool hasCuGraphAddDependenciesV2() const {
     return cuGraphAddDependencies_v2_ != nullptr;
+  }
+
+  /// Returns true when every green-context entry point loaded.
+  bool hasGreenContexts() const {
+    return cuDeviceGetDevResource_ && cuDevSmResourceSplitByCount_ &&
+           cuDevResourceGenerateDesc_ && cuGreenCtxCreate_ &&
+           cuGreenCtxDestroy_ && cuCtxFromGreenCtx_ && cuGreenCtxStreamCreate_;
   }
 
   // CUDADriver object lifetime is tied to a static unique_ptr.

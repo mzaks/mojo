@@ -26,6 +26,7 @@
 # CHECK-SAME: If the argument's host bytes are already valid on the device, pass it via `host_args=` to skip encoding
 
 from std.builtin.device_passable import DevicePassable, DeviceTypeEncoder
+from std.memory import MutOpaquePointer
 from max.gpu.host import DeviceContext
 
 
@@ -39,10 +40,6 @@ struct HostString(DevicePassable, ImplicitlyCopyable, TrivialRegisterPassable):
         self, mut encoder: Some[DeviceTypeEncoder], target: MutOpaquePointer[_]
     ):
         encoder.encode(self.value, target)
-
-    @staticmethod
-    def get_type_name() -> String:
-        return "HostString"
 
 
 def apply_closure[

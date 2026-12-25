@@ -21,7 +21,6 @@ MiniMax-M2 is a Mixture-of-Experts decoder-only transformer with:
 
 from __future__ import annotations
 
-import enum
 import functools
 from collections.abc import Callable, Iterable
 from pathlib import Path
@@ -63,6 +62,7 @@ from max.nn.legacy.moe import (
     forward_moe_sharded_layers,
 )
 from max.nn.legacy.norm import RMSNorm
+from max.nn.legacy.outputs import ReturnHiddenStates
 from max.nn.legacy.rotary_embedding import RotaryEmbedding
 from max.nn.legacy.transformer import (
     DecoderOutputs,
@@ -73,38 +73,12 @@ from max.nn.legacy.transformer.distributed_transformer import (
     DistributedLogitsPostprocessMixin,
     forward_sharded_layers,
 )
-from max.nn.outputs import ReturnHiddenStates
-from max.pipelines.architectures.gemma4.layers.rotary_embedding import (
-    ProportionalScalingParams,
-)
+from max.nn.parallelism import ParallelismMode
 from max.tree import Tree
 
 from .layers.attention import MiniMaxM2Attention
 from .layers.rotary_embedding import MiniMaxM2RotaryEmbedding
 from .model_config import MiniMaxM2Config
-
-
-class ParallelismMode(enum.Enum):
-    """Parallelism strategy for a MiniMax-M2 transformer block.
-
-    Each mode determines which attention/MoE sharding is used and which
-    collective communication ops run after attention and after the MoE.
-    """
-
-    TP_TP = "tp_tp"
-    """TP attention (allreduce after o_proj) + TP MoE (allreduce after).
-    Selected when ``data_parallel_degree == 1`` and EP is disabled."""
-
-    TP_EP = "tp_ep"
-    """TP attention + EP MoE.  With ``ep_config.use_allreduce`` false (default),
-    reduce-scatter after attention puts hidden states in sequence-parallel
-    ``[S/P, H]`` form so EP dispatch sees each token once, and allgather after
-    MoE restores ``[S, H]``.  With ``use_allreduce`` true the collectives match
-    TP_TP (allreduce after attention and after MoE)."""
-
-    DP_EP = "dp_ep"
-    """DP attention (batch split per device) + EP MoE.  No inter-device
-    collectives in the residual path.  Also used for single-GPU."""
 
 
 def _select_parallelism_mode(
@@ -465,9 +439,7 @@ class MiniMaxM2(DistributedLogitsPostprocessMixin, Module):
             max_seq_len=config.max_seq_len,
             head_dim=config.kv_params.head_dim,
             interleaved=False,
-            scaling_params=ProportionalScalingParams(
-                partial_rotary_factor=config.partial_rotary_factor,
-            ),
+            partial_rotary_factor=config.partial_rotary_factor,
         )
         self.rope = rope
 
@@ -629,10 +601,7 @@ class MiniMaxM2(DistributedLogitsPostprocessMixin, Module):
             norm_last_token = forward_sharded_layers(
                 self.norm_shards, last_token_per_dev
             )
-        last_logits = ops.cast(
-            self.lm_head(norm_last_token, signal_buffers)[0],
-            DType.float32,
-        )
+        last_logits = self.lm_head(norm_last_token, signal_buffers)[0]
         return logits_outputs(
             last_logits, None, None, ReturnHiddenStates.NONE, []
         )

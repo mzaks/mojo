@@ -46,7 +46,7 @@ from max.gpu.primitives import block
 from max.gpu.primitives.grid_controls import (
     PDLLevel,
     launch_dependent_grids,
-    pdl_launch_attributes,
+    pdl_launch_config,
     wait_on_dependent_grids,
 )
 from layout import Coord, Idx, TensorLayout, TileTensor, row_major
@@ -82,6 +82,7 @@ comptime _ZeroSizedLayout = type_of(row_major(Idx[0], Idx[0]))
     )
 )
 @__name(t"reducescatter_rmsnorm_{in_dtype}_{ngpus}_{has_residual}")
+@__allow_legacy_any_origin_fields
 def _reducescatter_rmsnorm_kernel[
     mut: Bool,
     origin: Origin[mut=mut],
@@ -101,7 +102,7 @@ def _reducescatter_rmsnorm_kernel[
     domain_id: Int = 0,
     pdl_level: PDLLevel = PDLLevel(),
 ](
-    src_ptrs: Array[ImmPointer[Scalar[in_dtype], ImmutAnyOrigin], ngpus],
+    src_ptrs: Array[ImmPointer[Scalar[in_dtype], ImmAnyOrigin], ngpus],
     gamma: TileTensor[in_dtype, GammaLayoutType, origin],
     normed_out: TileTensor[mut=True, in_dtype, NormedLayoutType, normed_origin],
     sum_out: TileTensor[mut=True, in_dtype, SumLayoutType, sum_origin],
@@ -162,9 +163,9 @@ def _reducescatter_rmsnorm_kernel[
     # `ngpus` input values alone, not on the destination shard. `accum`
     # starts at 0 and adds peer 0 first, which is bit-for-bit RS's
     # `accum = peer[0]` init followed by the rest (adding zero is exact).
-    comptime PtrType = ImmPointer[Scalar[in_dtype], ImmutAnyOrigin]
-    var ptrs = Array[_, ngpus](
-        fill_with_unrolled=lambda [i: Int]() -> PtrType: src_ptrs[i]
+    comptime PtrType = ImmPointer[Scalar[in_dtype], ImmAnyOrigin]
+    var ptrs = Array[PtrType, ngpus](
+        fill_with_unrolled=lambda [i](): src_ptrs[i]
     )
 
     # Gamma is a model weight, not predecessor output, so it can be loaded ahead
@@ -313,7 +314,7 @@ def _reducescatter_rmsnorm_launch[
 ](
     rows: Int,
     cols: Int,
-    src_ptrs: Array[ImmPointer[Scalar[in_dtype], ImmutAnyOrigin], ngpus],
+    src_ptrs: Array[ImmPointer[Scalar[in_dtype], ImmAnyOrigin], ngpus],
     normed_out: TileTensor[mut=True, in_dtype, ...],
     sum_out: TileTensor[mut=True, in_dtype, ...],
     gamma: TileTensor[in_dtype, ...],
@@ -327,7 +328,7 @@ def _reducescatter_rmsnorm_launch[
     ] = _ComptimeConditionalTileTensor[
         in_dtype,
         _ZeroSizedLayout,
-        ImmutAnyOrigin,
+        ImmAnyOrigin,
         engaged=False,
     ](),
 ) raises:
@@ -382,9 +383,11 @@ def _reducescatter_rmsnorm_launch[
         Int32(cols),
         rank_sigs,
         Int32(my_rank),
-        grid_dim=grid_size,
-        block_dim=block_dim,
-        attributes=pdl_launch_attributes(pdl_level),
+        execution_config=pdl_launch_config(
+            grid_dim=grid_size,
+            block_dim=block_dim,
+            pdl_level=pdl_level,
+        ),
     )
 
 
@@ -425,6 +428,7 @@ def _check_residual_extent[
             )
 
 
+@__allow_legacy_any_origin_fields
 def reducescatter_rmsnorm[
     in_dtype: DType,
     ngpus: Int,
@@ -449,7 +453,7 @@ def reducescatter_rmsnorm[
     ] = _ComptimeConditionalTileTensor[
         in_dtype,
         _ZeroSizedLayout,
-        ImmutAnyOrigin,
+        ImmAnyOrigin,
         engaged=False,
     ](),
 ) raises:
@@ -473,7 +477,7 @@ def reducescatter_rmsnorm[
     NOTE: unlike `reducescatter`'s output, `normed_out`/`sum_out` stay
     single-tensor (not widened to a world-indexed `Array`). Both outputs
     reach this function through `.to_tile_tensor()`'s origin-erased
-    `MutUntrackedOrigin`; passing TWO such origin-erased tensors as
+    `MutUnsafeUntrackedOrigin`; passing TWO such origin-erased tensors as
     separate mutable `Array` arguments makes Mojo's exclusivity checker
     treat them as possibly-aliasing and reject the call, even though they
     are backed by disjoint device buffers. `reducescatter`'s own widening
@@ -558,10 +562,10 @@ def reducescatter_rmsnorm[
     var rows = in_num_elems // cols
 
     # This device's GROUP's raw peer pointers, origin erased to
-    # ImmutAnyOrigin (matches standalone RS).
-    comptime PtrType = ImmPointer[Scalar[in_dtype], ImmutAnyOrigin]
-    var src_ptrs = Array[_, group_size](
-        fill_with=lambda (i: Int) -> PtrType: input_buffers[group_start + i]
+    # ImmAnyOrigin (matches standalone RS).
+    comptime PtrType = ImmPointer[Scalar[in_dtype], ImmAnyOrigin]
+    var src_ptrs = Array[PtrType, group_size](
+        fill_with=lambda i: input_buffers[group_start + i]
         ._storage.as_imm()
         .as_unsafe_any_origin()
     )
@@ -642,10 +646,8 @@ def reducescatter_rmsnorm[
 
     # This device's GROUP's signal pointers, re-indexed to [0, group_size).
     # Byte-identical to `rank_sigs` for a full-world collective.
-    var group_sigs = Array[_, group_size](
-        fill_with_unrolled=lambda [i: Int]() -> Pointer[
-            Signal, MutAnyOrigin
-        ]: rank_sigs[group_start + i]
+    var group_sigs = Array[Pointer[Signal, MutAnyOrigin], group_size](
+        fill_with_unrolled=lambda [i](): rank_sigs[group_start + i]
     )
 
     _reducescatter_rmsnorm_launch[
@@ -701,7 +703,7 @@ def _dispatch_rs_norm[
     ] = _ComptimeConditionalTileTensor[
         in_dtype,
         _ZeroSizedLayout,
-        ImmutAnyOrigin,
+        ImmAnyOrigin,
         engaged=False,
     ](),
 ) raises:

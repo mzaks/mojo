@@ -164,6 +164,12 @@ public:
   /// out-of-line definition of a type to interpret.
   virtual Operation *lookupTypeDefinition(SymbolRefAttr symbol) { return {}; }
 
+  /// Look up `symbol` in the interpreter libraries. Return null when no library
+  /// defines it.
+  virtual ErrorOr<void *> lookupInterpreterLibSymbol(StringRef symbol) {
+    return nullptr;
+  }
+
   //===--------------------------------------------------------------------===//
   // Interpreter Memory Management
 
@@ -175,8 +181,9 @@ public:
   /// alignment.
   ErrorOr<int64_t> allocateHeapMemory(size_t size, size_t align);
 
-  /// Allocate internal const global memoryof the request size and alignment,
-  /// and write the attr.
+  /// Allocate internal const global memory of the requested size and
+  /// alignment, and write the attr. If an identical constant is already
+  /// mapped, return its address instead.
   ErrorOr<int64_t> writeAttributeToConstantGlobalMemory(TypedAttr attr,
                                                         size_t size,
                                                         size_t align);
@@ -216,12 +223,38 @@ public:
   ErrorOrSuccess copyMarkedRegions(int64_t srcAddr, int64_t dstAddr,
                                    size_t len);
 
+  /// Give a function from an interpreter library the memory at each of
+  /// `addrs` and the memory it reaches through pointers. The function runs in
+  /// the compiler process, so it needs real addresses, not interpreter
+  /// addresses. The interpreter cannot see what the function reads, so all
+  /// reachable memory is exposed before the call, not on demand. Owned memory
+  /// that holds no pointers is passed in place, so the function can write
+  /// results into it. Other memory is copied into memory from `allocate`, with
+  /// its pointers patched to real addresses. Return the real address of each
+  /// of `addrs`. A pointer that is null or does not point into interpreter
+  /// memory is copied unchanged. The function may run on several threads at
+  /// once and must not write through pointers into memory that another call's
+  /// arguments share.
+  ErrorOr<SmallVector<void *>> memoryToExternalCall(
+      ArrayRef<int64_t> addrs,
+      function_ref<void *(size_t size, size_t align)> allocate);
+
   /// Write an attribute value of a given type to the provided chunk of memory.
   ErrorOrSuccess writeAttributeToMemory(int64_t addr, TypedAttr value);
 
   /// Read an attribute value of the given type from the provided chunk of
   /// memory.
   ErrorOr<TypedAttr> readAttributeFromMemory(int64_t addr, Type type);
+
+  /// Read [addr, addr + size) as bytes, pointers and symbols, as its marks
+  /// say, for a type that cannot name what it holds (an untagged union).
+  ErrorOr<SmallVector<TypedAttr>> readMemoryFragments(int64_t addr, size_t size,
+                                                      Type pointerType);
+
+  /// Write fragments from readMemoryFragments over a whole field, replacing
+  /// its old marks.
+  ErrorOrSuccess writeMemoryFragments(int64_t addr, size_t size,
+                                      ArrayRef<TypedAttr> fragments);
 
   /// Allocate a slot in the symbol table and store the specified symbol.
   uint64_t addSymbolToSymbolTable(TypedAttr symbol);
@@ -401,7 +434,13 @@ protected:
     /// Get the memory blob corresponding to the address.
     ErrorOr<MemoryBlob &> getBlob(int64_t addr);
 
-    /// Allocate a new memory blob .
+    /// Return the index in `blobs` of a blob in this table.
+    size_t getIndex(const MemoryBlob &blob) const {
+      return &blob - blobs.data();
+    }
+
+    /// Allocate a new memory blob, or return the existing blob without
+    /// pointer or symbol marks for a handle that the table already holds.
     ErrorOr<MemoryBlob &> addBlob(llvm::BumpPtrAllocator &allocator,
                                   size_t size, size_t align,
                                   unsigned addressSpace = 0,
@@ -414,7 +453,7 @@ protected:
     /// Reset the table.
     void reset() {
       blobs.clear();
-      handleToAddr.clear();
+      handleToIndices.clear();
     }
 
     /// The kind of contained memory.
@@ -425,10 +464,12 @@ protected:
     int64_t maxAddr;
     /// The memory blobs in the table.
     std::vector<MemoryBlob> blobs;
-    /// The base address of each handle-backed blob, keyed by its handle.
-    /// Handle-backed blobs are never freed individually, so entries stay
-    /// valid until reset().
-    DenseMap<MemoryHandleAttr, int64_t> handleToAddr;
+    /// The indices in `blobs` of the handle-backed blobs, keyed by handle.
+    /// Blobs with equal bytes but different pointer or symbol marks share a
+    /// handle, so a handle can index several blobs. Handle-backed blobs live
+    /// only in the constant-global table, which never removes an indexed blob,
+    /// so entries stay valid until reset().
+    DenseMap<MemoryHandleAttr, SmallVector<size_t, 1>> handleToIndices;
   };
 
 private:

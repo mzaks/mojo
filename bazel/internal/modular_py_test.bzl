@@ -2,7 +2,7 @@
 
 load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
 load("//bazel:config.bzl", "ALLOW_UNUSED_TAG")
-load("//bazel/internal:config.bzl", "GPU_TEST_ENV", "RUNTIME_SANITIZER_DATA", "env_for_available_tools", "get_default_exec_properties", "get_default_test_env", "get_resources_exec_properties", "get_resources_tags", "runtime_sanitizer_env", "validate_gpu_tags")  # buildifier: disable=bzl-visibility
+load("//bazel/internal:config.bzl", "GPU_TEST_ENV", "RUNTIME_SANITIZER_DATA", "device_graph_constraints", "env_for_available_tools", "get_default_exec_properties", "get_default_test_env", "get_resources_exec_properties", "get_resources_tags", "runtime_sanitizer_env", "validate_gpu_tags")  # buildifier: disable=bzl-visibility
 load("//bazel/pip:pip_requirement.bzl", requirement = "pip_requirement")
 load("//bazel/pip/pydeps:pydeps_test.bzl", "pydeps_test")
 load(":modular_py_venv.bzl", "modular_py_venv")
@@ -11,6 +11,14 @@ load(":mojo_test_environment.bzl", "mojo_test_environment")
 load(":py_imports.bzl", "compute_py_imports")
 load(":py_repl.bzl", "py_repl")
 load(":pytest_record.bzl", "pytest_record")
+
+def _is_test_src(src):
+    """Whether a src is a pytest module, for a same-package path or a label.
+
+    A src may be a file of another package, written `//pkg:name.py`; pytest
+    discovers it by its file name either way.
+    """
+    return src.replace(":", "/").split("/")[-1].startswith("test_")
 
 def _get_manual_srcs(tags, per_test_tags, srcs):
     # Srcs that default builds skip, so mypy has to see them via a separate
@@ -69,7 +77,8 @@ def _wire_precompile(
         mojo_deps,
         imports,
         gpu_constraints,
-        target_compatible_with):
+        target_compatible_with,
+        exec_compatible_with):
     """Emits the record half of one per-file test, on CPU.
 
     The producer is the test's own pytest invocation as a `py_binary`, and the
@@ -100,6 +109,9 @@ def _wire_precompile(
         gpu_constraints: The consumer's GPU requirements, which say which arch
             to record for.
         target_compatible_with: The consumer's own constraints.
+        exec_compatible_with: Constraints on the executor the record action
+            runs on. The producer is built for that executor, so a lane whose
+            mojo packages depend on a platform constraint names it here.
 
     Returns:
         A struct of what to add to the consumer test so it replays.
@@ -141,6 +153,9 @@ def _wire_precompile(
         # own environment above.
         env = env_for_available_tools() | runtime_sanitizer_env() | {
             "PYTHONUNBUFFERED": "set",
+            # A lane whose virtual device comes from a driver plugin needs it
+            # while recording too.
+            "MODULAR_DRIVER_PLUGINS": "$(MODULAR_DRIVER_PLUGINS)",
             "MODULAR_MOJO_MAX_COMPILERRT_PATH": "$(COMPILER_RT_PATH)",
             "MODULAR_MOJO_MAX_DRIVER_PATH": "$(MOJO_BINARY_PATH)",
             "MODULAR_MOJO_MAX_IMPORT_PATH": "$(COMPUTED_IMPORT_PATH)",
@@ -180,6 +195,7 @@ def _wire_precompile(
         strip_env = _RECORD_STRIP_ENV,
         test_label = "//{}:{}".format(native.package_name(), test_name),
         expansion_targets = data,
+        exec_compatible_with = exec_compatible_with,
         tags = ["manual"],
         testonly = True,
         target_compatible_with = gpu_constraints + target_compatible_with + _NO_RECORD,
@@ -229,6 +245,7 @@ def modular_py_test(
         precompile_mefs = False,
         precompile_shards = None,
         precompile_device_count = 1,
+        precompile_exec_compatible_with = [],
         **kwargs):
     """Creates a pytest based python test target.
 
@@ -265,6 +282,8 @@ def modular_py_test(
             nothing correlates a record shard with a test shard.
         precompile_device_count: How many virtual accelerators to present while
             recording. Defaults to 1.
+        precompile_exec_compatible_with: Constraints on the CPU executor that
+            records. Defaults to none, which is any CPU executor.
         **kwargs: Extra arguments passed through to py_test
     """
 
@@ -292,6 +311,10 @@ def modular_py_test(
             fail("precompile_mefs compiles for the accelerator the lane's toolchain names, so the test has to declare which lanes it runs on with `gpu_constraints`")
 
     validate_gpu_tags(tags, target_compatible_with + gpu_constraints)
+
+    # Only the tests and their recordings: `pydeps_test` and the venv run
+    # without a device and stay on every lane.
+    test_compatible_with = target_compatible_with + device_graph_constraints(tags)
     toolchains = [
         "//bazel/internal:current_gpu_toolchain",
     ]
@@ -300,7 +323,7 @@ def modular_py_test(
     for src in srcs:
         if name == src.split("/")[0]:
             fail("modular_py_test targets cannot have the same 'name' as a directory: {}. Rename the bazel target or the directory".format(name))
-        if src.split("/")[-1].startswith("test_"):
+        if _is_test_src(src):
             has_test = True
 
     if not main and not has_test:
@@ -322,6 +345,8 @@ def modular_py_test(
     toolchains.append(env_name)
     extra_data += [env_name]  # buildifier: disable=list-append
     extra_env |= {
+        "MODULAR_COMPILER_PLUGINS": "$(MODULAR_COMPILER_PLUGINS)",
+        "MODULAR_DRIVER_PLUGINS": "$(MODULAR_DRIVER_PLUGINS)",
         "MODULAR_MOJO_MAX_COMPILERRT_PATH": "$(COMPILER_RT_PATH)",
         "MODULAR_MOJO_MAX_DRIVER_PATH": "$(MOJO_BINARY_PATH)",
         "MODULAR_MOJO_MAX_IMPORT_PATH": "$(COMPUTED_IMPORT_PATH)",
@@ -337,14 +362,16 @@ def modular_py_test(
     )
 
     default_exec_properties = get_default_exec_properties(tags, gpu_constraints)
-    extra_env |= get_default_test_env(exec_properties)
+    default_test_env = get_default_test_env(name, default_exec_properties | exec_properties, gpu_constraints + target_compatible_with)
+    extra_env |= default_test_env.env
+    toolchains += default_test_env.toolchains
 
     # Assume networking is used for huggingface and add the cache
     hf_env = {"HF_ESCAPES_SANDBOX": "1"} if "requires-network" in tags else {}
     extra_env |= hf_env
 
-    test_srcs = [src for src in srcs if src.split("/")[-1].startswith("test_")]
-    non_test_srcs = [src for src in srcs if not src.split("/")[-1].startswith("test_")]
+    test_srcs = [src for src in srcs if _is_test_src(src)]
+    non_test_srcs = [src for src in srcs if not _is_test_src(src)]
     extra_env |= GPU_TEST_ENV
 
     modular_py_venv(
@@ -365,9 +392,9 @@ def modular_py_test(
         ],
         direct = False,
         env = env_for_available_tools() | extra_env | env | {
-            "DEBUG_SRCS": ":".join(["$(location {})".format(src) for src in srcs]),
+            "DEBUG_SRCS": ":".join(["$(execpath {})".format(src) for src in srcs]),
             # TODO: This should be PYTHONINSPECT but that doesn't work. We're avoiding args so lldb works without --
-            "PYTHONSTARTUP": "$(location //bazel/internal:test_debug_shim.py)",
+            "PYTHONSTARTUP": "$(execpath //bazel/internal:test_debug_shim.py)",
         },
         srcs = srcs + ["//bazel/internal:test_debug_shim.py"],
         toolchains = toolchains,
@@ -419,6 +446,7 @@ def modular_py_test(
             test_name = test_name_prefix + src.replace(".py", "")
             test_names.append(test_name)
             test_srcs_with_runner = [src] + non_test_srcs + ["//bazel/internal:pytest_runner"]
+            src_compatible_with = test_compatible_with + per_test_target_compatible_with.get(src, []) + device_graph_constraints(per_test_tags.get(src, []))
             replay = _NOT_PRECOMPILED
             if precompile_mefs:
                 requested = precompile_shards.get(src) if type(precompile_shards) == "dict" else precompile_shards
@@ -434,7 +462,8 @@ def modular_py_test(
                     mojo_deps = mojo_deps,
                     imports = imports,
                     gpu_constraints = gpu_constraints,
-                    target_compatible_with = target_compatible_with + per_test_target_compatible_with.get(src, []),
+                    target_compatible_with = src_compatible_with,
+                    exec_compatible_with = precompile_exec_compatible_with,
                 )
             py_test(
                 name = test_name,
@@ -450,10 +479,10 @@ def modular_py_test(
                 shard_count = n_shards,
                 srcs = test_srcs_with_runner,
                 exec_properties = default_exec_properties | get_resources_exec_properties(test_name) | exec_properties,
-                target_compatible_with = gpu_constraints + target_compatible_with + per_test_target_compatible_with.get(src, []),
+                target_compatible_with = gpu_constraints + src_compatible_with,
                 tags = tags + get_resources_tags(test_name) + per_test_tags.get(src, []) + replay.tags,
                 imports = imports,
-                **kwargs
+                **kwargs,
             )
 
         native.test_suite(
@@ -490,7 +519,8 @@ def modular_py_test(
                 mojo_deps = mojo_deps,
                 imports = imports,
                 gpu_constraints = gpu_constraints,
-                target_compatible_with = target_compatible_with,
+                target_compatible_with = test_compatible_with,
+                exec_compatible_with = precompile_exec_compatible_with,
             )
 
         # test_name_prefix intentionally doesn't apply here: single-source
@@ -509,10 +539,10 @@ def modular_py_test(
             shard_count = shard_count,
             srcs = srcs + ["//bazel/internal:pytest_runner"],
             exec_properties = default_exec_properties | get_resources_exec_properties(name) | exec_properties,
-            target_compatible_with = gpu_constraints + target_compatible_with,
+            target_compatible_with = gpu_constraints + test_compatible_with,
             tags = tags + get_resources_tags(name) + replay.tags,
             imports = imports,
-            **kwargs
+            **kwargs,
         )
 
     if "no-pydeps" not in tags:

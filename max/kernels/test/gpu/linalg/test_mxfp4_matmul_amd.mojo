@@ -44,12 +44,18 @@ from linalg.matmul.gpu.amd.block_scaled_matmul_amd import (
 # ===----------------------------------------------------------------------=== #
 
 
-def block_scaled_matmul_ref(
-    a_ptr: ImmPointer[UInt8, ImmutAnyOrigin],
-    b_ptr: ImmPointer[UInt8, ImmutAnyOrigin],
-    a_scales_ptr: ImmPointer[Float8_e8m0fnu, ImmutAnyOrigin],
-    b_scales_ptr: ImmPointer[Float8_e8m0fnu, ImmutAnyOrigin],
-    c_ptr: MutPointer[Float32, MutAnyOrigin],
+def block_scaled_matmul_ref[
+    a_origin: ImmOrigin,
+    b_origin: ImmOrigin,
+    a_scales_origin: ImmOrigin,
+    b_scales_origin: ImmOrigin,
+    c_origin: MutOrigin,
+](
+    a_ptr: ImmPointer[UInt8, a_origin],
+    b_ptr: ImmPointer[UInt8, b_origin],
+    a_scales_ptr: ImmPointer[Float8_e8m0fnu, a_scales_origin],
+    b_scales_ptr: ImmPointer[Float8_e8m0fnu, b_scales_origin],
+    c_ptr: MutPointer[Float32, c_origin],
     M_dev: Int32,
     N_dev: Int32,
     K_dev: Int32,
@@ -90,8 +96,8 @@ def block_scaled_matmul_ref(
     var accum = SIMD[.float32, 2](0)
 
     for ko in range(k_groups):
-        var a_scale = am_scales_ptr[ko].cast[.float32]()
-        var b_scale = bn_scales_ptr[ko].cast[.float32]()
+        var a_scale = am_scales_ptr.unsafe_offset(ko)[].cast[.float32]()
+        var b_scale = bn_scales_ptr.unsafe_offset(ko)[].cast[.float32]()
 
         for ki in range(0, MXFP4_SF_VECTOR_SIZE // 2, 4):
             var a_data = bitcast[.int32, 1](am_ptr.unsafe_load[width=4](ki))
@@ -105,7 +111,7 @@ def block_scaled_matmul_ref(
         am_ptr = am_ptr.unsafe_offset(MXFP4_SF_VECTOR_SIZE // 2)
         bn_ptr = bn_ptr.unsafe_offset(MXFP4_SF_VECTOR_SIZE // 2)
 
-    c_ptr[m * N + n] = accum.reduce_add()
+    c_ptr.unsafe_offset(m * N + n)[] = accum.reduce_add()
 
 
 # ===----------------------------------------------------------------------=== #
@@ -253,7 +259,15 @@ def test_mxfp4_matmul[
 
     # --- Reference ---
     comptime BLOCK_DIM = 32
-    ctx.enqueue_function[block_scaled_matmul_ref](
+    ctx.enqueue_function[
+        block_scaled_matmul_ref[
+            ImmOrigin(origin_of(a_dev)),
+            ImmOrigin(origin_of(b_dev)),
+            ImmOrigin(origin_of(a_scales_dev)),
+            ImmOrigin(origin_of(b_scales_dev)),
+            origin_of(c_ref_dev),
+        ]
+    ](
         a_dev,
         b_dev,
         a_scales_dev,
@@ -377,7 +391,7 @@ def test_mxfp4_dispatch_plain_wide_n[
     ](idx: Coord, val: SIMD[_dtype, width]) {var wide_ptr, var seen_ptr}:
         comptime assert idx.rank == 2, "the matmul epilogue contract is rank 2"
         comptime if width > 1:
-            wide_ptr[0] = Int32(1)
+            wide_ptr[] = Int32(1)
         _ = Atomic[Int32].fetch_add(seen_ptr, Int32(width))
 
     # Public entry point, no explicit tile: this is the production route. The
@@ -391,7 +405,15 @@ def test_mxfp4_dispatch_plain_wide_n[
     )
 
     comptime BLOCK_DIM = 32
-    ctx.enqueue_function[block_scaled_matmul_ref](
+    ctx.enqueue_function[
+        block_scaled_matmul_ref[
+            ImmOrigin(origin_of(a_dev)),
+            ImmOrigin(origin_of(b_dev)),
+            ImmOrigin(origin_of(sfa_dev)),
+            ImmOrigin(origin_of(sfb_dev)),
+            origin_of(c_ref_dev),
+        ]
+    ](
         a_dev,
         b_dev,
         sfa_dev,
@@ -550,7 +572,15 @@ def test_mxfp4_matmul_split_k[
 
     # --- Reference ---
     comptime BLOCK_DIM = 32
-    ctx.enqueue_function[block_scaled_matmul_ref](
+    ctx.enqueue_function[
+        block_scaled_matmul_ref[
+            ImmOrigin(origin_of(a_dev)),
+            ImmOrigin(origin_of(b_dev)),
+            ImmOrigin(origin_of(a_scales_dev)),
+            ImmOrigin(origin_of(b_scales_dev)),
+            origin_of(c_ref_dev),
+        ]
+    ](
         a_dev,
         b_dev,
         a_scales_dev,

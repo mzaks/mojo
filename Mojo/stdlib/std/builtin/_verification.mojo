@@ -26,7 +26,7 @@ from std.builtin.debug_assert import (
 from std.reflection import call_location
 from std.sys.info import is_gpu
 from std.sys.intrinsics import assume
-from std.traits import IsTriviallyMovable
+from std.traits import is_trivially_movable
 
 
 def _contract_checks_enabled() -> Bool:
@@ -177,12 +177,13 @@ def _requires(cond: Bool):
     # that function is inlined into a caller, which is how verification tells a
     # function's own precondition (unresolved: assumed) from the precondition
     # of an inlined callee (resolved: checked and reported at the call).
-    var line, col, file_name = __mlir_op.`kgen.source_loc`[
+    var line, col, file_name, _ = __mlir_op.`kgen.source_loc`[
         inlineCount=Int(1).__mlir_index__(),
         _type=Tuple[
             __mlir_type.index,
             __mlir_type.index,
-            __mlir_type.`!kgen.string`,
+            __mlir_type.`!kgen.pointer<scalar<si8>>`,
+            __mlir_type.index,
         ],
     ]()
     __mlir_op.`kgen.obligation`[
@@ -202,12 +203,13 @@ def _ensures(cond: Bool):
     Args:
         cond: The condition that holds when the function returns.
     """
-    var line, col, file_name = __mlir_op.`kgen.source_loc`[
+    var line, col, file_name, _ = __mlir_op.`kgen.source_loc`[
         inlineCount=Int(0).__mlir_index__(),
         _type=Tuple[
             __mlir_type.index,
             __mlir_type.index,
-            __mlir_type.`!kgen.string`,
+            __mlir_type.`!kgen.pointer<scalar<si8>>`,
+            __mlir_type.index,
         ],
     ]()
     __mlir_op.`kgen.obligation`[kind=_get_kgen_string["ensures"](), _type=None](
@@ -225,12 +227,13 @@ def _assume(cond: Bool):
     Args:
         cond: The condition that is assumed to hold here.
     """
-    var line, col, file_name = __mlir_op.`kgen.source_loc`[
+    var line, col, file_name, _ = __mlir_op.`kgen.source_loc`[
         inlineCount=Int(0).__mlir_index__(),
         _type=Tuple[
             __mlir_type.index,
             __mlir_type.index,
-            __mlir_type.`!kgen.string`,
+            __mlir_type.`!kgen.pointer<scalar<si8>>`,
+            __mlir_type.index,
         ],
     ]()
     __mlir_op.`kgen.assume`[kind=_get_kgen_string["invariant"](), _type=None](
@@ -242,7 +245,9 @@ def _assume(cond: Bool):
 def _same_elements[
     T: AnyType
 ](
-    dst: Pointer[mut=False, T, _], src: Pointer[mut=False, T, _], count: Int
+    dst: Pointer[mut=False, T, _, address_space=_],
+    src: Pointer[mut=False, T, _, address_space=_],
+    count: Int,
 ) -> Bool:
     """States, in a postcondition, that the `count` elements at `dst` on exit
     are the elements that were at `src` on entry.
@@ -267,7 +272,7 @@ def _same_elements[
     Returns:
         The statement, for the verifier.
     """
-    comptime if not IsTriviallyMovable[T]:
+    comptime if not is_trivially_movable[T]:
         return True
     return Bool(
         mlir_value=__mlir_op.`kgen.contract.same_elements`[
@@ -277,7 +282,9 @@ def _same_elements[
 
 
 @inline(.nodebug)
-def _allocated[T: AnyType](p: Pointer[mut=False, T, _]) -> Bool:
+def _allocated[
+    T: AnyType
+](p: Pointer[mut=False, T, _, address_space=_]) -> Bool:
     """States whether the memory `p` points into is allocated, for the
     verifier.
 
@@ -305,7 +312,7 @@ def _allocated[T: AnyType](p: Pointer[mut=False, T, _]) -> Bool:
 @inline(.nodebug)
 def _initialized[
     T: AnyType
-](p: Pointer[mut=False, T, _], start: Int, end: Int) -> Bool:
+](p: Pointer[mut=False, T, _, address_space=_], start: Int, end: Int) -> Bool:
     """States whether the elements of `p` from `start` up to `end` are
     initialized, for the verifier.
 
@@ -333,7 +340,7 @@ def _initialized[
 @inline(.nodebug)
 def _uninitialized[
     T: AnyType
-](p: Pointer[mut=False, T, _], start: Int, end: Int) -> Bool:
+](p: Pointer[mut=False, T, _, address_space=_], start: Int, end: Int) -> Bool:
     """States whether the elements of `p` from `start` up to `end` are
     not initialized (never written, or destroyed or moved out since), and
     no element was written out of order, for the verifier.

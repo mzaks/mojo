@@ -21,6 +21,7 @@ import io
 import itertools
 import sys
 import traceback
+import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextvars import ContextVar
@@ -127,7 +128,16 @@ class _DeviceChainMap(OrderedDict[DeviceRef, _ChainValue]):
 
     def __init__(self, graph: Graph) -> None:
         super().__init__()
-        self._graph = graph
+        # Weak because the graph owns this map. A strong reference would form
+        # a cycle, keeping a dropped graph and its MLIR module alive until
+        # the next garbage collection.
+        self._graph_ref = weakref.ref(graph)
+
+    @property
+    def _graph(self) -> Graph:
+        graph = self._graph_ref()
+        assert graph is not None, "the graph of these chains was freed"
+        return graph
 
     @staticmethod
     def _sort_key(device: DeviceRef) -> tuple[str, int]:
@@ -360,6 +370,30 @@ class KernelLibrary:
         """
         self._shared_analysis().verify_custom_op(custom_op)
 
+    def resolves(
+        self, kernel: str, graph_op: mlir.Operation, device: DeviceRef
+    ) -> bool:
+        """Returns whether a kernel registered as *kernel* applies to *device*.
+
+        A registration may be scoped to some devices only, by their API,
+        architecture or model, so a kernel that is registered under a name
+        does not apply to every device.
+
+        Args:
+            kernel: The registered name of the kernel to look up.
+            graph_op: The operation of the graph. Its module carries the
+                info of each device, which the scope of a registration is
+                matched against.
+            device: The device to resolve the kernel for.
+
+        Returns:
+            ``True`` if exactly one registration of *kernel* is selected for
+            *device*.
+        """
+        return self._shared_analysis().resolves_kernel(
+            kernel, graph_op, device.device_type.value, device.id
+        )
+
     def has_shape_function(self, kernel: str) -> bool:
         """Returns whether *kernel* registers a shape function.
 
@@ -538,6 +572,24 @@ def _to_mlir(o: Any) -> Any:
     return o
 
 
+def _unwrap_to_cmlir(arg: Any) -> Any:
+    """Converts graph API values, types and attributes to ``max.mlir`` ones."""
+    if isinstance(arg, Value):
+        return mlir.Value._CAPICreate(arg._mlir_value._CAPIPtr)  # type: ignore[attr-defined]
+    elif isinstance(arg, Type):
+        return mlir.Type._CAPICreate(arg.to_mlir()._CAPIPtr)  # type: ignore
+    elif isinstance(arg, list | tuple):
+        return [_unwrap_to_cmlir(elem) for elem in arg]
+    elif isinstance(arg, _Attribute):
+        return mlir.Attribute._CAPICreate(arg._CAPIPtr)  # type: ignore
+    elif isinstance(arg, _Type):
+        return mlir.Type._CAPICreate(arg._CAPIPtr)  # type: ignore
+    elif isinstance(arg, _Value):
+        return mlir.Value._CAPICreate(arg._CAPIPtr)  # type: ignore[attr-defined]
+    else:
+        return arg
+
+
 # MLIR assembly text must be read and written through the ``max.mlir`` bindings
 # rather than ``max._core``. ``_core`` static-links its own LLVM, so its textual
 # float parser and printer compare ``llvm::APFloat`` semantics against their own
@@ -609,6 +661,21 @@ def _set_output_param_decls(op: Operation, params: dict[str, None]) -> None:
         op.output_param_decls = kgen.ParamDeclArrayAttr(
             [kgen.ParamDeclAttr(name, si64) for name in new_params]
         )
+
+
+def _string_value(attr: object) -> str:
+    assert isinstance(attr, builtin.StringAttr)
+    return attr.value
+
+
+def _recorded_kernel_paths(op: _mo.GraphOp) -> list[Path]:
+    """Returns the kernel library paths that ``op`` records."""
+    attrs = op.discardable_attributes
+    if _KERNEL_LIBRARY_PATHS_ATTR_NAME not in attrs:
+        return []
+    paths = attrs[_KERNEL_LIBRARY_PATHS_ATTR_NAME]
+    assert isinstance(paths, builtin.ArrayAttr)
+    return [Path(_string_value(path)) for path in paths.value]
 
 
 class Module:
@@ -707,6 +774,64 @@ class Module:
             if isinstance(op, _mo.GraphOp) and not op.is_subgraph:
                 names.append(op.sym_name)
         return names
+
+    @property
+    def bytecode(self) -> bytes:
+        """The module as MLIR bytecode.
+
+        :meth:`from_bytecode` reads it back exactly.
+        """
+        return self.mlir_module.bytecode
+
+    @classmethod
+    def from_bytecode(cls, data: bytes | memoryview) -> Module:
+        """Reads a module from MLIR bytecode.
+
+        Args:
+            data: Bytecode from :attr:`bytecode`.
+
+        Returns:
+            A new :class:`Module` holding the deserialized graphs.
+
+        Raises:
+            ValueError: If ``data`` is not valid MLIR bytecode.
+        """
+        # Operation.from_bytecode takes bytes, so a memoryview is copied here.
+        return cls(mlir_module=Operation.from_bytecode(bytes(data)))
+
+    def graph(self, name: str) -> Graph:
+        """Returns the graph called ``name`` as a read-only view.
+
+        The returned :class:`Graph` shares this module's MLIR, reports its
+        :attr:`~Graph.inputs` and :attr:`~Graph.output_types`, and carries the
+        kernel libraries recorded in the module. It is for inspection and
+        compilation: adding ops to it is not supported, because the chain
+        values a built graph threads through its ops are not recovered.
+
+        Args:
+            name: The name of a graph in this module.
+
+        Returns:
+            The graph.
+
+        Raises:
+            ValueError: If the module has no graph named ``name``.
+        """
+        graphs = (
+            op for op in self.mlir_module.body if isinstance(op, _mo.GraphOp)
+        )
+        op = next((op for op in graphs if op.sym_name == name), None)
+        if op is None:
+            raise ValueError(
+                f"module has no graph {name!r}; its top-level graphs are"
+                f" {self.top_level_graph_names()}"
+            )
+        paths = _recorded_kernel_paths(op)
+        graph = Graph.__new__(Graph)
+        graph.name = name
+        graph.strict_device_placement = DevicePlacementPolicy.Warn
+        graph._attach(self.mlir_module, op, KernelLibrary(paths), paths)
+        return graph
 
     def _to_mlir_str(self, *, source_locations: bool = False) -> str:
         """Serializes this module to MLIR assembly text.
@@ -860,6 +985,9 @@ class Graph:
     _context_state: list[contextlib.AbstractContextManager[Graph]]
     _weights: dict[str, _GraphWeight]
     _current_block: mlir.Block
+    # The blocks that ``_block`` left, innermost last, each with whether the
+    # block entered from it lets weights move out of it.
+    _outer_blocks: list[tuple[mlir.Block, bool]]
     _should_verify_ops: bool
     _has_chain_input: bool
     # How the value passed to :meth:`output` nests the outputs; ``None`` for a
@@ -873,6 +1001,10 @@ class Graph:
     device_chains: _DeviceChainMap
 
     _kernel_library: KernelLibrary
+    # The extension paths as the caller named them, before `_import_kernels`
+    # built any source package into a `.mojoc`. A `.mojoc`'s bytes depend on
+    # the tree it was built in; the sources do not.
+    _source_extension_paths: list[Path]
 
     _subgraphs: dict[str, Graph] = {}
 
@@ -935,6 +1067,7 @@ class Graph:
             self._mlir_op = mlir.Operation._CAPICreate(op._CAPIPtr)
             self._current_block = self._mlir_op.regions[0].blocks[0]
             self._graph_body = self._current_block
+            self._outer_blocks = []
             self._populate_device_info_mapping()
 
         self._weights = {}
@@ -966,9 +1099,15 @@ class Graph:
 
         # Resolving through `_resolved_custom_extensions` is what lets a graph
         # built without `custom_extensions` still reach a backend's kernel
-        # overlays (see `default_custom_extensions`).
+        # overlays (see `default_custom_extensions`). The resolved paths are
+        # kept before `_import_kernels` builds a source package into a `.mojoc`
+        # whose bytes depend on where it was built, so anything that has to
+        # compare two runs' kernel libraries reads the sources instead.
+        self._source_extension_paths = _resolved_custom_extensions(
+            custom_extensions
+        )
         self._kernel_library = kernel_library or KernelLibrary()
-        self._import_kernels(_resolved_custom_extensions(custom_extensions))
+        self._import_kernels(self._source_extension_paths)
 
         self._subgraphs = {}
 
@@ -1001,13 +1140,9 @@ class Graph:
             the ``input_types`` passed at construction, excluding internal
             chain values.
         """
-        body_args = self._graph_body.arguments
-        chain_count = len(self.device_chains) if self._has_chain_input else 0
-        if body_args and chain_count:
-            body_args = body_args[:-chain_count]
-
+        args = (_Value._from_cmlir(arg) for arg in self._graph_body.arguments)
         return tuple(
-            Value.from_mlir(_Value._from_cmlir(arg)) for arg in body_args
+            Value.from_mlir(arg) for arg in args if not _is_chain_value(arg)
         )
 
     def add_subgraph(
@@ -1210,7 +1345,9 @@ class Graph:
                 CURRENT_GRAPH.reset(token)
 
     @contextlib.contextmanager
-    def _block(self, block: mlir.Block):  # noqa: ANN202
+    def _block(  # noqa: ANN202
+        self, block: mlir.Block, *, hoist_weights: bool = False
+    ):
         """Push ``block`` as the current insertion target, isolating per-block state.
 
         Snapshots ``device_chains`` and the ``_weights`` dedup cache on entry
@@ -1226,13 +1363,31 @@ class Graph:
         previous_block = self._current_block
         previous_weights = self._weights.copy()
         previous_chains = self.device_chains.copy()
+        self._outer_blocks.append((previous_block, hoist_weights))
         self._current_block = block
         try:
             yield self._current_block
         finally:
+            self._outer_blocks.pop()
             self._current_block = previous_block
             self._weights = previous_weights
             self.device_chains = previous_chains
+
+    def _invariant_block(self) -> mlir.Block:
+        """Returns the outermost block that a weight used here can be added to.
+
+        The search starts at the current block and leaves every block entered
+        with ``hoist_weights``, such as the bodies of ``mo.while`` and
+        ``mo.if``, so the weight is computed once instead of on every
+        iteration. The search stops at any other region, such as a
+        per-device ``mo.parallel`` or ``mo.sequence`` body.
+        """
+        block = self._current_block
+        for outer, hoist_weights in reversed(self._outer_blocks):
+            if not hoist_weights:
+                break
+            block = outer
+        return block
 
     @contextlib.contextmanager
     def _pause_verification(self):  # noqa: ANN202
@@ -1350,25 +1505,10 @@ class Graph:
         attach_profile_scopes: bool = True,
         **kwargs,
     ) -> tuple[list[Value[Any]], mlir.OpView]:
-        # Convert args from instances of Python graph-api Value() to mlir.Value
-        def unwrap(arg: Any) -> Any:
-            if isinstance(arg, Value):
-                return mlir.Value._CAPICreate(arg._mlir_value._CAPIPtr)  # type: ignore[attr-defined]
-            elif isinstance(arg, Type):
-                return mlir.Type._CAPICreate(arg.to_mlir()._CAPIPtr)  # type: ignore
-            elif isinstance(arg, list | tuple):
-                return [unwrap(elem) for elem in arg]
-            elif isinstance(arg, _Attribute):
-                return mlir.Attribute._CAPICreate(arg._CAPIPtr)  # type: ignore
-            elif isinstance(arg, _Type):
-                return mlir.Type._CAPICreate(arg._CAPIPtr)  # type: ignore
-            elif isinstance(arg, _Value):
-                return mlir.Value._CAPICreate(arg._CAPIPtr)  # type: ignore[attr-defined]
-            else:
-                return arg
-
-        unwrapped_args = tuple(unwrap(arg) for arg in args)
-        unwrapped_kwargs = {k: unwrap(arg) for k, arg in kwargs.items()}
+        unwrapped_args = tuple(_unwrap_to_cmlir(arg) for arg in args)
+        unwrapped_kwargs = {
+            k: _unwrap_to_cmlir(arg) for k, arg in kwargs.items()
+        }
 
         ip = _ip or mlir.InsertionPoint(self._body)
 
@@ -1448,6 +1588,7 @@ class Graph:
                 arch=arch,
                 model=model,
                 tile_based_fusion=False,
+                k_major_matmul_weights=True,
             )
             entries[dev.label] = mlir.Attribute._CAPICreate(info._CAPIPtr)  # type: ignore[attr-defined]
         module.attributes[_DEVICE_INFO_MAPPING_ATTR_NAME] = mlir.DictAttr.get(
@@ -1504,28 +1645,20 @@ class Graph:
         )
         outputs = cast(tuple[Value[Any], ...], outputs)
         # mo.output doesn't support infer_type
-        graph_body_args = self._graph_body.arguments
         output_values: list[Value[Any]] = list(outputs)
         if self._has_chain_input:
             output_values = self.device_chains.pack(output_values)
         mlir_values: list[_Value[Any]] = [v._mlir_value for v in output_values]
 
-        # We have a type mismatch now, these are MLIR types
-        # Convert from max._core.Type to mlir.Type using CAPI bridge
-        output_types = [
-            mlir.Type._CAPICreate(value.type._CAPIPtr)  # type: ignore[attr-defined]
-            for value in mlir_values
-        ]
-
-        # Need to set some more stuff.
-        function_type = mlir.FunctionType.get(
-            graph_body_args.types,
-            output_types,
+        op = Operation._from_cmlir(self._mlir_op)
+        assert isinstance(op, _mo.GraphOp)
+        function_type = builtin.FunctionType(
+            [arg.type for arg in op.regions[0].front.arguments],
+            [value.type for value in mlir_values],
         )
-        signature = mlir.Type.parse(f"!kgen.generator<{function_type}>")
-        self._mlir_op.attributes["signature"] = mlir.TypeAttr.get(signature)
-        self._mlir_op.attributes["functionType"] = mlir.TypeAttr.get(
-            function_type
+        op.function_type = builtin.TypeAttr(function_type)
+        op.signature = builtin.TypeAttr(
+            kgen.FuncTypeGeneratorType([], function_type)
         )
 
         self._add_op_generated(
@@ -1538,13 +1671,12 @@ class Graph:
         # Set the result_names metadata on the staged op, which is needed by
         # the engine for execution.
         # Note that result_names here needs to match kMgpModelResultNames.
-        input_names = [f'"input{i}"' for i in range(len(self.inputs))]
-        self._mlir_op.attributes["argument_names"] = mlir.Attribute.parse(
-            f"[{', '.join(input_names)}]"
+        attrs = op.discardable_attributes
+        attrs["argument_names"] = builtin.ArrayAttr(
+            [builtin.StringAttr(f"input{i}") for i in range(len(self.inputs))]
         )
-        output_names = [f'"output{i}"' for i in range(len(output_types))]
-        self._mlir_op.attributes["result_names"] = mlir.Attribute.parse(
-            f"[{', '.join(output_names)}]"
+        attrs["result_names"] = builtin.ArrayAttr(
+            [builtin.StringAttr(f"output{i}") for i in range(len(mlir_values))]
         )
 
         self._subgraphs = {}
@@ -1612,27 +1744,37 @@ class Graph:
         return tree.unflatten(self._output_structure, types)
 
     def _load_mlir(self, path: Path) -> None:
+        with open(path) as f, _location():
+            module = _parse_module_via_cmlir(f.read(), default_mlir_context())
+        # The mo.graph op is the first operation in the module body block.
+        op = module.body[0]
+        assert isinstance(op, _mo.GraphOp)
+        paths = _recorded_kernel_paths(op)
+        self._attach(module, op, KernelLibrary(paths), paths)
+
+    def _attach(
+        self,
+        module: builtin.ModuleOp,
+        op: _mo.GraphOp,
+        kernel_library: KernelLibrary,
+        source_extension_paths: Sequence[Path],
+    ) -> None:
+        """Makes this graph a view of ``op``, an ``mo.graph`` in ``module``.
+
+        A loaded, copied or looked-up graph wraps ops that were built
+        elsewhere. It sets what reading and compiling a graph use, not the
+        state that adding ops needs (weights, chains, params), so the result
+        is for inspection and compilation only.
+        """
         self._context_state = []
         self._data_dependent_dims = 0
-        with open(path) as f:
-            context = default_mlir_context()
-            with _location():
-                self._module = _parse_module_via_cmlir(f.read(), context)
-                # Set the mo.graph op, which is the first operation in the
-                # module body block.
-                self._mlir_op = mlir.Operation._CAPICreate(
-                    self._module.body[0]._CAPIPtr
-                )
-
-        # Initialize the Kernel Library
-        kernels_paths = []
-        if _KERNEL_LIBRARY_PATHS_ATTR_NAME in self._mlir_op.attributes:
-            paths_attr = self._mlir_op.attributes[
-                _KERNEL_LIBRARY_PATHS_ATTR_NAME
-            ]
-            if isinstance(paths_attr, mlir.ArrayAttr):
-                kernels_paths = [Path(str(x)) for x in paths_attr]
-        self._kernel_library = KernelLibrary(kernels_paths)
+        self._module = module
+        self._mlir_op = mlir.Operation._CAPICreate(op._CAPIPtr)
+        self._graph_body = self._mlir_op.regions[0].blocks[0]
+        self._current_block = self._graph_body
+        self._outer_blocks = []
+        self._kernel_library = kernel_library
+        self._source_extension_paths = list(source_extension_paths)
 
     def copy(self) -> Graph:
         """Creates a deep copy of this graph.
@@ -1660,16 +1802,14 @@ class Graph:
             )
         module = self._module.clone()
         assert isinstance(module, builtin.ModuleOp)
+        op = module.body[0]
+        assert isinstance(op, _mo.GraphOp)
         copied = Graph.__new__(Graph)
         copied.name = self.name
         copied.strict_device_placement = self.strict_device_placement
-        copied._context_state = []
-        copied._module = module
-        # Mirrors _load_mlir: the mo.graph op is the first operation in the
-        # module body block.
-        copied._mlir_op = mlir.Operation._CAPICreate(module.body[0]._CAPIPtr)
-        copied._kernel_library = self._kernel_library
-        copied._data_dependent_dims = 0
+        copied._attach(
+            module, op, self._kernel_library, self._source_extension_paths
+        )
         return copied
 
     def _allocate_data_dependent_ordinal(self) -> int:
@@ -1812,10 +1952,25 @@ class GraphBlock:
     ``mo.graph`` op (inside a throwaway ``builtin.module``) that hosts its
     block until it's moved into its real owning op. The scratch op is
     deallocated when the :class:`GraphBlock` Python wrapper is.
+
+    Args:
+        arg_types: The types of the block's arguments.
+        hoist_weights: Whether a weight first used in the block is added
+            outside it, in the nearest enclosing block that does not set
+            this. Set it for a block whose ops run the same on every
+            execution, such as a loop body, so that the weight is not
+            loaded again each time. Leave it unset for a block whose ops
+            differ per device.
     """
 
-    def __init__(self, arg_types: Sequence[Type[Any]] = ()) -> None:
+    def __init__(
+        self,
+        arg_types: Sequence[Type[Any]] = (),
+        *,
+        hoist_weights: bool = False,
+    ) -> None:
         self._graph = Graph.current
+        self._hoist_weights = hoist_weights
         # `mlir.Block.create_at_start` wants upstream `mlir.Type`, but
         # `Type.to_mlir()` returns `_core.Type`. Bridge across the CAPI.
         mlir_arg_types = [
@@ -1881,7 +2036,9 @@ class GraphBlock:
         return [operand.type for operand in terminator.operands]
 
     def __enter__(self) -> GraphBlock:
-        self._block_ctx = self._graph._block(self._mlir_block)
+        self._block_ctx = self._graph._block(
+            self._mlir_block, hoist_weights=self._hoist_weights
+        )
         self._block_ctx.__enter__()
         return self
 

@@ -83,7 +83,7 @@ def _host_im2col_general[
             for wo in range(W_out):
                 var m = (n * H_out + ho) * W_out + wo
                 for k in range(K_padded):
-                    im2col_host_ptr[m * K_padded + k] = 0
+                    im2col_host_ptr.unsafe_offset(m * K_padded + k)[] = 0
                 for r in range(R):
                     var hi = ho * stride_h + r - pad_h
                     for s in range(S):
@@ -92,9 +92,9 @@ def _host_im2col_general[
                             for c in range(C_in):
                                 var k = (r * S + s) * C_in + c
                                 var in_idx = ((n * H + hi) * W + wi) * C_in + c
-                                im2col_host_ptr[
+                                im2col_host_ptr.unsafe_offset(
                                     m * K_padded + k
-                                ] = input_host_ptr[in_idx]
+                                )[] = input_host_ptr.unsafe_offset(in_idx)[]
 
 
 def test_conv[
@@ -204,9 +204,7 @@ def test_conv[
             mismatches += 1
     if mismatches > 0:
         print(t"  FAIL: {mismatches} / {M_total * C_out} differ")
-        raise Error(
-            String(a_type) + " amd_4wave_conv != structured_4wave_matmul"
-        )
+        raise Error(t"{a_type} amd_4wave_conv != structured_4wave_matmul")
     print("  PASS:", M_total * C_out, "elements byte-identical")
 
 
@@ -289,6 +287,22 @@ def main() raises:
             pad_h=1,
             pad_w=1,
             label="3x3-Cin64-perlane",
+        ](ctx)
+
+        # Exercise the C96/F96 3x3 arithmetic shape for every test dtype.
+        test_conv[
+            IN_DTYPE,
+            OUT_DTYPE,
+            N_batch=1,
+            H=16,
+            W=16,
+            C_in=96,
+            C_out=96,
+            R=3,
+            S=3,
+            pad_h=1,
+            pad_w=1,
+            label="3x3-Cin96-Cout96",
         ](ctx)
 
         # ----- 3×3 dilation=2 pad=2 (dilation > 1) -----

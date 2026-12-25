@@ -48,7 +48,7 @@ struct Node[
         T: The type of element stored in the node.
     """
 
-    comptime _PointerType = Optional[Pointer[Self, MutUntrackedOrigin]]
+    comptime _PointerType = Optional[Pointer[Self, MutUnsafeUntrackedOrigin]]
 
     var value: Self.T
     """The value stored in this node."""
@@ -60,13 +60,13 @@ struct Node[
     @doc_hidden
     def prev(
         ref self,
-    ) -> ref[self._prev] Optional[Pointer[Self, MutUntrackedOrigin]]:
+    ) -> ref[self._prev] Optional[Pointer[Self, MutUnsafeUntrackedOrigin]]:
         return self._prev
 
     @doc_hidden
     def next(
         ref self,
-    ) -> ref[self._next] Optional[Pointer[Self, MutUntrackedOrigin]]:
+    ) -> ref[self._next] Optional[Pointer[Self, MutUnsafeUntrackedOrigin]]:
         return self._next
 
     def __init__(
@@ -75,7 +75,7 @@ struct Node[
         prev: Optional[Self._PointerType],
         next: Optional[Self._PointerType],
     ):
-        """Initialize a new Node with the given value and optional prev/next
+        """Initializes a new Node with the given value and optional prev/next
         pointers.
 
         Args:
@@ -94,7 +94,7 @@ struct Node[
     def write_to(
         self, mut writer: Some[Writer]
     ) where conforms_to(Self.T, Writable):
-        """Write this node's value to the given writer.
+        """Writes this node's value to the given writer.
 
         Args:
             writer: The writer to write the value to.
@@ -107,10 +107,10 @@ def _make_node[
 ](
     out node: Node[T],
     var value: T,
-    prev: Optional[Pointer[Node[T], MutUntrackedOrigin]],
-    next: Optional[Pointer[Node[T], MutUntrackedOrigin]],
+    prev: Optional[Pointer[Node[T], MutUnsafeUntrackedOrigin]],
+    next: Optional[Pointer[Node[T], MutUnsafeUntrackedOrigin]],
 ):
-    """Initialize a new Node with the given value and optional prev/next
+    """Initializes a new Node with the given value and optional prev/next
     pointers.
 
     Args:
@@ -130,7 +130,9 @@ struct _LinkedListIter[
     forward: Bool = True,
 ](ImplicitlyCopyable, Iterable, Iterator):
     var src: Pointer[LinkedList[Self.ElementType], Self.origin]
-    var curr: Optional[Pointer[Node[Self.ElementType], MutUntrackedOrigin]]
+    var curr: Optional[
+        Pointer[Node[Self.ElementType], MutUnsafeUntrackedOrigin]
+    ]
 
     comptime IteratorType[
         iterable_mut: Bool, //, iterable_origin: Origin[mut=iterable_mut]
@@ -152,7 +154,7 @@ struct _LinkedListIter[
     def __next__(
         mut self,
     ) raises StopIteration -> ref[Self.origin] Self.Element:
-        __guard case .Some(var curr) = self.curr else:
+        guard case .some(var curr) = self.curr else:
             raise StopIteration()
         comptime if Self.forward:
             self.curr = curr[].next()
@@ -241,7 +243,7 @@ struct LinkedList[ElementType: Movable](
     """
 
     comptime _NodePointer = Optional[
-        Pointer[Node[Self.ElementType], MutUntrackedOrigin]
+        Pointer[Node[Self.ElementType], MutUnsafeUntrackedOrigin]
     ]
 
     comptime IteratorType[
@@ -271,7 +273,7 @@ struct LinkedList[ElementType: Movable](
     """The number of elements in the list."""
 
     def __init__(out self) ensures len(self) == 0:
-        """Initialize an empty linked list.
+        """Initializes an empty linked list.
 
         Notes:
             Time Complexity: O(1).
@@ -286,7 +288,7 @@ struct LinkedList[ElementType: Movable](
         __list_literal__: NoneType = None,
     )
         ensures len(self) == old(len(elements)):
-        """Initialize a linked list with the given elements.
+        """Initializes a linked list with the given elements.
 
         Args:
             elements: Variable number of elements to initialize the list with.
@@ -306,7 +308,7 @@ struct LinkedList[ElementType: Movable](
     def __init__(out self, *, copy: Self)
         where conforms_to(Self.ElementType, Copyable)
         ensures len(self) == len(copy):
-        """Initialize this list as a copy of another list.
+        """Initializes this list as a copy of another list.
 
         Args:
             copy: The list to copy from.
@@ -316,7 +318,7 @@ struct LinkedList[ElementType: Movable](
         """
         self = Self()
         var curr = copy._head
-        while case .Some(nn) = curr:
+        while case .some(nn) = curr:
             self.append(nn[].value.copy())
             curr = nn[].next()
 
@@ -338,7 +340,7 @@ struct LinkedList[ElementType: Movable](
             Time Complexity: O(n) in len(self).
         """
         var curr = self._head
-        while case .Some(nn) = curr:
+        while case .some(nn) = curr:
             var next = nn[].next()
             destroy_func(nn.unsafe_take_pointee()._into_value())
             dealloc(
@@ -351,7 +353,7 @@ struct LinkedList[ElementType: Movable](
     def __deinit__(
         deinit self,
     ) where conforms_to(Self.ElementType, Deinitable):
-        """Clean up the list by freeing all nodes.
+        """Cleans up the list by freeing all nodes.
 
         Notes:
             Time Complexity: O(n) in len(self).
@@ -361,7 +363,7 @@ struct LinkedList[ElementType: Movable](
     def deinit_with(
         deinit self, deinit_func: Some[def(var Self.ElementType)], /
     ):
-        """Consume the list, deinitializing each element with a closure.
+        """Consumes the list, deinitializing each element with a closure.
 
         Use this to tear down a `LinkedList` whose elements are not
         `Deinitable`.
@@ -375,13 +377,13 @@ struct LinkedList[ElementType: Movable](
         self._delete_list_elements(deinit_func)
 
     @__unsafe_nested_origins_read_only
-    def append(mut self, var value: Self.ElementType)
+    def append(mut self, var value: Self.ElementType, /)
         ensures (
             len(self) == old(len(self)) + 1
             and _elements_kept(self, old(len(self)))
             and _element_is(self, old(len(self)), value)
         ):
-        """Add an element to the end of the list.
+        """Adds an element to the end of the list.
 
         Args:
             value: The value to append.
@@ -389,14 +391,14 @@ struct LinkedList[ElementType: Movable](
         Notes:
             Time Complexity: O(1).
         """
-        var addr: Pointer[Node[Self.ElementType], MutUntrackedOrigin] = alloc(
-            Layout[Node[Self.ElementType]].single()
-        ).unsafe_leak()
+        var addr: Pointer[
+            Node[Self.ElementType], MutUnsafeUntrackedOrigin
+        ] = alloc(Layout[Node[Self.ElementType]].single()).unsafe_leak()
         var value_ptr = Pointer(to=addr[].value)
         value_ptr.unsafe_write(value^)
         addr[].prev() = self._tail
         addr[].next() = Self._NodePointer()
-        if case .Some(tail) = self._tail:
+        if case .some(tail) = self._tail:
             tail[].next() = addr
         else:
             self._head = addr
@@ -404,9 +406,9 @@ struct LinkedList[ElementType: Movable](
         self._size += 1
 
     @__unsafe_nested_origins_read_only
-    def prepend(mut self, var value: Self.ElementType)
+    def prepend(mut self, var value: Self.ElementType, /)
         ensures len(self) == old(len(self)) + 1:
-        """Add an element to the beginning of the list.
+        """Adds an element to the beginning of the list.
 
         Args:
             value: The value to prepend.
@@ -415,9 +417,9 @@ struct LinkedList[ElementType: Movable](
             Time Complexity: O(1).
         """
         var node = _make_node[Self.ElementType](value^, None, self._head)
-        var addr: Pointer[Node[Self.ElementType], MutUntrackedOrigin] = alloc(
-            Layout[Node[Self.ElementType]].single()
-        ).unsafe_leak()
+        var addr: Pointer[
+            Node[Self.ElementType], MutUnsafeUntrackedOrigin
+        ] = alloc(Layout[Node[Self.ElementType]].single()).unsafe_leak()
         addr.unsafe_write(node^)
         if self:
             self._head.value()[].prev() = addr
@@ -427,14 +429,14 @@ struct LinkedList[ElementType: Movable](
         self._size += 1
 
     def reverse(mut self) ensures len(self) == old(len(self)):
-        """Reverse the order of elements in the list.
+        """Reverses the order of elements in the list.
 
         Notes:
             Time Complexity: O(n) in len(self).
         """
         var prev = Self._NodePointer()
         var curr = self._head
-        while case .Some(nn) = curr:
+        while case .some(nn) = curr:
             var next = nn[].next()
             nn[].next() = prev
             nn[].prev() = next
@@ -456,7 +458,7 @@ struct LinkedList[ElementType: Movable](
         Raises:
             If the operation fails.
         """
-        __guard case .Some(var nn) = self._tail else:
+        guard case .some(var nn) = self._tail else:
             raise "Pop on empty list."
         var node = nn.unsafe_take_pointee()
         self._tail = node.prev()
@@ -473,10 +475,10 @@ struct LinkedList[ElementType: Movable](
     @inline(.always)
     def pop[
         I: Indexer & Deinitable, //
-    ](mut self, var i: I) raises -> Self.ElementType
+    ](mut self, var i: I, /) raises -> Self.ElementType
         requires _index_in_bounds(index(i), len(self))
         ensures len(self) == old(len(self)) - 1:
-        """Remove the ith element of the list, counting from the tail if
+        """Removes the ith element of the list, counting from the tail if
         given a negative index.
 
         Parameters:
@@ -497,14 +499,14 @@ struct LinkedList[ElementType: Movable](
         var idx = index(i)
         var current = self._get_node_ptr(idx)
 
-        __guard case .Some(nn) = current else:
+        guard case .some(nn) = current else:
             raise Error("Invalid index for pop: ", idx)
         var node = nn.unsafe_take_pointee()
-        if case .Some(prev_node) = node.prev():
+        if case .some(var prev_node) = node.prev():
             prev_node[].next() = node.next()
         else:
             self._head = node.next()
-        if case .Some(next_node) = node.next():
+        if case .some(var next_node) = node.next():
             next_node[].prev() = node.prev()
         else:
             self._tail = node.prev()
@@ -516,10 +518,10 @@ struct LinkedList[ElementType: Movable](
         return node^._into_value()
 
     def maybe_pop(mut self) -> Optional[Self.ElementType]
-        ensures len(self) == (
-            old(len(self)) - 1 if old(len(self)) > 0 else 0
-        ) and _elements_kept(self, len(self)) and result.__bool__() == (
-            old(len(self)) > 0
+        ensures (
+            len(self) == (old(len(self)) - 1 if old(len(self)) > 0 else 0)
+            and _elements_kept(self, len(self))
+            and result.__bool__() == (old(len(self)) > 0)
         ):
         """Removes the tail of the list and returns it, if it exists.
 
@@ -529,7 +531,7 @@ struct LinkedList[ElementType: Movable](
         Notes:
             Time Complexity: O(1).
         """
-        __guard case .Some(var nn) = self._tail else:
+        guard case .some(var nn) = self._tail else:
             return Optional[Self.ElementType]()
         var node = nn.unsafe_take_pointee()
         self._tail = node.prev()
@@ -546,10 +548,10 @@ struct LinkedList[ElementType: Movable](
     @inline(.always)
     def maybe_pop[
         I: Indexer & Deinitable, //
-    ](mut self, var i: I) -> Optional[Self.ElementType]
+    ](mut self, var i: I, /) -> Optional[Self.ElementType]
         requires _index_in_bounds(index(i), len(self))
         ensures len(self) == old(len(self)) - 1 and result.__bool__():
-        """Remove the ith element of the list, counting from the tail if
+        """Removes the ith element of the list, counting from the tail if
         given a negative index.
 
         Parameters:
@@ -566,14 +568,14 @@ struct LinkedList[ElementType: Movable](
         """
         var current = self._get_node_ptr(index(i))
 
-        __guard case .Some(nn) = current else:
+        guard case .some(nn) = current else:
             return Optional[Self.ElementType]()
         var node = nn.unsafe_take_pointee()
-        if case .Some(prev_node) = node.prev():
+        if case .some(var prev_node) = node.prev():
             prev_node[].next() = node.next()
         else:
             self._head = node.next()
-        if case .Some(next_node) = node.next():
+        if case .some(var next_node) = node.next():
             next_node[].prev() = node.prev()
         else:
             self._tail = node.prev()
@@ -593,7 +595,7 @@ struct LinkedList[ElementType: Movable](
             Time Complexity: O(n) in len(self).
         """
         var current = self._head
-        while case .Some(var nn) = current:
+        while case .some(var nn) = current:
             current = nn[].next()
             nn.unsafe_deinit_pointee()
             dealloc(
@@ -608,18 +610,18 @@ struct LinkedList[ElementType: Movable](
 
     @__unsafe_nested_origins_read_only
     @inline(.always)
-    def insert[I: Indexer](mut self, idx: I, var elem: Self.ElementType)
+    def insert[I: Indexer](mut self, idx: I, var value: Self.ElementType, /)
         requires _position_in_bounds(index(idx), len(self))
         ensures len(self) == old(len(self)) + 1:
-        """Insert an element `elem` into the list at index `idx`.
+        """Inserts a value to the list at the given index.
 
         Parameters:
             I: The type of index to use.
 
         Args:
-            idx: The index to insert `elem` at. Must be in the range
+            idx: The index for the value. Must be in the range
                 `[0, len(self)]`.
-            elem: The item to insert into the list.
+            value: The value to insert.
 
         Notes:
             Time Complexity: O(n) in len(self).
@@ -631,15 +633,15 @@ struct LinkedList[ElementType: Movable](
 
         if i == 0:
             var node: Pointer[
-                Node[Self.ElementType], MutUntrackedOrigin
+                Node[Self.ElementType], MutUnsafeUntrackedOrigin
             ] = alloc(Layout[Node[Self.ElementType]].single()).unsafe_leak()
             node.unsafe_write(
                 _make_node[Self.ElementType](
-                    elem^, Self._NodePointer(), Self._NodePointer()
+                    value^, Self._NodePointer(), Self._NodePointer()
                 )
             )
 
-            if case .Some(head) = self._head:
+            if case .some(head) = self._head:
                 node[].next() = self._head
                 head[].prev() = node
 
@@ -657,14 +659,14 @@ struct LinkedList[ElementType: Movable](
         var current = self._get_node_ptr(i)
         var curr_nn = current.value()
         var next = curr_nn[].next()
-        var node: Pointer[Node[Self.ElementType], MutUntrackedOrigin] = alloc(
-            Layout[Node[Self.ElementType]].single()
-        ).unsafe_leak()
+        var node: Pointer[
+            Node[Self.ElementType], MutUnsafeUntrackedOrigin
+        ] = alloc(Layout[Node[Self.ElementType]].single()).unsafe_leak()
         var data = Pointer(to=node[].value)
-        data.unsafe_write(elem^)
+        data.unsafe_write(value^)
         node[].next() = next
         node[].prev() = current
-        if case .Some(next) = next:
+        if case .some(next) = next:
             next[].prev() = node
         curr_nn[].next() = node
         if node[].next() == Self._NodePointer():
@@ -683,9 +685,9 @@ struct LinkedList[ElementType: Movable](
         Notes:
             Time Complexity: O(1).
         """
-        if case .Some(tail) = self._tail:
+        if case .some(tail) = self._tail:
             tail[].next() = other._head
-            if case .Some(head) = other._head:
+            if case .some(head) = other._head:
                 head[].prev() = self._tail
             if other._tail:
                 self._tail = other._tail
@@ -697,23 +699,23 @@ struct LinkedList[ElementType: Movable](
             self._size = other._size
 
     def count(
-        self, imm elem: Self.ElementType
+        self, value: Self.ElementType, /
     ) -> Int where conforms_to(Self.ElementType, Equatable):
-        """Count the occurrences of `elem` in the list.
+        """Counts the occurrences of `value` in the list.
 
         Args:
-            elem: The element to search for.
+            value: The element to search for.
 
         Returns:
-            The number of occurrences of `elem` in the list.
+            The number of occurrences of `value` in the list.
 
         Notes:
             Time Complexity: O(n) in len(self) compares.
         """
         var current = self._head
         var count = 0
-        while case .Some(nn) = current:
-            if nn[].value == elem:
+        while case .some(nn) = current:
+            if nn[].value == value:
                 count += 1
 
             current = nn[].next()
@@ -721,8 +723,7 @@ struct LinkedList[ElementType: Movable](
         return count
 
     def index(
-        self,
-        value: Self.ElementType,
+        self, value: Self.ElementType, /
     ) raises -> Int where conforms_to(Self.ElementType, Equatable):
         """Returns the index of the first occurrence of a value in the list.
 
@@ -743,7 +744,7 @@ struct LinkedList[ElementType: Movable](
         """
         var current = self._head
         var i = 0
-        while case .Some(nn) = current:
+        while case .some(nn) = current:
             if nn[].value == value:
                 return i
             current = nn[].next()
@@ -766,7 +767,7 @@ struct LinkedList[ElementType: Movable](
             Time Complexity: O(n) in len(self) compares.
         """
         var current = self._head
-        while case .Some(nn) = current:
+        while case .some(nn) = current:
             if nn[].value == value:
                 return True
             current = nn[].next()
@@ -794,7 +795,7 @@ struct LinkedList[ElementType: Movable](
         var self_curr = self._head
         var other_curr = other._head
 
-        while case .Some(self_nn) = self_curr:
+        while case .some(self_nn) = self_curr:
             if self_nn[].value != other_curr.value()[].value:
                 return False
 
@@ -806,17 +807,16 @@ struct LinkedList[ElementType: Movable](
     def __hash__(
         self, mut hasher: Some[Hasher]
     ) where conforms_to(Self.ElementType, Hashable):
-        """Hash the elements of this list.
+        """Hashes the elements of this list.
 
         Args:
             hasher: The hasher instance.
         """
         var curr = self._head
-        while case .Some(nn) = curr:
+        while case .some(nn) = curr:
             nn[].value.__hash__(hasher)
             curr = nn[].next()
 
-    @__unsafe_nested_origins_read_only
     @inline(.always)
     def get_nth[
         I: Indexer
@@ -824,7 +824,7 @@ struct LinkedList[ElementType: Movable](
         origin_of(self)._get_owned_interior["element"]
     ] Self.ElementType
         requires _index_in_bounds(index(idx), len(self)):
-        """Get the element at the specified index.
+        """Gets the element at the specified index.
 
         Parameters:
             I: The type of index to use.
@@ -844,7 +844,7 @@ struct LinkedList[ElementType: Movable](
 
     @inline(.always)
     def _get_node_ptr[I: Indexer, //](ref self, idx: I) -> Self._NodePointer:
-        """Get an optional pointer to the node at the specified index.
+        """Gets an optional pointer to the node at the specified index.
 
         Parameters:
             I: The type of index to use.
@@ -877,7 +877,7 @@ struct LinkedList[ElementType: Movable](
             return curr
 
     def __len__(self) -> Int:
-        """Get the number of elements in the list.
+        """Gets the number of elements in the list.
 
         Returns:
             The number of elements in the list.
@@ -903,7 +903,7 @@ struct LinkedList[ElementType: Movable](
         return Self.IteratorOwnedType(self^)
 
     def __iter__(ref self) -> Self.IteratorType[origin_of(self)]:
-        """Iterate over elements of the list, returning immutable references.
+        """Iterates over elements of the list, returning immutable references.
 
         Returns:
             An iterator of immutable references to the list elements.
@@ -927,7 +927,7 @@ struct LinkedList[ElementType: Movable](
         origin_of(self),
         forward=False,
     ] where conforms_to(Self.ElementType, Copyable):
-        """Iterate backwards over the list, returning immutable references.
+        """Iterates backwards over the list, returning immutable references.
 
         Returns:
             A reversed iterator of immutable references to the list elements.
@@ -940,7 +940,7 @@ struct LinkedList[ElementType: Movable](
         return {Pointer(to=self)}
 
     def __bool__(self) -> Bool:
-        """Check if the list is non-empty.
+        """Checks if the list is non-empty.
 
         Returns:
             True if the list has elements, False otherwise.
@@ -966,7 +966,7 @@ struct LinkedList[ElementType: Movable](
     def write_to(
         self, mut writer: Some[Writer]
     ) where conforms_to(Self.ElementType, Writable):
-        """Write the list to the given writer.
+        """Writes the list to the given writer.
 
         Args:
             writer: The writer to write the list to.
@@ -976,7 +976,7 @@ struct LinkedList[ElementType: Movable](
     def write_repr_to(
         self, mut writer: Some[Writer]
     ) where conforms_to(Self.ElementType, Writable):
-        """Write the repr representation of this LinkedList to a Writer.
+        """Writes the repr representation of this LinkedList to a Writer.
 
         Args:
             writer: The writer to write to.

@@ -1,13 +1,15 @@
 [
   "batch_context",
   "block_diffusion_inputs",
+  "collective_regions",
   "conv_states",
+  "debug_outputs",
   "decoder_inputs",
   "decoder_outputs",
   "decoder_scratch",
   "ep_payload",
-  "eplb_profile",
   "hidden_states",
+  "hisparse",
   "item_positions",
   "logits",
   "mrope_positions",
@@ -15,6 +17,8 @@
   "sparse_indices",
   "spec_decode",
   "spec_decode_outputs",
+  "stage_boundary",
+  "static_buffers",
   "token_bitmask",
   "tp_signals",
   "vision_embeddings",
@@ -23,5 +27,6 @@
   "vision_row_index",
   "vision_rows",
   "vision_segments",
-  "vision_self_index"
+  "vision_self_index",
+  "watermark"
 ]

@@ -11,6 +11,7 @@
 # limitations under the License.
 # ===----------------------------------------------------------------------=== #
 
+from std.memory import alloc, OpaquePointer
 from std.sys.info import size_of
 from std.testing import TestSuite, assert_equal, assert_true
 
@@ -84,7 +85,7 @@ def test_perf_struct_layout() raises:
 def test_algo_count_out_param() raises:
     # cuDNN writes a C int through returned_algo_count. The word right after
     # it must survive the call.
-    comptime guard = Int32(0x5A5A5A5A)
+    comptime guard_value = Int32(0x5A5A5A5A)
     with DeviceContext() as ctx:
         _ = ctx
         var meta = CuDNNConvMeta()
@@ -142,7 +143,7 @@ def test_algo_count_out_param() raises:
         var counts_alloc = alloc[Int32]({length = 2}).into_managed()
         var counts = counts_alloc.unsafe_ptr()
         counts[] = 0
-        counts.unsafe_offset(1)[] = guard
+        counts.unsafe_offset(1)[] = guard_value
 
         check_cudnn_error(
             cudnnGetConvolutionForwardAlgorithm_v7(
@@ -157,7 +158,7 @@ def test_algo_count_out_param() raises:
             )
         )
 
-        assert_equal(counts.unsafe_offset(1)[], guard)
+        assert_equal(counts.unsafe_offset(1)[], guard_value)
         var returned = Int(counts[])
         assert_true(returned >= 1 and returned <= max_algos)
         for i in range(returned):
@@ -268,7 +269,7 @@ def test_backend_convolution_attributes() raises:
                     attr,
                     Type.CUDNN_TYPE_INT64,
                     2,
-                    ones.unsafe_ptr().unsafe_bitcast[NoneType](),
+                    ones.ptr().unsafe_bitcast[NoneType](),
                 )
             )
         for attr in [
@@ -281,7 +282,7 @@ def test_backend_convolution_attributes() raises:
                     attr,
                     Type.CUDNN_TYPE_INT64,
                     2,
-                    zeros.unsafe_ptr().unsafe_bitcast[NoneType](),
+                    zeros.ptr().unsafe_bitcast[NoneType](),
                 )
             )
         check_cudnn_error(cudnnBackendFinalize(desc))

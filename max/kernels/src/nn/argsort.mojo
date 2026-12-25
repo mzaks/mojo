@@ -27,12 +27,7 @@ from max.gpu import (
 from max.gpu.sync import barrier
 from max.gpu.host import DeviceContext
 from max.gpu.host.info import is_cpu
-from max.gpu.primitives.grid_controls import (
-    PDL,
-    PDLLevel,
-    pdl_launch_attributes,
-)
-from std.memory import unsafe_stack_allocation
+from max.gpu.primitives.grid_controls import PDL, PDLLevel, pdl_launch_config
 from layout import (
     DefaultEngine,
     TensorLayout,
@@ -53,7 +48,7 @@ def _argsort_cpu[
     InputEngine: TensorEngine = DefaultEngine[element_width=1],
 ](
     indices: TileTensor[
-        mut=True, address_space=.GENERIC, Engine=IndicesEngine, ...
+        mut=True, address_space=.generic, Engine=IndicesEngine, ...
     ],
     input: TileTensor[mut=False, Engine=InputEngine, ...],
 ) raises:
@@ -108,13 +103,13 @@ def _sentinel_val[dtype: DType, ascending: Bool]() -> Scalar[dtype]:
         ascending: Sort direction.
 
     Returns:
-        MAX_FINITE for ascending sort, MIN_FINITE for descending sort.
+        max_finite for ascending sort, min_finite for descending sort.
     """
 
     comptime if ascending:
-        return Scalar[dtype].MAX_FINITE
+        return Scalar[dtype].max_finite
     else:
-        return Scalar[dtype].MIN_FINITE
+        return Scalar[dtype].min_finite
 
 
 @__llvm_metadata(MAX_THREADS_PER_BLOCK_METADATA=StaticTuple[Int32, 1](256))
@@ -153,16 +148,16 @@ def _bitonic_local_sort_kernel[
     comptime BLOCK_SIZE = 256
     var tid = thread_idx.x
     var gid: Int = block_idx.x * BLOCK_SIZE + tid
-    var shared_vals = unsafe_stack_allocation[
-        BLOCK_SIZE,
-        Scalar[input_dtype],
-        address_space=.SHARED,
-    ]()
-    var shared_idxs = unsafe_stack_allocation[
-        BLOCK_SIZE,
-        Scalar[indices_dtype],
-        address_space=.SHARED,
-    ]()
+    @__address_space(.shared)
+    var shared_vals_storage = Array[Scalar[input_dtype], BLOCK_SIZE](
+        uninitialized=True
+    )
+    var shared_vals = shared_vals_storage.unsafe_ptr()
+    @__address_space(.shared)
+    var shared_idxs_storage = Array[Scalar[indices_dtype], BLOCK_SIZE](
+        uninitialized=True
+    )
+    var shared_idxs = shared_idxs_storage.unsafe_ptr()
 
     with PDL():
         if gid < _n_arg:
@@ -249,16 +244,16 @@ def _bitonic_merge_local_kernel[
     comptime BLOCK_SIZE = 256
     var tid = thread_idx.x
     var gid: Int = block_idx.x * BLOCK_SIZE + tid
-    var shared_vals = unsafe_stack_allocation[
-        BLOCK_SIZE,
-        Scalar[input_dtype],
-        address_space=.SHARED,
-    ]()
-    var shared_idxs = unsafe_stack_allocation[
-        BLOCK_SIZE,
-        Scalar[indices_dtype],
-        address_space=.SHARED,
-    ]()
+    @__address_space(.shared)
+    var shared_vals_storage = Array[Scalar[input_dtype], BLOCK_SIZE](
+        uninitialized=True
+    )
+    var shared_vals = shared_vals_storage.unsafe_ptr()
+    @__address_space(.shared)
+    var shared_idxs_storage = Array[Scalar[indices_dtype], BLOCK_SIZE](
+        uninitialized=True
+    )
+    var shared_idxs = shared_idxs_storage.unsafe_ptr()
 
     with PDL():
         shared_vals.unsafe_store(tid, input_arg.load[width=1]((gid,)))
@@ -394,9 +389,11 @@ def _argsort_gpu_impl[
         indices,
         input,
         Int32(n),
-        block_dim=BLOCK_SIZE,
-        grid_dim=ceildiv(n, BLOCK_SIZE),
-        attributes=pdl_launch_attributes(PDLLevel.ON),
+        execution_config=pdl_launch_config(
+            grid_dim=ceildiv(n, BLOCK_SIZE),
+            block_dim=BLOCK_SIZE,
+            pdl_level=PDLLevel.ON,
+        ),
     )
 
     # Phase 2: Global merge stages (for stages beyond BLOCK_SIZE).
@@ -412,9 +409,11 @@ def _argsort_gpu_impl[
                 Int32(n),
                 Int32(j),
                 Int32(k),
-                block_dim=BLOCK_SIZE,
-                grid_dim=ceildiv(n, BLOCK_SIZE),
-                attributes=pdl_launch_attributes(PDLLevel.ON),
+                execution_config=pdl_launch_config(
+                    grid_dim=ceildiv(n, BLOCK_SIZE),
+                    block_dim=BLOCK_SIZE,
+                    pdl_level=PDLLevel.ON,
+                ),
             )
             j //= 2
 
@@ -433,9 +432,11 @@ def _argsort_gpu_impl[
             input,
             Int32(n),
             Int32(k),
-            block_dim=BLOCK_SIZE,
-            grid_dim=ceildiv(n, BLOCK_SIZE),
-            attributes=pdl_launch_attributes(PDLLevel.ON),
+            execution_config=pdl_launch_config(
+                grid_dim=ceildiv(n, BLOCK_SIZE),
+                block_dim=BLOCK_SIZE,
+                pdl_level=PDLLevel.ON,
+            ),
         )
         k *= 2
 
@@ -478,17 +479,18 @@ def _argsort_gpu[
         def fill_indices_iota_no_padding[
             width: Int, alignment: Int = 1
         ](offset: Coord) {var}:
+            comptime index_dtype = indices_flat.dtype
             var i = offset[0].value()
 
-            indices_flat.store[alignment=align_of[indices.dtype]()](
+            indices_flat.store[alignment=align_of[index_dtype]()](
                 (i,),
-                iota[indices.dtype, width](Scalar[indices.dtype](i)),
+                iota[index_dtype, width](Scalar[index_dtype](i)),
             )
             input_copy.store[alignment=simd_width_of[input_copy.dtype]()](
                 (i,),
-                input_flat.load[width=width, alignment=align_of[input.dtype]()](
-                    (i,)
-                ),
+                input_flat.load[
+                    width=width, alignment=align_of[input_flat.dtype]()
+                ]((i,)),
             )
 
         elementwise[
@@ -522,24 +524,25 @@ def _argsort_gpu[
 
     # Initialize indices with sequential values and copy input data to device
     def fill_indices_iota[width: Int, alignment: Int = 1](offset: Coord) {var}:
+        comptime index_dtype = padded_indices.dtype
         var i = Int(offset[0])
         if i < n:
-            padded_indices.store[alignment=align_of[padded_indices.dtype]()](
+            padded_indices.store[alignment=align_of[index_dtype]()](
                 (i,),
-                iota[padded_indices.dtype, width](Scalar[indices.dtype](i)),
+                iota[index_dtype, width](Scalar[index_dtype](i)),
             )
             padded_input.store[alignment=simd_width_of[padded_input.dtype]()](
                 (i,),
-                input_flat.load[width=width, alignment=align_of[input.dtype]()](
-                    (i,)
-                ),
+                input_flat.load[
+                    width=width, alignment=align_of[input_flat.dtype]()
+                ]((i,)),
             )
             return
 
         # otherwise we pad with a sentinel value and the max/min value for the type.
         comptime UNKNOWN_VALUE = -1
-        padded_indices.store[alignment=align_of[padded_indices.dtype]()](
-            (i,), SIMD[padded_indices.dtype, width](UNKNOWN_VALUE)
+        padded_indices.store[alignment=align_of[index_dtype]()](
+            (i,), SIMD[index_dtype, width](UNKNOWN_VALUE)
         )
         padded_input.store[alignment=align_of[padded_input.dtype]()](
             (i,),
@@ -602,7 +605,7 @@ def argsort[
     InputEngine: TensorEngine = DefaultEngine[element_width=1],
 ](
     output: TileTensor[
-        mut=True, address_space=.GENERIC, Engine=IndicesEngine, ...
+        mut=True, address_space=.generic, Engine=IndicesEngine, ...
     ],
     input: TileTensor[mut=False, Engine=InputEngine, ...],
     ctx: DeviceContext,
@@ -640,7 +643,7 @@ def argsort[
     InputEngine: TensorEngine = DefaultEngine[element_width=1],
 ](
     output: TileTensor[
-        mut=True, address_space=.GENERIC, Engine=IndicesEngine, ...
+        mut=True, address_space=.generic, Engine=IndicesEngine, ...
     ],
     input: TileTensor[mut=False, Engine=InputEngine, ...],
 ) raises:

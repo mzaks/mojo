@@ -23,6 +23,8 @@
 #include "MLRT/Driver/CAPI/DriverCAPI.h"
 
 #include "MLRT/Driver/DeviceContext/DeviceContext.h"
+#include "MLRT/lib/Driver/DeviceContext/DeviceContextInternal.h"
+#include "MLRT/lib/Driver/MemoryManager/MemoryManager.h"
 
 #include "CAPITestHelpers.h"
 
@@ -36,11 +38,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <optional>
+#include <regex>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include <dlfcn.h>
+#include <unistd.h>
 
 // The build defines this only under the HAL device context, and the test is
 // compiled with every undefined macro in an #if treated as an error, so the
@@ -96,6 +101,30 @@ std::optional<unsigned> vendorStreamFlags(const M_DriverDevice *device,
   return flags;
 }
 
+bool hasApi(const M_DriverDevice *device, const char *name) {
+  char api[32] = {};
+  return M_DriverDeviceApi(device, api, sizeof(api)) != 0 &&
+         std::strcmp(api, name) == 0;
+}
+
+/// CI's CUDA devices, and its HIP devices in a HAL build, always export.
+bool mustExportDmaBufs(const M_DriverDevice *device) {
+  return hasApi(device, "cuda") ||
+         (MODULAR_HAL_DEVICE_CONTEXT && hasApi(device, "hip"));
+}
+
+void expectDmaBufAndClose(int fd, uint64_t size) {
+  ASSERT_GE(fd, 0);
+  char link[64];
+  std::snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+  char target[256] = {};
+  ASSERT_GT(readlink(link, target, sizeof(target) - 1), 0);
+  EXPECT_NE(std::strstr(target, "dmabuf"), nullptr) << target;
+  // A dma-buf reports its size through lseek(SEEK_END).
+  EXPECT_EQ(lseek(fd, 0, SEEK_END), static_cast<off_t>(size));
+  EXPECT_EQ(close(fd), 0);
+}
+
 } // namespace
 
 //===----------------------------------------------------------------------===//
@@ -108,8 +137,8 @@ TEST(DriverCApi, VersionMatchesTheHeader) {
             (static_cast<uint32_t>(M_DRIVER_CAPI_VERSION_MAJOR) << 24) |
                 (static_cast<uint32_t>(M_DRIVER_CAPI_VERSION_MINOR) << 16) |
                 static_cast<uint32_t>(M_DRIVER_CAPI_VERSION_PATCH));
-  EXPECT_EQ(version >> 24, 1u);
-  EXPECT_EQ((version >> 16) & 0xffu, 7u);
+  EXPECT_EQ(version >> 24, 2u);
+  EXPECT_EQ((version >> 16) & 0xffu, 4u);
   EXPECT_EQ(version & 0xffffu, 0u);
 
   // The query returns no status, so it leaves the message of an earlier
@@ -165,12 +194,11 @@ TEST(DriverCApi, RejectsNullAndOutOfRangeArguments) {
             M_DRIVER_INVALID_ARGUMENT);
   EXPECT_EQ(M_DriverMemoryRegister(device.get(), nullptr, 0, nullptr),
             M_DRIVER_INVALID_ARGUMENT);
-  EXPECT_EQ(M_DriverCopyHostToDevice(nullptr, nullptr, nullptr, 0),
+  EXPECT_EQ(M_DriverCopyHostToBuffer(nullptr, {}, nullptr),
             M_DRIVER_INVALID_ARGUMENT);
   EXPECT_EQ(M_DriverMappingDestroySync(nullptr), M_DRIVER_INVALID_ARGUMENT);
-  EXPECT_EQ(
-      M_DriverDeviceAllocationRange(device.get(), nullptr, nullptr, nullptr),
-      M_DRIVER_INVALID_ARGUMENT);
+  EXPECT_EQ(M_DriverBufferBytesToAllocationEnd(nullptr, 0, nullptr),
+            M_DRIVER_INVALID_ARGUMENT);
   EXPECT_EQ(M_DriverStreamFromContextHandle(nullptr, nullptr),
             M_DRIVER_INVALID_ARGUMENT);
 
@@ -236,15 +264,9 @@ TEST(DriverCApi, CpuDeviceReportsIdentity) {
       M_DRIVER_INVALID_ARGUMENT);
 
   void *context_handle = nullptr;
-#if MODULAR_HAL_DEVICE_CONTEXT
-  // The HAL context has no stable address to hand out.
-  EXPECT_EQ(M_DriverDeviceContextHandle(device.get(), &context_handle),
-            M_DRIVER_NOT_SUPPORTED);
-#else
   EXPECT_EQ(M_DriverDeviceContextHandle(device.get(), &context_handle),
             M_DRIVER_OK);
   EXPECT_NE(context_handle, nullptr);
-#endif
 }
 
 TEST(DriverCApi, PciBusIdIsEitherReportedOrExplained) {
@@ -267,14 +289,40 @@ TEST(DriverCApi, PciBusIdIsEitherReportedOrExplained) {
   DeviceHandle accelerator;
   ASSERT_EQ(M_DriverAcceleratorDeviceCreate(0, accelerator.receive()),
             M_DRIVER_OK);
+  char api[32] = {};
+  ASSERT_GT(M_DriverDeviceApi(accelerator.get(), api, sizeof(api)), 1u);
+  const bool isCuda = std::strcmp(api, "cuda") == 0;
+  const bool isHip = std::strcmp(api, "hip") == 0;
+
   needed = M_DriverDevicePciBusId(accelerator.get(), busId, sizeof(busId));
-  if (needed == 0) {
-    // A backend without NVML cannot answer; that must come with a reason.
+  if (!isCuda && !isHip) {
+    EXPECT_EQ(needed, 0u) << api << " reported " << busId;
     EXPECT_FALSE(lastError().empty());
-    GTEST_SKIP() << "this backend cannot report a PCI bus id: " << lastError();
+    return;
   }
-  EXPECT_GT(needed, 1u);
+  const std::string reason = lastError();
+  if (!MODULAR_HAL_DEVICE_CONTEXT && isCuda && needed == 0 &&
+      (reason.find("NVML") != std::string::npos ||
+       reason.find("nvidia-ml") != std::string::npos))
+    GTEST_SKIP() << "the legacy CUDA build needs NVML: " << reason;
+  ASSERT_GT(needed, 1u) << api << ": " << reason;
   EXPECT_EQ(std::strlen(busId) + 1, needed);
+
+  // Callers compare the string exactly, so each vendor keeps its legacy form.
+  const std::regex spelling(isCuda ? "[0-9A-F]{8}:[0-9A-F]{2}:[0-9A-F]{2}\\.0"
+                                   : "[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\\.0");
+  EXPECT_TRUE(std::regex_match(busId, spelling)) << api << ": " << busId;
+
+  // The regex cannot catch a swapped bus and device number; sysfs can.
+  unsigned domain = 0, bus = 0, slot = 0;
+  ASSERT_EQ(std::sscanf(busId, "%x:%x:%x.0", &domain, &bus, &slot), 3) << busId;
+  if (access("/sys/bus/pci/devices", F_OK) == 0) {
+    char sysfsPath[64];
+    std::snprintf(sysfsPath, sizeof(sysfsPath),
+                  "/sys/bus/pci/devices/%04x:%02x:%02x.0", domain, bus, slot);
+    EXPECT_EQ(access(sysfsPath, F_OK), 0)
+        << busId << " is not a PCI device on this host";
+  }
 }
 
 TEST(DriverCApi, CpuDeviceHasNoUuid) {
@@ -304,16 +352,20 @@ TEST(DriverCApi, AcceleratorUuidIsStableAndDistinct) {
   DeviceHandle first;
   ASSERT_EQ(M_DriverAcceleratorDeviceCreate(0, first.receive()), M_DRIVER_OK)
       << lastError();
+  char api[32] = {};
+  ASSERT_GT(M_DriverDeviceApi(first.get(), api, sizeof(api)), 1u);
   std::array<uint8_t, 16> uuid{};
   const M_DriverStatus status = M_DriverDeviceUuid(first.get(), uuid.data());
   if (status == M_DRIVER_NOT_SUPPORTED) {
-    // A vendor driver that predates the query cannot answer, but it must
-    // still say why.
     const std::string reason = lastError();
     EXPECT_FALSE(reason.empty()) << "refusing the query must explain why";
+    // The CI vendor drivers have the query, so a HAL refusal is a plugin gap.
+    if (MODULAR_HAL_DEVICE_CONTEXT &&
+        (std::strcmp(api, "cuda") == 0 || std::strcmp(api, "hip") == 0))
+      FAIL() << api << ": " << reason;
     GTEST_SKIP() << "this backend cannot report a device UUID: " << reason;
   }
-  ASSERT_EQ(status, M_DRIVER_OK) << lastError();
+  ASSERT_EQ(status, M_DRIVER_OK) << api << ": " << lastError();
   EXPECT_NE(uuid, (std::array<uint8_t, 16>{}))
       << "a reported UUID is never all zero";
 
@@ -499,7 +551,7 @@ void expectRoundTrip(M_DriverDevice *device, M_DriverStream *queue = nullptr) {
     queue = created.get();
   }
 
-  ASSERT_EQ(M_DriverCopyHostToDevice(queue, address, hostBytes, kBytes),
+  ASSERT_EQ(M_DriverCopyHostToBuffer(queue, view(buffer, 0, kBytes), hostBytes),
             M_DRIVER_OK)
       << lastError();
   ASSERT_EQ(M_DriverStreamSynchronize(queue), M_DRIVER_OK) << lastError();
@@ -507,7 +559,7 @@ void expectRoundTrip(M_DriverDevice *device, M_DriverStream *queue = nullptr) {
   // Overwrite the host buffer so the return leg has to do the work.
   std::memset(hostBytes, 0, kBytes);
 
-  ASSERT_EQ(M_DriverCopyDeviceToHost(queue, hostBytes, address, kBytes),
+  ASSERT_EQ(M_DriverCopyBufferToHost(queue, hostBytes, view(buffer, 0, kBytes)),
             M_DRIVER_OK)
       << lastError();
   ASSERT_EQ(M_DriverStreamSynchronize(queue), M_DRIVER_OK) << lastError();
@@ -568,6 +620,118 @@ TEST(DriverCApi, AcceleratorPinnedHostAllocationIsHostMemory) {
   expectPinnedHostAllocation(device.get());
 }
 
+// TODO(DRIV-211): drop this name list with the legacy driver. It mirrors the
+// legacy branch and the CUDA and HIP plugins, which export `allocation_range`.
+// `CpuDeviceHasNoAllocationEnd` checks NOT_SUPPORTED without it.
+static bool answersAllocationEnd(const M_DriverDevice *device) {
+  char api[32] = {};
+  if (M_DriverDeviceApi(device, api, sizeof(api)) == 0)
+    return false;
+  return std::strcmp(api, "cuda") == 0 || std::strcmp(api, "hip") == 0;
+}
+
+static M_DriverStatus bytesToAllocationEnd(const M_DriverBuffer *buffer,
+                                           uint64_t offset, uint64_t &bytes) {
+  bytes = 0;
+  return M_DriverBufferBytesToAllocationEnd(buffer, offset, &bytes);
+}
+
+TEST(DriverCApi, AcceleratorBytesToAllocationEnd) {
+  if (M_DriverAcceleratorCount() == 0)
+    GTEST_SKIP() << "no accelerator on this host";
+  DeviceHandle device;
+  ASSERT_EQ(M_DriverAcceleratorDeviceCreate(0, device.receive()), M_DRIVER_OK)
+      << lastError();
+  constexpr uint64_t kBytes = 2 << 20;
+  BufferHandle buffer;
+  ASSERT_EQ(M_DriverBufferAllocate(device.get(), kBytes, /*pinned_host=*/false,
+                                   buffer.receive()),
+            M_DRIVER_OK)
+      << lastError();
+  uint64_t bytes = 0;
+  BufferHandle host;
+  ASSERT_EQ(M_DriverBufferAllocate(device.get(), 4096, /*pinned_host=*/true,
+                                   host.receive()),
+            M_DRIVER_OK)
+      << lastError();
+  EXPECT_EQ(bytesToAllocationEnd(host.get(), 0, bytes),
+            M_DRIVER_INVALID_ARGUMENT)
+      << lastError();
+
+  if (!answersAllocationEnd(device.get())) {
+    EXPECT_EQ(bytesToAllocationEnd(buffer.get(), 0, bytes),
+              M_DRIVER_NOT_SUPPORTED)
+        << lastError();
+    EXPECT_FALSE(lastError().empty());
+    return;
+  }
+
+  for (uint64_t offset : {uint64_t{0}, kBytes / 2, kBytes - 1}) {
+    ASSERT_EQ(bytesToAllocationEnd(buffer.get(), offset, bytes), M_DRIVER_OK)
+        << "offset " << offset << ": " << lastError();
+    EXPECT_GE(bytes, 1u) << "offset " << offset;
+#if MODULAR_HAL_DEVICE_CONTEXT
+    // Only the HAL gives each buffer its own allocation; legacy sub-allocates.
+    EXPECT_EQ(bytes, kBytes - offset) << "offset " << offset;
+#endif
+  }
+  EXPECT_EQ(bytesToAllocationEnd(buffer.get(), kBytes, bytes),
+            M_DRIVER_INVALID_ARGUMENT);
+}
+
+// The view's own handle ends long before its allocation, so an answer that
+// stopped at the view's end would be 4 KiB.
+TEST(DriverCApi, AcceleratorViewCountsToTheEndOfItsAllocation) {
+  if (M_DriverAcceleratorCount() == 0)
+    GTEST_SKIP() << "no accelerator on this host";
+  DeviceHandle device;
+  ASSERT_EQ(M_DriverAcceleratorDeviceCreate(0, device.receive()), M_DRIVER_OK)
+      << lastError();
+  if (!answersAllocationEnd(device.get()))
+    GTEST_SKIP() << "this accelerator reports no allocation ends";
+  constexpr uint64_t kBytes = 2 << 20;
+  constexpr uint64_t kOffset = 64 << 10;
+  BufferHandle buffer;
+  ASSERT_EQ(M_DriverBufferAllocate(device.get(), kBytes, /*pinned_host=*/false,
+                                   buffer.receive()),
+            M_DRIVER_OK)
+      << lastError();
+  void *address = nullptr;
+  ASSERT_EQ(M_DriverBufferPointer(buffer.get(), &address), M_DRIVER_OK);
+  BufferHandle view;
+  ASSERT_EQ(M_DriverBufferFromPointer(device.get(),
+                                      static_cast<char *>(address) + kOffset,
+                                      4096, /*is_host=*/false, view.receive()),
+            M_DRIVER_OK)
+      << lastError();
+
+  uint64_t fromParent = 0;
+  ASSERT_EQ(bytesToAllocationEnd(buffer.get(), kOffset, fromParent),
+            M_DRIVER_OK)
+      << lastError();
+  uint64_t fromView = 0;
+  ASSERT_EQ(bytesToAllocationEnd(view.get(), 0, fromView), M_DRIVER_OK)
+      << lastError();
+  EXPECT_EQ(fromView, fromParent);
+#if MODULAR_HAL_DEVICE_CONTEXT
+  EXPECT_EQ(fromView, kBytes - kOffset);
+#endif
+}
+
+TEST(DriverCApi, CpuDeviceHasNoAllocationEnd) {
+  DeviceHandle device;
+  ASSERT_TRUE(makeCpuDevice(device));
+  BufferHandle buffer;
+  ASSERT_EQ(M_DriverBufferAllocate(device.get(), 64, /*pinned_host=*/false,
+                                   buffer.receive()),
+            M_DRIVER_OK)
+      << lastError();
+  uint64_t bytes = 0;
+  EXPECT_EQ(bytesToAllocationEnd(buffer.get(), 0, bytes),
+            M_DRIVER_NOT_SUPPORTED);
+  EXPECT_FALSE(lastError().empty());
+}
+
 TEST(DriverCApi, BorrowedBufferWrapsCallerMemoryWithoutOwningIt) {
   DeviceHandle device;
   ASSERT_TRUE(makeCpuDevice(device));
@@ -576,9 +740,12 @@ TEST(DriverCApi, BorrowedBufferWrapsCallerMemoryWithoutOwningIt) {
   for (size_t i = 0; i < scratch.size(); ++i)
     scratch[i] = static_cast<uint8_t>(i);
 
+  // The CPU device's memory space is host memory, so caller memory wraps as
+  // device memory there, which a copy can then name through a view; against
+  // an accelerator it would have to be device memory already.
   BufferHandle borrowed;
   ASSERT_EQ(M_DriverBufferFromPointer(device.get(), scratch.data(),
-                                      scratch.size(), /*is_host=*/true,
+                                      scratch.size(), /*is_host=*/false,
                                       borrowed.receive()),
             M_DRIVER_OK)
       << lastError();
@@ -591,18 +758,121 @@ TEST(DriverCApi, BorrowedBufferWrapsCallerMemoryWithoutOwningIt) {
   // Host memory the caller owns is wrapped, not copied.
   EXPECT_EQ(address, scratch.data());
 
-  // A copy into the wrapped range lands in the caller's memory. The CPU
-  // device's memory space is host memory, so a pageable range needs no
-  // registration here; against an accelerator it would.
+  // A copy into the wrapped range lands in the caller's memory.
   StreamHandle stream;
   ASSERT_EQ(M_DriverStreamCreate(device.get(), stream.receive()), M_DRIVER_OK);
   std::vector<uint8_t> source(scratch.size(), 0xAB);
-  ASSERT_EQ(M_DriverCopyHostToDevice(stream.get(), scratch.data(),
-                                     source.data(), source.size()),
+  ASSERT_EQ(M_DriverCopyHostToBuffer(
+                stream.get(), view(borrowed, 0, scratch.size()), source.data()),
             M_DRIVER_OK)
       << lastError();
   ASSERT_EQ(M_DriverStreamSynchronize(stream.get()), M_DRIVER_OK);
   EXPECT_EQ(scratch, source);
+}
+
+TEST(DriverCApi, BufferExportsAPageAlignedRangeAsADmaBuf) {
+  if (M_DriverAcceleratorCount() == 0)
+    GTEST_SKIP() << "no accelerator on this host";
+  DeviceHandle device;
+  ASSERT_EQ(M_DriverAcceleratorDeviceCreate(0, device.receive()), M_DRIVER_OK)
+      << lastError();
+  const uintptr_t page = sysconf(_SC_PAGESIZE);
+  BufferHandle allocation;
+  ASSERT_EQ(M_DriverBufferAllocate(device.get(), 3 * page,
+                                   /*pinned_host=*/false, allocation.receive()),
+            M_DRIVER_OK)
+      << lastError();
+  void *address = nullptr;
+  ASSERT_EQ(M_DriverBufferPointer(allocation.get(), &address), M_DRIVER_OK);
+  const uintptr_t aligned =
+      (reinterpret_cast<uintptr_t>(address) + page - 1) & ~(page - 1);
+
+  BufferHandle range;
+  ASSERT_EQ(M_DriverBufferFromPointer(device.get(),
+                                      reinterpret_cast<void *>(aligned), page,
+                                      /*is_host=*/false, range.receive()),
+            M_DRIVER_OK)
+      << lastError();
+  int fd = -1;
+  const M_DriverStatus status = M_DriverBufferExportDmaBuf(range.get(), &fd);
+  if (MODULAR_HAL_DEVICE_CONTEXT && hasApi(device.get(), "hip")) {
+    // HIP exports only whole allocations.
+    EXPECT_EQ(status, M_DRIVER_RUNTIME_ERROR) << lastError();
+    EXPECT_EQ(fd, -1);
+  } else if (status != M_DRIVER_NOT_SUPPORTED ||
+             mustExportDmaBufs(device.get())) {
+    ASSERT_EQ(status, M_DRIVER_OK) << lastError();
+    ASSERT_NO_FATAL_FAILURE(expectDmaBufAndClose(fd, page));
+  }
+
+  fd = -1;
+  BufferHandle misaligned;
+  ASSERT_EQ(M_DriverBufferFromPointer(
+                device.get(), reinterpret_cast<void *>(aligned + 256), page,
+                /*is_host=*/false, misaligned.receive()),
+            M_DRIVER_OK)
+      << lastError();
+  EXPECT_EQ(M_DriverBufferExportDmaBuf(misaligned.get(), &fd),
+            M_DRIVER_INVALID_ARGUMENT);
+  EXPECT_EQ(fd, -1);
+}
+
+TEST(DriverCApi, BufferExportRefusesWhatItCannotExport) {
+  EXPECT_EQ(M_DriverBufferExportDmaBuf(nullptr, nullptr),
+            M_DRIVER_INVALID_ARGUMENT);
+  const uint64_t page = sysconf(_SC_PAGESIZE);
+  int fd = -1;
+
+  DeviceHandle cpu;
+  ASSERT_TRUE(makeCpuDevice(cpu));
+  BufferHandle cpuBuffer;
+  ASSERT_EQ(M_DriverBufferAllocate(cpu.get(), page, /*pinned_host=*/false,
+                                   cpuBuffer.receive()),
+            M_DRIVER_OK)
+      << lastError();
+  EXPECT_EQ(M_DriverBufferExportDmaBuf(cpuBuffer.get(), &fd),
+            M_DRIVER_NOT_SUPPORTED);
+  EXPECT_EQ(fd, -1);
+
+  if (M_DriverAcceleratorCount() == 0)
+    GTEST_SKIP() << "no accelerator on this host";
+  DeviceHandle device;
+  ASSERT_EQ(M_DriverAcceleratorDeviceCreate(0, device.receive()), M_DRIVER_OK)
+      << lastError();
+  BufferHandle pinned;
+  ASSERT_EQ(M_DriverBufferAllocate(device.get(), page, /*pinned_host=*/true,
+                                   pinned.receive()),
+            M_DRIVER_OK)
+      << lastError();
+  EXPECT_EQ(M_DriverBufferExportDmaBuf(pinned.get(), &fd),
+            M_DRIVER_INVALID_ARGUMENT);
+  EXPECT_EQ(fd, -1);
+}
+
+TEST(DriverCApi, BufferExportsAWholeAllocationAsADmaBuf) {
+  if (M_DriverAcceleratorCount() == 0)
+    GTEST_SKIP() << "no accelerator on this host";
+  DeviceHandle device;
+  ASSERT_EQ(M_DriverAcceleratorDeviceCreate(0, device.receive()), M_DRIVER_OK)
+      << lastError();
+  constexpr uint64_t size = 2 << 20;
+  BufferHandle allocation;
+  ASSERT_EQ(M_DriverBufferAllocate(device.get(), size, /*pinned_host=*/false,
+                                   allocation.receive()),
+            M_DRIVER_OK)
+      << lastError();
+  void *address = nullptr;
+  ASSERT_EQ(M_DriverBufferPointer(allocation.get(), &address), M_DRIVER_OK);
+  if (reinterpret_cast<uintptr_t>(address) % sysconf(_SC_PAGESIZE))
+    GTEST_SKIP() << "the allocator placed the buffer off a page boundary";
+
+  int fd = -1;
+  const M_DriverStatus status =
+      M_DriverBufferExportDmaBuf(allocation.get(), &fd);
+  if (status == M_DRIVER_NOT_SUPPORTED && !mustExportDmaBufs(device.get()))
+    GTEST_SKIP() << lastError();
+  ASSERT_EQ(status, M_DRIVER_OK) << lastError();
+  ASSERT_NO_FATAL_FAILURE(expectDmaBufAndClose(fd, size));
 }
 
 TEST(DriverCApi, BorrowedBufferNeverFreesTheCallersMemory) {
@@ -639,11 +909,9 @@ TEST(DriverCApi, StreamsReportTheirDeviceAndContext) {
   ASSERT_GT(M_DriverDeviceApi(fromStream.get(), api, sizeof(api)), 1u);
   EXPECT_STREQ(api, "cpu");
 
-#if !MODULAR_HAL_DEVICE_CONTEXT
   // The device a stream reports names the process-wide context, the one the
   // device handle holds, and not the stream's own, so synchronizing it drains
-  // the device rather than the stream. The HAL build hands out no context
-  // address to compare.
+  // the device rather than the stream.
   void *deviceContext = nullptr;
   void *fromStreamContext = nullptr;
   ASSERT_EQ(M_DriverDeviceContextHandle(device.get(), &deviceContext),
@@ -651,7 +919,6 @@ TEST(DriverCApi, StreamsReportTheirDeviceAndContext) {
   ASSERT_EQ(M_DriverDeviceContextHandle(fromStream.get(), &fromStreamContext),
             M_DRIVER_OK);
   EXPECT_EQ(fromStreamContext, deviceContext);
-#endif
 
   // A fresh stream is ordered behind the device's own work, and a device
   // handle can be waited on directly.
@@ -753,20 +1020,21 @@ TEST(DriverCApi, MixedBackendHandlesAreRefused) {
   }
   M_DriverEventDestroy(acceleratorEvent);
 
-  // A peer copy whose source device is the CPU is a mix too, whichever side
-  // the stream runs on.
+  // A peer copy whose source is CPU memory is a mix too.
   constexpr uint64_t kBytes = 64;
-  std::vector<uint8_t> hostBytes(kBytes);
   BufferHandle buffer;
   ASSERT_EQ(M_DriverBufferAllocate(accelerator.get(), kBytes,
                                    /*pinned_host=*/false, buffer.receive()),
             M_DRIVER_OK)
       << lastError();
-  void *address = nullptr;
-  ASSERT_EQ(M_DriverBufferPointer(buffer.get(), &address), M_DRIVER_OK);
-  EXPECT_EQ(M_DriverCopyPeerToPeer(acceleratorStream.get(), accelerator.get(),
-                                   address, cpu.get(), hostBytes.data(),
-                                   kBytes),
+  BufferHandle cpuBuffer;
+  ASSERT_EQ(M_DriverBufferAllocate(cpu.get(), kBytes, /*pinned_host=*/false,
+                                   cpuBuffer.receive()),
+            M_DRIVER_OK)
+      << lastError();
+  EXPECT_EQ(M_DriverCopyBufferPeer(acceleratorStream.get(),
+                                   view(buffer, 0, kBytes),
+                                   view(cpuBuffer, 0, kBytes)),
             M_DRIVER_INVALID_ARGUMENT);
   EXPECT_FALSE(lastError().empty());
 }
@@ -791,6 +1059,97 @@ TEST(DriverCApi, StreamCreateValidatesItsArguments) {
             M_DRIVER_INVALID_ARGUMENT);
   EXPECT_EQ(noDevice, nullptr);
   EXPECT_FALSE(lastError().empty());
+}
+
+TEST(DriverCApi, StreamCreateWithPriorityValidatesItsArguments) {
+  DeviceHandle device;
+  ASSERT_TRUE(makeCpuDevice(device));
+
+  // CPU has no stream priorities, so every known hint yields its usual queue.
+  for (M_DriverStreamPriority priority :
+       {M_DRIVER_STREAM_PRIORITY_DEFAULT, M_DRIVER_STREAM_PRIORITY_HIGH,
+        M_DRIVER_STREAM_PRIORITY_LOW}) {
+    StreamHandle stream;
+    ASSERT_EQ(M_DriverStreamCreateWithPriority(device.get(), priority,
+                                               stream.receive()),
+              M_DRIVER_OK)
+        << "priority " << priority << ": " << lastError();
+    EXPECT_NE(stream.get(), nullptr);
+    EXPECT_EQ(M_DriverStreamSynchronize(stream.get()), M_DRIVER_OK)
+        << lastError();
+  }
+
+  EXPECT_EQ(M_DriverStreamCreateWithPriority(
+                device.get(), M_DRIVER_STREAM_PRIORITY_HIGH, nullptr),
+            M_DRIVER_INVALID_ARGUMENT);
+  M_DriverStream *noDevice = reinterpret_cast<M_DriverStream *>(0x1);
+  EXPECT_EQ(M_DriverStreamCreateWithPriority(
+                nullptr, M_DRIVER_STREAM_PRIORITY_HIGH, &noDevice),
+            M_DRIVER_INVALID_ARGUMENT);
+  EXPECT_EQ(noDevice, nullptr);
+  EXPECT_FALSE(lastError().empty());
+
+  // A caller built against a newer header can pass a priority this library
+  // does not know, which the header treats as unsupported. The enum's fixed
+  // `int` type is what makes such a value valid in C++.
+  static_assert(
+      std::is_same_v<std::underlying_type_t<M_DriverStreamPriority>, int>);
+  M_DriverStream *unknown = reinterpret_cast<M_DriverStream *>(0x1);
+  EXPECT_EQ(
+      M_DriverStreamCreateWithPriority(
+          device.get(), static_cast<M_DriverStreamPriority>(99), &unknown),
+      M_DRIVER_NOT_SUPPORTED);
+  EXPECT_EQ(unknown, nullptr);
+  const std::string message = lastError();
+  EXPECT_NE(message.find("M_DriverStreamCreateWithPriority"), std::string::npos)
+      << message;
+  EXPECT_NE(message.find("99"), std::string::npos) << message;
+}
+
+TEST(DriverCApi, AcceleratorStreamsCreateAtEveryPriority) {
+  if (M_DriverAcceleratorCount() == 0)
+    GTEST_SKIP() << "no accelerator on this host";
+
+  DeviceHandle device;
+  ASSERT_EQ(M_DriverAcceleratorDeviceCreate(0, device.receive()), M_DRIVER_OK)
+      << lastError();
+  StreamHandle high;
+  ASSERT_EQ(M_DriverStreamCreateWithPriority(
+                device.get(), M_DRIVER_STREAM_PRIORITY_HIGH, high.receive()),
+            M_DRIVER_OK)
+      << lastError();
+  StreamHandle low;
+  ASSERT_EQ(M_DriverStreamCreateWithPriority(
+                device.get(), M_DRIVER_STREAM_PRIORITY_LOW, low.receive()),
+            M_DRIVER_OK)
+      << lastError();
+  StreamHandle normal;
+  ASSERT_EQ(M_DriverStreamCreateWithPriority(device.get(),
+                                             M_DRIVER_STREAM_PRIORITY_DEFAULT,
+                                             normal.receive()),
+            M_DRIVER_OK)
+      << lastError();
+  // Each call makes its own native stream whatever priority it applies, so
+  // this covers creation and use at every priority, not that the priority took
+  // effect. PluginTest checks the backends' priority range and creation.
+  void *highNative = nullptr;
+  void *lowNative = nullptr;
+  void *normalNative = nullptr;
+  ASSERT_EQ(M_DriverStreamNativeHandle(high.get(), &highNative), M_DRIVER_OK)
+      << lastError();
+  ASSERT_EQ(M_DriverStreamNativeHandle(low.get(), &lowNative), M_DRIVER_OK)
+      << lastError();
+  ASSERT_EQ(M_DriverStreamNativeHandle(normal.get(), &normalNative),
+            M_DRIVER_OK)
+      << lastError();
+  EXPECT_NE(highNative, nullptr);
+  EXPECT_NE(lowNative, nullptr);
+  EXPECT_NE(highNative, lowNative);
+  EXPECT_NE(highNative, normalNative);
+  EXPECT_NE(lowNative, normalNative);
+  expectRoundTrip(device.get(), high.get());
+  expectRoundTrip(device.get(), low.get());
+  expectRoundTrip(device.get(), normal.get());
 }
 
 TEST(DriverCApi, FreshStreamsAreNotCapturing) {
@@ -930,216 +1289,6 @@ TEST(DriverCApi, AcceleratorThreadBindingKeepsCopiesWorking) {
   M_DriverUnbindFromCurrentThread();
 }
 
-TEST(DriverCApi, UnorderedPeerCopyValidatesItsArguments) {
-  DeviceHandle dst;
-  DeviceHandle src;
-  ASSERT_TRUE(makeCpuDevice(dst));
-  ASSERT_TRUE(makeCpuDevice(src));
-  StreamHandle stream;
-  ASSERT_EQ(M_DriverStreamCreate(dst.get(), stream.receive()), M_DRIVER_OK)
-      << lastError();
-
-  // Every call below is refused before the driver touches either range, so
-  // host memory stands in for both.
-  constexpr uint64_t kBytes = 64;
-  std::vector<uint8_t> dstBytes(kBytes);
-  std::vector<uint8_t> srcBytes(kBytes);
-
-  EXPECT_EQ(M_DriverCopyPeerToPeerUnordered(nullptr, dst.get(), dstBytes.data(),
-                                            src.get(), srcBytes.data(), kBytes),
-            M_DRIVER_INVALID_ARGUMENT);
-  EXPECT_FALSE(lastError().empty());
-  EXPECT_EQ(M_DriverCopyPeerToPeerUnordered(stream.get(), nullptr,
-                                            dstBytes.data(), src.get(),
-                                            srcBytes.data(), kBytes),
-            M_DRIVER_INVALID_ARGUMENT);
-  EXPECT_FALSE(lastError().empty());
-  EXPECT_EQ(M_DriverCopyPeerToPeerUnordered(stream.get(), dst.get(),
-                                            dstBytes.data(), nullptr,
-                                            srcBytes.data(), kBytes),
-            M_DRIVER_INVALID_ARGUMENT);
-  EXPECT_FALSE(lastError().empty());
-  EXPECT_EQ(M_DriverCopyPeerToPeerUnordered(stream.get(), dst.get(), nullptr,
-                                            src.get(), srcBytes.data(), kBytes),
-            M_DRIVER_INVALID_ARGUMENT);
-  EXPECT_FALSE(lastError().empty());
-  EXPECT_EQ(M_DriverCopyPeerToPeerUnordered(stream.get(), dst.get(),
-                                            dstBytes.data(), src.get(), nullptr,
-                                            kBytes),
-            M_DRIVER_INVALID_ARGUMENT);
-  EXPECT_FALSE(lastError().empty());
-  EXPECT_EQ(M_DriverCopyPeerToPeerUnordered(stream.get(), dst.get(),
-                                            dstBytes.data(), src.get(),
-                                            srcBytes.data(), 0),
-            M_DRIVER_INVALID_ARGUMENT);
-  EXPECT_FALSE(lastError().empty());
-
-  // The CPU backend adopts any non null handle as a queue of its own, which
-  // reaches the adopted stream path on a host with no vendor queue to hand
-  // over. A backend that adopts nothing, such as the HAL shim, has no adopted
-  // stream to refuse.
-  StreamHandle adopted;
-  if (M_DriverStreamFromNativeHandle(dst.get(),
-                                     reinterpret_cast<void *>(0x1234),
-                                     adopted.receive()) == M_DRIVER_OK) {
-    EXPECT_EQ(M_DriverCopyPeerToPeerUnordered(adopted.get(), dst.get(),
-                                              dstBytes.data(), src.get(),
-                                              srcBytes.data(), kBytes),
-              M_DRIVER_NOT_SUPPORTED);
-    EXPECT_FALSE(lastError().empty());
-  }
-}
-
-/// Copies four pieces of different sizes, laid out back to back, out to device
-/// memory in one batch and back in another, and checks every byte arrives
-/// unchanged. Both batches run on `stream`, which runs on `device`.
-void expectBatchRoundTrip(M_DriverDevice *device, M_DriverStream *stream) {
-  constexpr std::array<uint64_t, 4> kSizes = {512, 1024, 256, 2304};
-  constexpr uint64_t kBytes = 4096;
-  std::vector<uint8_t> expected(kBytes);
-  for (size_t i = 0; i < kBytes; ++i)
-    expected[i] = static_cast<uint8_t>(i * 31 + 7);
-
-  BufferHandle host;
-  ASSERT_EQ(M_DriverBufferAllocate(device, kBytes, /*pinned_host=*/true,
-                                   host.receive()),
-            M_DRIVER_OK)
-      << lastError();
-  void *hostAddress = nullptr;
-  ASSERT_EQ(M_DriverBufferPointer(host.get(), &hostAddress), M_DRIVER_OK);
-  auto *hostBytes = static_cast<uint8_t *>(hostAddress);
-  std::memcpy(hostBytes, expected.data(), kBytes);
-
-  BufferHandle target;
-  ASSERT_EQ(M_DriverBufferAllocate(device, kBytes, /*pinned_host=*/false,
-                                   target.receive()),
-            M_DRIVER_OK)
-      << lastError();
-  void *targetAddress = nullptr;
-  ASSERT_EQ(M_DriverBufferPointer(target.get(), &targetAddress), M_DRIVER_OK);
-
-  std::array<void *, 4> hostPieces{};
-  std::array<const void *, 4> hostSources{};
-  std::array<void *, 4> devicePieces{};
-  std::array<const void *, 4> deviceSources{};
-  uint64_t offset = 0;
-  for (size_t i = 0; i < kSizes.size(); ++i) {
-    hostPieces[i] = hostBytes + offset;
-    hostSources[i] = hostBytes + offset;
-    devicePieces[i] = static_cast<uint8_t *>(targetAddress) + offset;
-    deviceSources[i] = static_cast<uint8_t *>(targetAddress) + offset;
-    offset += kSizes[i];
-  }
-  ASSERT_EQ(offset, kBytes);
-
-  ASSERT_EQ(M_DriverCopyBatch(stream, M_DRIVER_COPY_HOST_TO_DEVICE,
-                              devicePieces.data(), hostSources.data(),
-                              kSizes.data(), kSizes.size()),
-            M_DRIVER_OK)
-      << lastError();
-  ASSERT_EQ(M_DriverStreamSynchronize(stream), M_DRIVER_OK) << lastError();
-
-  // Zero the host side so the return batch has to do the work.
-  std::memset(hostBytes, 0, kBytes);
-
-  ASSERT_EQ(M_DriverCopyBatch(stream, M_DRIVER_COPY_DEVICE_TO_HOST,
-                              hostPieces.data(), deviceSources.data(),
-                              kSizes.data(), kSizes.size()),
-            M_DRIVER_OK)
-      << lastError();
-  ASSERT_EQ(M_DriverStreamSynchronize(stream), M_DRIVER_OK) << lastError();
-
-  EXPECT_EQ(std::memcmp(hostBytes, expected.data(), kBytes), 0);
-}
-
-TEST(DriverCApi, CpuBatchCopiesSeveralPiecesEachWay) {
-  DeviceHandle device;
-  ASSERT_TRUE(makeCpuDevice(device));
-  StreamHandle stream;
-  ASSERT_EQ(M_DriverStreamCreate(device.get(), stream.receive()), M_DRIVER_OK)
-      << lastError();
-
-  expectBatchRoundTrip(device.get(), stream.get());
-
-  // An empty batch enqueues nothing, so it needs no arrays.
-  EXPECT_EQ(M_DriverCopyBatch(stream.get(), M_DRIVER_COPY_HOST_TO_DEVICE,
-                              nullptr, nullptr, nullptr, 0),
-            M_DRIVER_OK)
-      << lastError();
-}
-
-TEST(DriverCApi, BatchCopyValidatesItsArguments) {
-  DeviceHandle device;
-  ASSERT_TRUE(makeCpuDevice(device));
-  StreamHandle stream;
-  ASSERT_EQ(M_DriverStreamCreate(device.get(), stream.receive()), M_DRIVER_OK)
-      << lastError();
-
-  // Every call below is refused before anything is enqueued, so host memory
-  // stands in for both sides, and the destination staying zero shows that no
-  // piece ran.
-  constexpr uint64_t kPiece = 64;
-  std::vector<uint8_t> dstBytes(2 * kPiece, 0);
-  std::vector<uint8_t> srcBytes(2 * kPiece, 0x5a);
-  std::array<void *, 2> dsts = {dstBytes.data(), dstBytes.data() + kPiece};
-  std::array<const void *, 2> srcs = {srcBytes.data(),
-                                      srcBytes.data() + kPiece};
-  std::array<uint64_t, 2> sizes = {kPiece, kPiece};
-
-  EXPECT_EQ(M_DriverCopyBatch(nullptr, M_DRIVER_COPY_HOST_TO_DEVICE,
-                              dsts.data(), srcs.data(), sizes.data(), 2),
-            M_DRIVER_INVALID_ARGUMENT);
-  EXPECT_FALSE(lastError().empty());
-  EXPECT_EQ(M_DriverCopyBatch(stream.get(), M_DRIVER_COPY_HOST_TO_DEVICE,
-                              nullptr, nullptr, nullptr, 1),
-            M_DRIVER_INVALID_ARGUMENT);
-  EXPECT_FALSE(lastError().empty());
-
-  // A bad piece is named by its index, and the good piece before it is not
-  // enqueued either.
-  std::array<void *, 2> nullAddress = {dstBytes.data(), nullptr};
-  EXPECT_EQ(M_DriverCopyBatch(stream.get(), M_DRIVER_COPY_HOST_TO_DEVICE,
-                              nullAddress.data(), srcs.data(), sizes.data(), 2),
-            M_DRIVER_INVALID_ARGUMENT);
-  EXPECT_NE(lastError().find("piece 1"), std::string::npos) << lastError();
-  std::array<uint64_t, 2> zeroSize = {kPiece, 0};
-  EXPECT_EQ(M_DriverCopyBatch(stream.get(), M_DRIVER_COPY_HOST_TO_DEVICE,
-                              dsts.data(), srcs.data(), zeroSize.data(), 2),
-            M_DRIVER_INVALID_ARGUMENT);
-  EXPECT_NE(lastError().find("piece 1"), std::string::npos) << lastError();
-  ASSERT_EQ(M_DriverStreamSynchronize(stream.get()), M_DRIVER_OK)
-      << lastError();
-  EXPECT_EQ(dstBytes, std::vector<uint8_t>(2 * kPiece, 0));
-
-  // The CPU backend adopts any non null handle as a queue of its own, which
-  // reaches the adopted stream path on a host with no vendor queue to hand
-  // over. A backend that adopts nothing, such as the HAL shim, has no adopted
-  // stream to refuse.
-  StreamHandle adopted;
-  if (M_DriverStreamFromNativeHandle(device.get(),
-                                     reinterpret_cast<void *>(0x1234),
-                                     adopted.receive()) == M_DRIVER_OK) {
-    EXPECT_EQ(M_DriverCopyBatch(adopted.get(), M_DRIVER_COPY_HOST_TO_DEVICE,
-                                dsts.data(), srcs.data(), sizes.data(), 2),
-              M_DRIVER_NOT_SUPPORTED);
-    EXPECT_FALSE(lastError().empty());
-  }
-}
-
-TEST(DriverCApi, AcceleratorBatchCopiesSeveralPiecesEachWay) {
-  if (M_DriverAcceleratorCount() == 0)
-    GTEST_SKIP() << "no accelerator on this host";
-
-  DeviceHandle device;
-  ASSERT_EQ(M_DriverAcceleratorDeviceCreate(0, device.receive()), M_DRIVER_OK)
-      << lastError();
-
-  StreamHandle stream;
-  ASSERT_EQ(M_DriverStreamCreate(device.get(), stream.receive()), M_DRIVER_OK)
-      << lastError();
-  expectBatchRoundTrip(device.get(), stream.get());
-}
-
 //===----------------------------------------------------------------------===//
 // Events
 //===----------------------------------------------------------------------===//
@@ -1241,9 +1390,8 @@ TEST(DriverCApi, AdoptedNativeStreamAcceptsOrderingOperations) {
   ASSERT_EQ(M_DriverBufferAllocate(device.get(), kBytes, /*pinned_host=*/false,
                                    buffer.receive()),
             M_DRIVER_OK);
-  void *address = nullptr;
-  ASSERT_EQ(M_DriverBufferPointer(buffer.get(), &address), M_DRIVER_OK);
-  EXPECT_EQ(M_DriverCopyDeviceToDevice(adopted.get(), address, address, kBytes),
+  EXPECT_EQ(M_DriverCopyBufferToBuffer(adopted.get(), view(buffer, 0, kBytes),
+                                       view(buffer, 0, kBytes)),
             M_DRIVER_NOT_SUPPORTED);
 }
 
@@ -1674,9 +1822,6 @@ TEST(DriverCApi, CompletionFlagGateStaysOpenWithoutReset) {
 //===----------------------------------------------------------------------===//
 
 TEST(DriverCApi, RegisteringCallerMemoryMakesItDeviceAddressable) {
-#if MODULAR_HAL_DEVICE_CONTEXT
-  GTEST_SKIP() << "the HAL shim registers no host memory";
-#endif
   if (M_DriverAcceleratorCount() == 0)
     GTEST_SKIP() << "memory registration needs an accelerator";
 
@@ -1714,11 +1859,9 @@ TEST(DriverCApi, RegisteringCallerMemoryMakesItDeviceAddressable) {
                                    buffer.receive()),
             M_DRIVER_OK)
       << lastError();
-  void *deviceAddress = nullptr;
-  ASSERT_EQ(M_DriverBufferPointer(buffer.get(), &deviceAddress), M_DRIVER_OK);
 
   ASSERT_EQ(
-      M_DriverCopyHostToDevice(stream.get(), deviceAddress, address, kBytes),
+      M_DriverCopyHostToBuffer(stream.get(), view(buffer, 0, kBytes), address),
       M_DRIVER_OK)
       << lastError();
   ASSERT_EQ(M_DriverStreamSynchronize(stream.get()), M_DRIVER_OK)
@@ -1726,7 +1869,7 @@ TEST(DriverCApi, RegisteringCallerMemoryMakesItDeviceAddressable) {
   std::memset(slab, 0, kBytes);
 
   ASSERT_EQ(
-      M_DriverCopyDeviceToHost(stream.get(), address, deviceAddress, kBytes),
+      M_DriverCopyBufferToHost(stream.get(), address, view(buffer, 0, kBytes)),
       M_DRIVER_OK)
       << lastError();
   ASSERT_EQ(M_DriverStreamSynchronize(stream.get()), M_DRIVER_OK)
@@ -1783,6 +1926,51 @@ TEST(DriverCApi, RegisteringCallerMemoryMakesItDeviceAddressable) {
   ASSERT_EQ(M_DriverMappingDestroySync(afterQueued), M_DRIVER_OK)
       << lastError();
   free(other);
+  free(slab);
+}
+
+// Real I/O memory needs a peer device's BAR, so this checks the flag reaches
+// the backend and that a refused I/O registration leaves the range free.
+TEST(DriverCApi, RegisteringWithFlags) {
+  if (M_DriverAcceleratorCount() == 0)
+    GTEST_SKIP() << "memory registration needs an accelerator";
+
+  DeviceHandle device;
+  ASSERT_EQ(M_DriverAcceleratorDeviceCreate(0, device.receive()), M_DRIVER_OK);
+  char api[32] = {};
+  M_DriverDeviceApi(device.get(), api, sizeof(api));
+
+  constexpr size_t kBytes = 1 << 16;
+  void *slab = nullptr;
+  ASSERT_EQ(posix_memalign(&slab, 1 << 16, kBytes), 0);
+
+  M_DriverMapping *mapping = nullptr;
+  EXPECT_EQ(M_DriverMemoryRegisterWithFlags(device.get(), slab, kBytes,
+                                            1u << 31, &mapping),
+            M_DRIVER_INVALID_ARGUMENT);
+  EXPECT_EQ(mapping, nullptr);
+
+  M_DriverStatus io = M_DriverMemoryRegisterWithFlags(
+      device.get(), slab, kBytes, M_DRIVER_MEMORY_REGISTER_IO_MEMORY, &mapping);
+  if (io == M_DRIVER_OK) {
+    // CUDA and Metal refuse ordinary RAM as I/O memory; some HIP drivers
+    // accept it.
+    EXPECT_STREQ(api, "hip");
+    void *address = nullptr;
+    EXPECT_EQ(M_DriverMappingPointer(mapping, &address), M_DRIVER_OK);
+    EXPECT_NE(address, nullptr);
+    ASSERT_EQ(M_DriverMappingDestroySync(mapping), M_DRIVER_OK) << lastError();
+  } else {
+    EXPECT_EQ(io, M_DRIVER_RUNTIME_ERROR) << lastError();
+  }
+
+  mapping = nullptr;
+  ASSERT_EQ(M_DriverMemoryRegisterWithFlags(device.get(), slab, kBytes,
+                                            M_DRIVER_MEMORY_REGISTER_NONE,
+                                            &mapping),
+            M_DRIVER_OK)
+      << lastError();
+  ASSERT_EQ(M_DriverMappingDestroySync(mapping), M_DRIVER_OK) << lastError();
   free(slab);
 }
 
@@ -2005,9 +2193,6 @@ TEST(DriverCApi, FlagGraphHandleIsTheDriverFlag) {
 } // namespace M::Driver
 
 TEST(DriverCApi, BatchCopyThroughRegisteredMemoryLeavesTheRegistrationAlone) {
-#if MODULAR_HAL_DEVICE_CONTEXT
-  GTEST_SKIP() << "the HAL shim registers no host memory";
-#endif
   if (M_DriverAcceleratorCount() == 0)
     GTEST_SKIP() << "memory registration needs an accelerator";
 
@@ -2038,37 +2223,30 @@ TEST(DriverCApi, BatchCopyThroughRegisteredMemoryLeavesTheRegistrationAlone) {
                                    buffer.receive()),
             M_DRIVER_OK)
       << lastError();
-  void *deviceAddress = nullptr;
-  ASSERT_EQ(M_DriverBufferPointer(buffer.get(), &deviceAddress), M_DRIVER_OK);
-  auto *deviceBytes = static_cast<uint8_t *>(deviceAddress);
 
   // Repeated, so a wrapper that freed or unregistered the range would break a
   // later round.
   constexpr std::array<uint64_t, 3> kSizes = {4096, 8192, kBytes - 12288};
   std::array<void *, 3> hostDsts{};
   std::array<const void *, 3> hostSrcs{};
-  std::array<void *, 3> deviceDsts{};
-  std::array<const void *, 3> deviceSrcs{};
+  std::array<M_DriverBufferView, 3> deviceViews{};
   uint64_t offset = 0;
   for (size_t i = 0; i < kSizes.size(); ++i) {
     hostDsts[i] = slabBytes + offset;
     hostSrcs[i] = slabBytes + offset;
-    deviceDsts[i] = deviceBytes + offset;
-    deviceSrcs[i] = deviceBytes + offset;
+    deviceViews[i] = view(buffer, offset, kSizes[i]);
     offset += kSizes[i];
   }
   for (int round = 0; round < 3; ++round) {
-    ASSERT_EQ(M_DriverCopyBatch(stream.get(), M_DRIVER_COPY_HOST_TO_DEVICE,
-                                deviceDsts.data(), hostSrcs.data(),
-                                kSizes.data(), kSizes.size()),
+    ASSERT_EQ(M_DriverCopyHostToBufferBatch(stream.get(), deviceViews.data(),
+                                            hostSrcs.data(), kSizes.size()),
               M_DRIVER_OK)
         << lastError();
     ASSERT_EQ(M_DriverStreamSynchronize(stream.get()), M_DRIVER_OK)
         << lastError();
     std::memset(slab, 0, kBytes);
-    ASSERT_EQ(M_DriverCopyBatch(stream.get(), M_DRIVER_COPY_DEVICE_TO_HOST,
-                                hostDsts.data(), deviceSrcs.data(),
-                                kSizes.data(), kSizes.size()),
+    ASSERT_EQ(M_DriverCopyBufferToHostBatch(stream.get(), hostDsts.data(),
+                                            deviceViews.data(), kSizes.size()),
               M_DRIVER_OK)
         << lastError();
     ASSERT_EQ(M_DriverStreamSynchronize(stream.get()), M_DRIVER_OK)
@@ -2093,12 +2271,73 @@ TEST(DriverCApi, BatchCopyThroughRegisteredMemoryLeavesTheRegistrationAlone) {
   free(slab);
 }
 
+// On Metal the host pointer is not the mapping's device address.
+TEST(DriverCApi, UnregisterWaitsForACopyThroughTheHostPointer) {
+  if (M_DriverAcceleratorCount() == 0)
+    GTEST_SKIP() << "memory registration needs an accelerator";
+
+  DeviceHandle device;
+  ASSERT_EQ(M_DriverAcceleratorDeviceCreate(0, device.receive()), M_DRIVER_OK);
+  M_DriverCompletionFlag *gate = nullptr;
+  const M_DriverStatus created =
+      M_DriverCompletionFlagCreate(device.get(), &gate);
+  if (MODULAR_HAL_DEVICE_CONTEXT && created == M_DRIVER_NOT_SUPPORTED)
+    GTEST_SKIP() << "no HAL completion flags on this backend: " << lastError();
+  ASSERT_EQ(created, M_DRIVER_OK) << lastError();
+
+  constexpr size_t kBytes = 1 << 16;
+  void *slab = nullptr;
+  ASSERT_EQ(posix_memalign(&slab, 1 << 16, kBytes), 0);
+  M_DriverMapping *mapping = nullptr;
+  ASSERT_EQ(M_DriverMemoryRegister(device.get(), slab, kBytes, &mapping),
+            M_DRIVER_OK)
+      << lastError();
+
+  StreamHandle stream;
+  ASSERT_EQ(M_DriverStreamCreate(device.get(), stream.receive()), M_DRIVER_OK)
+      << lastError();
+  BufferHandle buffer;
+  ASSERT_EQ(M_DriverBufferAllocate(device.get(), kBytes, /*pinned_host=*/false,
+                                   buffer.receive()),
+            M_DRIVER_OK)
+      << lastError();
+  ASSERT_EQ(M_DriverStreamWaitFlag(stream.get(), gate, 1), M_DRIVER_OK)
+      << lastError();
+  ASSERT_EQ(
+      M_DriverCopyHostToBuffer(stream.get(), view(buffer, 0, kBytes), slab),
+      M_DRIVER_OK)
+      << lastError();
+  ASSERT_EQ(M_DriverMappingDestroy(mapping), M_DRIVER_OK);
+
+  // This thread opens the gate, so the blocking synchronize runs on another.
+  std::atomic<bool> synced = false;
+  M_DriverStatus syncStatus = M_DRIVER_OK;
+  std::thread syncer([&] {
+    syncStatus = M_DriverDeviceSynchronize(device.get());
+    synced = true;
+  });
+  std::this_thread::sleep_for(kHoldWindow);
+  EXPECT_FALSE(synced) << "the unregister ran ahead of the copy";
+  ASSERT_EQ(M_DriverCompletionFlagSignal(gate, 1), M_DRIVER_OK);
+  syncer.join();
+  EXPECT_EQ(syncStatus, M_DRIVER_OK);
+
+  ASSERT_EQ(M_DriverMemoryRegister(device.get(), slab, kBytes, &mapping),
+            M_DRIVER_OK)
+      << lastError();
+  EXPECT_EQ(M_DriverMappingDestroySync(mapping), M_DRIVER_OK) << lastError();
+  EXPECT_EQ(M_DriverStreamSynchronize(stream.get()), M_DRIVER_OK);
+  M_DriverCompletionFlagDestroy(gate);
+  free(slab);
+}
+
 //===----------------------------------------------------------------------===//
 // The device's own stream
 //===----------------------------------------------------------------------===//
 
 using M::ErrorOr;
 using M::Driver::DeviceContext;
+using M::Driver::DeviceContextInternal;
 using M::Driver::DeviceContextRef;
 
 namespace {
@@ -2148,7 +2387,7 @@ TEST(DriverCApi, DeviceStreamIsMaxsSharedQueue) {
   EXPECT_EQ(id, 0u);
 
 #if MODULAR_HAL_DEVICE_CONTEXT
-  // The HAL build hands out no context address, so the classic adoption this
+  // The HAL build cannot adopt a context handle, so the classic adoption this
   // compares against does not exist there; the ordering test covers it.
   GTEST_SKIP() << "the HAL build cannot adopt a context by address";
 #else
@@ -2216,8 +2455,13 @@ TEST(DriverCApi, DeviceStreamOrdersAfterSharedQueueWork) {
   ASSERT_FALSE((*max)->enqueueSetMemory(**target, kFill, 1).isError());
   // No host synchronization between the fill and the copy: only the queue
   // orders them.
-  ASSERT_EQ(M_DriverCopyDeviceToHost(shared.get(), landingAddress,
-                                     (*target)->ptr(), kBytes),
+  BufferHandle wrapped;
+  ASSERT_EQ(M_DriverBufferFromPointer(device.get(), (*target)->ptr(), kBytes,
+                                      /*is_host=*/false, wrapped.receive()),
+            M_DRIVER_OK)
+      << lastError();
+  ASSERT_EQ(M_DriverCopyBufferToHost(shared.get(), landingAddress,
+                                     view(wrapped, 0, kBytes)),
             M_DRIVER_OK)
       << lastError();
   ASSERT_EQ(M_DriverStreamSynchronize(shared.get()), M_DRIVER_OK)
@@ -2259,137 +2503,152 @@ TEST(DriverCApi, StreamCreateIsNotDeviceStream) {
 }
 
 //===----------------------------------------------------------------------===//
-// Memset
+// Copies through buffer views
 //===----------------------------------------------------------------------===//
 
 namespace {
 
-/// Fills 4 KiB of device memory with a pattern through a copy, zeroes the
-/// middle half with a memset, and checks only that half changed.
-void expectMemsetFillsRangeOnly(M_DriverDevice *device) {
-  constexpr uint64_t kBytes = 4096;
-  constexpr uint64_t kBegin = 1024;
-  constexpr uint64_t kEnd = 3072;
+/// A pinned host buffer of `bytes` and its host address.
+uint8_t *allocatePinned(M_DriverDevice *device, uint64_t bytes,
+                        BufferHandle &buffer) {
+  EXPECT_EQ(M_DriverBufferAllocate(device, bytes, /*pinned_host=*/true,
+                                   buffer.receive()),
+            M_DRIVER_OK)
+      << lastError();
+  void *address = nullptr;
+  EXPECT_EQ(M_DriverBufferPointer(buffer.get(), &address), M_DRIVER_OK);
+  return static_cast<uint8_t *>(address);
+}
+
+/// Copies a pattern into the middle of one device buffer, from there into the
+/// middle of another at a different offset, and back out, every leg through
+/// views at non-zero offsets, then checks the bytes and that the second
+/// buffer's bytes outside the copied range are untouched.
+void expectViewRoundTrip(M_DriverDevice *device) {
+  constexpr uint64_t kBuffer = 8192;
+  constexpr uint64_t kBytes = 3000;
+  constexpr uint64_t kFirstOffset = 1024;
+  constexpr uint64_t kSecondOffset = 4100;
+  std::vector<uint8_t> pattern(kBytes);
+  for (size_t i = 0; i < kBytes; ++i)
+    pattern[i] = static_cast<uint8_t>(i * 31 + 7);
 
   BufferHandle host;
-  ASSERT_EQ(M_DriverBufferAllocate(device, kBytes, /*pinned_host=*/true,
-                                   host.receive()),
-            M_DRIVER_OK)
-      << lastError();
-  void *hostAddress = nullptr;
-  ASSERT_EQ(M_DriverBufferPointer(host.get(), &hostAddress), M_DRIVER_OK);
-  std::memset(hostAddress, 0xAB, kBytes);
-
-  BufferHandle target;
-  ASSERT_EQ(M_DriverBufferAllocate(device, kBytes, /*pinned_host=*/false,
-                                   target.receive()),
-            M_DRIVER_OK)
-      << lastError();
-  void *targetAddress = nullptr;
-  ASSERT_EQ(M_DriverBufferPointer(target.get(), &targetAddress), M_DRIVER_OK);
+  uint8_t *hostBytes = allocatePinned(device, kBuffer, host);
+  ASSERT_NE(hostBytes, nullptr);
+  BufferHandle first;
+  BufferHandle second;
+  for (BufferHandle *buffer : {&first, &second})
+    ASSERT_EQ(M_DriverBufferAllocate(device, kBuffer, /*pinned_host=*/false,
+                                     buffer->receive()),
+              M_DRIVER_OK)
+        << lastError();
 
   StreamHandle stream;
   ASSERT_EQ(M_DriverStreamCreate(device, stream.receive()), M_DRIVER_OK)
       << lastError();
   ASSERT_EQ(M_DriverStreamWaitForDevice(stream.get(), device), M_DRIVER_OK)
       << lastError();
-  ASSERT_EQ(M_DriverCopyHostToDevice(stream.get(), targetAddress, hostAddress,
-                                     kBytes),
-            M_DRIVER_OK)
-      << lastError();
-  ASSERT_EQ(M_DriverMemset(stream.get(),
-                           static_cast<uint8_t *>(targetAddress) + kBegin, 0,
-                           kEnd - kBegin),
-            M_DRIVER_OK)
-      << lastError();
-  // The copy reads the host buffer when it runs, so it must finish before the
-  // buffer is overwritten for the return leg.
-  ASSERT_EQ(M_DriverStreamSynchronize(stream.get()), M_DRIVER_OK)
-      << lastError();
-  std::memset(hostAddress, 0x11, kBytes);
-  ASSERT_EQ(M_DriverCopyDeviceToHost(stream.get(), hostAddress, targetAddress,
-                                     kBytes),
+
+  // The second buffer starts as a known background, so a copy that strayed
+  // outside its view shows up in the readback.
+  std::memset(hostBytes, 0x5c, kBuffer);
+  ASSERT_EQ(M_DriverCopyHostToBuffer(stream.get(), view(second, 0, kBuffer),
+                                     hostBytes),
             M_DRIVER_OK)
       << lastError();
   ASSERT_EQ(M_DriverStreamSynchronize(stream.get()), M_DRIVER_OK)
       << lastError();
 
-  const auto *bytes = static_cast<const uint8_t *>(hostAddress);
+  std::memcpy(hostBytes, pattern.data(), kBytes);
+  ASSERT_EQ(M_DriverCopyHostToBuffer(
+                stream.get(), view(first, kFirstOffset, kBytes), hostBytes),
+            M_DRIVER_OK)
+      << lastError();
+  ASSERT_EQ(M_DriverCopyBufferToBuffer(stream.get(),
+                                       view(second, kSecondOffset, kBytes),
+                                       view(first, kFirstOffset, kBytes)),
+            M_DRIVER_OK)
+      << lastError();
+  ASSERT_EQ(M_DriverStreamSynchronize(stream.get()), M_DRIVER_OK)
+      << lastError();
+
+  std::memset(hostBytes, 0, kBuffer);
+  ASSERT_EQ(M_DriverCopyBufferToHost(stream.get(), hostBytes,
+                                     view(second, 0, kBuffer)),
+            M_DRIVER_OK)
+      << lastError();
+  ASSERT_EQ(M_DriverStreamSynchronize(stream.get()), M_DRIVER_OK)
+      << lastError();
+  for (uint64_t i = 0; i < kBuffer; ++i) {
+    const bool inside = i >= kSecondOffset && i < kSecondOffset + kBytes;
+    const uint8_t expected = inside ? pattern[i - kSecondOffset] : 0x5c;
+    ASSERT_EQ(hostBytes[i], expected) << "at byte " << i;
+  }
+
+  // The source view reads back the same pattern from its own offset.
+  std::memset(hostBytes, 0, kBuffer);
+  ASSERT_EQ(M_DriverCopyBufferToHost(stream.get(), hostBytes,
+                                     view(first, kFirstOffset, kBytes)),
+            M_DRIVER_OK)
+      << lastError();
+  ASSERT_EQ(M_DriverStreamSynchronize(stream.get()), M_DRIVER_OK)
+      << lastError();
+  EXPECT_EQ(std::memcmp(hostBytes, pattern.data(), kBytes), 0);
+}
+
+/// Fills a pattern into a device buffer, fills the middle half with 0 through
+/// a view, and checks only that half changed.
+void expectFillBufferTouchesOnlyItsRange(M_DriverDevice *device) {
+  constexpr uint64_t kBytes = 4096;
+  constexpr uint64_t kBegin = 1000;
+  constexpr uint64_t kEnd = 3100;
+
+  BufferHandle host;
+  uint8_t *hostBytes = allocatePinned(device, kBytes, host);
+  ASSERT_NE(hostBytes, nullptr);
+  BufferHandle target;
+  ASSERT_EQ(M_DriverBufferAllocate(device, kBytes, /*pinned_host=*/false,
+                                   target.receive()),
+            M_DRIVER_OK)
+      << lastError();
+  StreamHandle stream;
+  ASSERT_EQ(M_DriverStreamCreate(device, stream.receive()), M_DRIVER_OK)
+      << lastError();
+  ASSERT_EQ(M_DriverStreamWaitForDevice(stream.get(), device), M_DRIVER_OK)
+      << lastError();
+
+  ASSERT_EQ(M_DriverFillBuffer(stream.get(), view(target, 0, kBytes), 0xAB),
+            M_DRIVER_OK)
+      << lastError();
+  ASSERT_EQ(
+      M_DriverFillBuffer(stream.get(), view(target, kBegin, kEnd - kBegin), 0),
+      M_DRIVER_OK)
+      << lastError();
+  std::memset(hostBytes, 0x11, kBytes);
+  ASSERT_EQ(M_DriverCopyBufferToHost(stream.get(), hostBytes,
+                                     view(target, 0, kBytes)),
+            M_DRIVER_OK)
+      << lastError();
+  ASSERT_EQ(M_DriverStreamSynchronize(stream.get()), M_DRIVER_OK)
+      << lastError();
   for (uint64_t i = 0; i < kBytes; ++i) {
     const uint8_t expected = (i >= kBegin && i < kEnd) ? 0 : 0xAB;
-    ASSERT_EQ(bytes[i], expected) << "at byte " << i;
+    ASSERT_EQ(hostBytes[i], expected) << "at byte " << i;
   }
 }
 
-} // namespace
-
-TEST(DriverCApi, CpuMemsetFillsRangeOnly) {
-  DeviceHandle device;
-  ASSERT_TRUE(makeCpuDevice(device));
-  expectMemsetFillsRangeOnly(device.get());
-}
-
-TEST(DriverCApi, AcceleratorMemsetFillsRangeOnly) {
-  if (M_DriverAcceleratorCount() == 0)
-    GTEST_SKIP() << "no accelerator on this host";
-  DeviceHandle device;
-  ASSERT_EQ(M_DriverAcceleratorDeviceCreate(0, device.receive()), M_DRIVER_OK)
-      << lastError();
-  expectMemsetFillsRangeOnly(device.get());
-}
-
-TEST(DriverCApi, MemsetValidatesItsArguments) {
-  DeviceHandle device;
-  ASSERT_TRUE(makeCpuDevice(device));
-  StreamHandle stream;
-  ASSERT_EQ(M_DriverStreamCreate(device.get(), stream.receive()), M_DRIVER_OK)
-      << lastError();
-  uint8_t bytes[16] = {};
-  EXPECT_EQ(M_DriverMemset(nullptr, bytes, 1, sizeof bytes),
-            M_DRIVER_INVALID_ARGUMENT);
-  EXPECT_EQ(M_DriverMemset(stream.get(), nullptr, 1, sizeof bytes),
-            M_DRIVER_INVALID_ARGUMENT);
-  EXPECT_EQ(M_DriverMemset(stream.get(), bytes, 1, 0),
-            M_DRIVER_INVALID_ARGUMENT);
-  EXPECT_FALSE(lastError().empty());
-  ASSERT_EQ(M_DriverStreamSynchronize(stream.get()), M_DRIVER_OK);
-  for (uint8_t byte : bytes)
-    EXPECT_EQ(byte, 0);
-
-  // See BatchCopyValidatesItsArguments for why the CPU backend adopts this.
-  StreamHandle adopted;
-  if (M_DriverStreamFromNativeHandle(device.get(),
-                                     reinterpret_cast<void *>(0x1234),
-                                     adopted.receive()) == M_DRIVER_OK) {
-    EXPECT_EQ(M_DriverMemset(adopted.get(), bytes, 1, sizeof bytes),
-              M_DRIVER_NOT_SUPPORTED);
-    EXPECT_FALSE(lastError().empty());
-  }
-}
-
-//===----------------------------------------------------------------------===//
-// Device-to-device batch copies
-//===----------------------------------------------------------------------===//
-
-namespace {
-
-/// Copies three disjoint pieces of one device buffer into another, at
-/// different offsets than they came from, with one batch.
-void expectDeviceToDeviceBatch(M_DriverDevice *device) {
+/// Copies three disjoint pieces of one device buffer into another, at other
+/// offsets than they came from, with one view batch.
+void expectViewBatch(M_DriverDevice *device) {
   constexpr uint64_t kBytes = 4096;
   std::vector<uint8_t> pattern(kBytes);
   for (size_t i = 0; i < kBytes; ++i)
     pattern[i] = static_cast<uint8_t>(i * 13 + 5);
 
   BufferHandle host;
-  ASSERT_EQ(M_DriverBufferAllocate(device, kBytes, /*pinned_host=*/true,
-                                   host.receive()),
-            M_DRIVER_OK)
-      << lastError();
-  void *hostAddress = nullptr;
-  ASSERT_EQ(M_DriverBufferPointer(host.get(), &hostAddress), M_DRIVER_OK);
-  std::memcpy(hostAddress, pattern.data(), kBytes);
-
+  uint8_t *hostBytes = allocatePinned(device, kBytes, host);
+  ASSERT_NE(hostBytes, nullptr);
   BufferHandle source;
   BufferHandle destination;
   for (BufferHandle *buffer : {&source, &destination})
@@ -2397,100 +2656,465 @@ void expectDeviceToDeviceBatch(M_DriverDevice *device) {
                                      buffer->receive()),
               M_DRIVER_OK)
         << lastError();
-  void *src = nullptr;
-  void *dst = nullptr;
-  ASSERT_EQ(M_DriverBufferPointer(source.get(), &src), M_DRIVER_OK);
-  ASSERT_EQ(M_DriverBufferPointer(destination.get(), &dst), M_DRIVER_OK);
-
   StreamHandle stream;
   ASSERT_EQ(M_DriverStreamCreate(device, stream.receive()), M_DRIVER_OK)
       << lastError();
   ASSERT_EQ(M_DriverStreamWaitForDevice(stream.get(), device), M_DRIVER_OK)
       << lastError();
-  ASSERT_EQ(M_DriverCopyHostToDevice(stream.get(), src, hostAddress, kBytes),
+
+  std::memcpy(hostBytes, pattern.data(), kBytes);
+  ASSERT_EQ(M_DriverCopyHostToBuffer(stream.get(), view(source, 0, kBytes),
+                                     hostBytes),
             M_DRIVER_OK)
       << lastError();
-  ASSERT_EQ(M_DriverStreamSynchronize(stream.get()), M_DRIVER_OK)
-      << lastError();
-  // Zero the destination so pieces the batch leaves alone read as 0.
-  std::memset(hostAddress, 0, kBytes);
-  ASSERT_EQ(M_DriverCopyHostToDevice(stream.get(), dst, hostAddress, kBytes),
+  ASSERT_EQ(M_DriverFillBuffer(stream.get(), view(destination, 0, kBytes), 0),
             M_DRIVER_OK)
       << lastError();
-  ASSERT_EQ(M_DriverStreamSynchronize(stream.get()), M_DRIVER_OK)
-      << lastError();
-  std::memset(hostAddress, 0x11, kBytes);
 
   struct Piece {
     uint64_t from, to, size;
   };
   const std::array<Piece, 3> pieces = {
       {{0, 2048, 512}, {1024, 0, 1000}, {3000, 3500, 96}}};
-  std::array<void *, 3> dsts{};
-  std::array<const void *, 3> srcs{};
-  std::array<uint64_t, 3> sizes{};
+  std::array<M_DriverBufferView, 3> dsts{};
+  std::array<M_DriverBufferView, 3> srcs{};
   std::vector<uint8_t> expected(kBytes, 0);
   for (size_t i = 0; i < pieces.size(); ++i) {
-    dsts[i] = static_cast<uint8_t *>(dst) + pieces[i].to;
-    srcs[i] = static_cast<const uint8_t *>(src) + pieces[i].from;
-    sizes[i] = pieces[i].size;
+    dsts[i] = view(destination, pieces[i].to, pieces[i].size);
+    srcs[i] = view(source, pieces[i].from, pieces[i].size);
     std::memcpy(expected.data() + pieces[i].to, pattern.data() + pieces[i].from,
                 pieces[i].size);
   }
-  ASSERT_EQ(M_DriverCopyBatch(stream.get(), M_DRIVER_COPY_DEVICE_TO_DEVICE,
-                              dsts.data(), srcs.data(), sizes.data(),
-                              pieces.size()),
+  ASSERT_EQ(M_DriverCopyBufferBatch(stream.get(), dsts.data(), srcs.data(),
+                                    pieces.size()),
             M_DRIVER_OK)
       << lastError();
-  ASSERT_EQ(M_DriverCopyDeviceToHost(stream.get(), hostAddress, dst, kBytes),
+  // The host buffer was the source of the first copy, so it is reused only
+  // after the stream has drained.
+  ASSERT_EQ(M_DriverStreamSynchronize(stream.get()), M_DRIVER_OK)
+      << lastError();
+  std::memset(hostBytes, 0x11, kBytes);
+  ASSERT_EQ(M_DriverCopyBufferToHost(stream.get(), hostBytes,
+                                     view(destination, 0, kBytes)),
             M_DRIVER_OK)
       << lastError();
   ASSERT_EQ(M_DriverStreamSynchronize(stream.get()), M_DRIVER_OK)
       << lastError();
-  EXPECT_EQ(std::memcmp(hostAddress, expected.data(), kBytes), 0);
+  EXPECT_EQ(std::memcmp(hostBytes, expected.data(), kBytes), 0);
+
+  // An empty batch enqueues nothing, so it needs no arrays.
+  EXPECT_EQ(M_DriverCopyBufferBatch(stream.get(), nullptr, nullptr, 0),
+            M_DRIVER_OK)
+      << lastError();
+}
+
+/// Copies three pieces from host memory into a device buffer at other offsets
+/// with one host-to-device view batch, then reads three pieces back into
+/// other host offsets with one device-to-host view batch, and checks the
+/// bytes on both sides and that the device bytes outside the pieces are
+/// untouched.
+void expectHostViewBatches(M_DriverDevice *device) {
+  constexpr uint64_t kBytes = 4096;
+  std::vector<uint8_t> pattern(kBytes);
+  for (size_t i = 0; i < kBytes; ++i)
+    pattern[i] = static_cast<uint8_t>(i * 17 + 3);
+
+  BufferHandle source;
+  uint8_t *sourceBytes = allocatePinned(device, kBytes, source);
+  ASSERT_NE(sourceBytes, nullptr);
+  BufferHandle readback;
+  uint8_t *readbackBytes = allocatePinned(device, kBytes, readback);
+  ASSERT_NE(readbackBytes, nullptr);
+  BufferHandle target;
+  ASSERT_EQ(M_DriverBufferAllocate(device, kBytes, /*pinned_host=*/false,
+                                   target.receive()),
+            M_DRIVER_OK)
+      << lastError();
+  StreamHandle stream;
+  ASSERT_EQ(M_DriverStreamCreate(device, stream.receive()), M_DRIVER_OK)
+      << lastError();
+  ASSERT_EQ(M_DriverStreamWaitForDevice(stream.get(), device), M_DRIVER_OK)
+      << lastError();
+  ASSERT_EQ(M_DriverFillBuffer(stream.get(), view(target, 0, kBytes), 0x5c),
+            M_DRIVER_OK)
+      << lastError();
+
+  std::memcpy(sourceBytes, pattern.data(), kBytes);
+  struct Piece {
+    uint64_t host, device, size;
+  };
+  const std::array<Piece, 3> loads = {
+      {{0, 2048, 512}, {1024, 0, 1000}, {3000, 3500, 96}}};
+  std::array<M_DriverBufferView, 3> dsts{};
+  std::array<const void *, 3> srcs{};
+  std::vector<uint8_t> expected(kBytes, 0x5c);
+  for (size_t i = 0; i < loads.size(); ++i) {
+    dsts[i] = view(target, loads[i].device, loads[i].size);
+    srcs[i] = sourceBytes + loads[i].host;
+    std::memcpy(expected.data() + loads[i].device,
+                pattern.data() + loads[i].host, loads[i].size);
+  }
+  ASSERT_EQ(M_DriverCopyHostToBufferBatch(stream.get(), dsts.data(),
+                                          srcs.data(), loads.size()),
+            M_DRIVER_OK)
+      << lastError();
+
+  const std::array<Piece, 3> offloads = {
+      {{100, 2048, 512}, {700, 0, 1000}, {4000, 3500, 96}}};
+  std::array<void *, 3> hostDsts{};
+  std::array<M_DriverBufferView, 3> deviceSrcs{};
+  std::memset(readbackBytes, 0x11, kBytes);
+  std::vector<uint8_t> expectedReadback(kBytes, 0x11);
+  for (size_t i = 0; i < offloads.size(); ++i) {
+    hostDsts[i] = readbackBytes + offloads[i].host;
+    deviceSrcs[i] = view(target, offloads[i].device, offloads[i].size);
+    std::memcpy(expectedReadback.data() + offloads[i].host,
+                expected.data() + offloads[i].device, offloads[i].size);
+  }
+  ASSERT_EQ(M_DriverCopyBufferToHostBatch(stream.get(), hostDsts.data(),
+                                          deviceSrcs.data(), offloads.size()),
+            M_DRIVER_OK)
+      << lastError();
+  ASSERT_EQ(M_DriverStreamSynchronize(stream.get()), M_DRIVER_OK)
+      << lastError();
+  EXPECT_EQ(std::memcmp(readbackBytes, expectedReadback.data(), kBytes), 0);
+
+  // The whole buffer reads back as the pieces over the fill.
+  std::memset(readbackBytes, 0, kBytes);
+  ASSERT_EQ(M_DriverCopyBufferToHost(stream.get(), readbackBytes,
+                                     view(target, 0, kBytes)),
+            M_DRIVER_OK)
+      << lastError();
+  ASSERT_EQ(M_DriverStreamSynchronize(stream.get()), M_DRIVER_OK)
+      << lastError();
+  EXPECT_EQ(std::memcmp(readbackBytes, expected.data(), kBytes), 0);
+
+  // An empty batch enqueues nothing, so it needs no arrays.
+  EXPECT_EQ(M_DriverCopyHostToBufferBatch(stream.get(), nullptr, nullptr, 0),
+            M_DRIVER_OK)
+      << lastError();
+  EXPECT_EQ(M_DriverCopyBufferToHostBatch(stream.get(), nullptr, nullptr, 0),
+            M_DRIVER_OK)
+      << lastError();
+}
+
+/// Expects every view entry point to refuse `bad` in each device-side role
+/// with `M_DRIVER_INVALID_ARGUMENT` and a message, pairing it with `good`
+/// where an entry point takes two views.
+void expectEveryEntryPointRefuses(M_DriverStream *stream,
+                                  const M_DriverBufferView &bad,
+                                  const M_DriverBufferView &good,
+                                  uint8_t *hostBytes, const char *label) {
+  auto expectRefused = [&](M_DriverStatus status, const char *call) {
+    EXPECT_EQ(status, M_DRIVER_INVALID_ARGUMENT) << label << ": " << call;
+    EXPECT_FALSE(lastError().empty()) << label << ": " << call;
+  };
+  expectRefused(M_DriverCopyHostToBuffer(stream, bad, hostBytes),
+                "M_DriverCopyHostToBuffer");
+  expectRefused(M_DriverCopyBufferToHost(stream, hostBytes, bad),
+                "M_DriverCopyBufferToHost");
+  expectRefused(M_DriverCopyBufferToBuffer(stream, bad, good),
+                "M_DriverCopyBufferToBuffer dst");
+  expectRefused(M_DriverCopyBufferToBuffer(stream, good, bad),
+                "M_DriverCopyBufferToBuffer src");
+  expectRefused(M_DriverCopyBufferPeer(stream, bad, good),
+                "M_DriverCopyBufferPeer dst");
+  expectRefused(M_DriverCopyBufferPeer(stream, good, bad),
+                "M_DriverCopyBufferPeer src");
+  expectRefused(M_DriverCopyBufferPeerUnordered(stream, bad, good),
+                "M_DriverCopyBufferPeerUnordered dst");
+  expectRefused(M_DriverCopyBufferPeerUnordered(stream, good, bad),
+                "M_DriverCopyBufferPeerUnordered src");
+  // The bad piece comes second, so the good one before it is refused too.
+  const std::array<M_DriverBufferView, 2> goods = {good, good};
+  const std::array<M_DriverBufferView, 2> badDst = {good, bad};
+  const std::array<M_DriverBufferView, 2> badSrc = {good, bad};
+  expectRefused(M_DriverCopyBufferBatch(stream, badDst.data(), goods.data(), 2),
+                "M_DriverCopyBufferBatch dst");
+  EXPECT_NE(lastError().find("piece 1"), std::string::npos) << lastError();
+  expectRefused(M_DriverCopyBufferBatch(stream, goods.data(), badSrc.data(), 2),
+                "M_DriverCopyBufferBatch src");
+  EXPECT_NE(lastError().find("piece 1"), std::string::npos) << lastError();
+  const std::array<const void *, 2> srcsHost = {hostBytes, hostBytes};
+  expectRefused(
+      M_DriverCopyHostToBufferBatch(stream, badDst.data(), srcsHost.data(), 2),
+      "M_DriverCopyHostToBufferBatch dst");
+  EXPECT_NE(lastError().find("piece 1"), std::string::npos) << lastError();
+  const std::array<void *, 2> dstsHost = {hostBytes, hostBytes};
+  expectRefused(
+      M_DriverCopyBufferToHostBatch(stream, dstsHost.data(), badSrc.data(), 2),
+      "M_DriverCopyBufferToHostBatch src");
+  EXPECT_NE(lastError().find("piece 1"), std::string::npos) << lastError();
+  expectRefused(M_DriverFillBuffer(stream, bad, 0xff), "M_DriverFillBuffer");
 }
 
 } // namespace
 
-TEST(DriverCApi, CpuBatchD2DSameDevice) {
+TEST(DriverCApi, CpuViewsRoundTripAtAnOffset) {
   DeviceHandle device;
   ASSERT_TRUE(makeCpuDevice(device));
-  expectDeviceToDeviceBatch(device.get());
+  expectViewRoundTrip(device.get());
 }
 
-TEST(DriverCApi, AcceleratorBatchD2DSameDevice) {
+TEST(DriverCApi, AcceleratorViewsRoundTripAtAnOffset) {
   if (M_DriverAcceleratorCount() == 0)
     GTEST_SKIP() << "no accelerator on this host";
   DeviceHandle device;
   ASSERT_EQ(M_DriverAcceleratorDeviceCreate(0, device.receive()), M_DRIVER_OK)
       << lastError();
-  expectDeviceToDeviceBatch(device.get());
+  expectViewRoundTrip(device.get());
 }
 
-TEST(DriverCApi, BatchD2DUnknownDirectionRejected) {
+TEST(DriverCApi, CpuFillBufferTouchesOnlyItsRange) {
   DeviceHandle device;
   ASSERT_TRUE(makeCpuDevice(device));
+  expectFillBufferTouchesOnlyItsRange(device.get());
+}
+
+TEST(DriverCApi, AcceleratorFillBufferTouchesOnlyItsRange) {
+  if (M_DriverAcceleratorCount() == 0)
+    GTEST_SKIP() << "no accelerator on this host";
+  DeviceHandle device;
+  ASSERT_EQ(M_DriverAcceleratorDeviceCreate(0, device.receive()), M_DRIVER_OK)
+      << lastError();
+  expectFillBufferTouchesOnlyItsRange(device.get());
+}
+
+TEST(DriverCApi, CpuViewBatchCopiesPieces) {
+  DeviceHandle device;
+  ASSERT_TRUE(makeCpuDevice(device));
+  expectViewBatch(device.get());
+}
+
+TEST(DriverCApi, CpuHostViewBatchesCopyPieces) {
+  DeviceHandle device;
+  ASSERT_TRUE(makeCpuDevice(device));
+  expectHostViewBatches(device.get());
+}
+
+TEST(DriverCApi, AcceleratorHostViewBatchesCopyPieces) {
+  if (M_DriverAcceleratorCount() == 0)
+    GTEST_SKIP() << "no accelerator on this host";
+  DeviceHandle device;
+  ASSERT_EQ(M_DriverAcceleratorDeviceCreate(0, device.receive()), M_DRIVER_OK)
+      << lastError();
+  expectHostViewBatches(device.get());
+}
+
+TEST(DriverCApi, AcceleratorViewBatchCopiesPieces) {
+  if (M_DriverAcceleratorCount() == 0)
+    GTEST_SKIP() << "no accelerator on this host";
+  DeviceHandle device;
+  ASSERT_EQ(M_DriverAcceleratorDeviceCreate(0, device.receive()), M_DRIVER_OK)
+      << lastError();
+  expectViewBatch(device.get());
+}
+
+/// Each range check is a status before anything is enqueued, so the
+/// destination keeps its bytes.
+TEST(DriverCApi, ViewsOutsideTheirBufferAreRefused) {
+  DeviceHandle device;
+  ASSERT_TRUE(makeCpuDevice(device));
+  constexpr uint64_t kBytes = 256;
+  BufferHandle host;
+  uint8_t *hostBytes = allocatePinned(device.get(), kBytes, host);
+  ASSERT_NE(hostBytes, nullptr);
+  BufferHandle target;
+  ASSERT_EQ(M_DriverBufferAllocate(device.get(), kBytes, /*pinned_host=*/false,
+                                   target.receive()),
+            M_DRIVER_OK)
+      << lastError();
   StreamHandle stream;
   ASSERT_EQ(M_DriverStreamCreate(device.get(), stream.receive()), M_DRIVER_OK)
       << lastError();
-  uint8_t dstBytes[8] = {};
-  const uint8_t srcBytes[8] = {1, 2, 3, 4, 5, 6, 7, 8};
-  void *dsts[1] = {dstBytes};
-  const void *srcs[1] = {srcBytes};
-  const uint64_t sizes[1] = {sizeof dstBytes};
-  EXPECT_EQ(M_DriverCopyBatch(stream.get(),
-                              static_cast<M_DriverCopyDirection>(3), dsts, srcs,
-                              sizes, 1),
+  std::memset(hostBytes, 0x5c, kBytes);
+  ASSERT_EQ(M_DriverCopyHostToBuffer(stream.get(), view(target, 0, kBytes),
+                                     hostBytes),
+            M_DRIVER_OK)
+      << lastError();
+  ASSERT_EQ(M_DriverStreamSynchronize(stream.get()), M_DRIVER_OK)
+      << lastError();
+  std::memset(hostBytes, 0xa3, kBytes);
+
+  const M_DriverBufferView good = view(target, 0, 16);
+  expectEveryEntryPointRefuses(stream.get(), view(target, kBytes - 15, 16),
+                               good, hostBytes, "one byte past the end");
+  EXPECT_NE(lastError().find("past the end"), std::string::npos) << lastError();
+  expectEveryEntryPointRefuses(stream.get(), view(target, kBytes + 1, 1), good,
+                               hostBytes, "offset past the end");
+  expectEveryEntryPointRefuses(stream.get(), view(target, UINT64_MAX, 2), good,
+                               hostBytes, "offset + size overflows");
+  expectEveryEntryPointRefuses(stream.get(), view(target, 0, UINT64_MAX), good,
+                               hostBytes, "size past the end");
+  expectEveryEntryPointRefuses(stream.get(), view(target, 0, 0), good,
+                               hostBytes, "size 0");
+  expectEveryEntryPointRefuses(stream.get(), M_DriverBufferView{nullptr, 0, 16},
+                               good, hostBytes, "null buffer");
+
+  // The two sides of a copy must have one size.
+  EXPECT_EQ(M_DriverCopyBufferToBuffer(stream.get(), view(target, 0, 16),
+                                       view(target, 64, 17)),
             M_DRIVER_INVALID_ARGUMENT);
-  EXPECT_FALSE(lastError().empty());
-  // Zero size pieces are still refused in the new direction.
-  const uint64_t zero[1] = {0};
-  EXPECT_EQ(M_DriverCopyBatch(stream.get(), M_DRIVER_COPY_DEVICE_TO_DEVICE,
-                              dsts, srcs, zero, 1),
+  EXPECT_NE(lastError().find("differs"), std::string::npos) << lastError();
+  EXPECT_EQ(M_DriverCopyBufferPeer(stream.get(), view(target, 0, 16),
+                                   view(target, 64, 17)),
             M_DRIVER_INVALID_ARGUMENT);
+  const M_DriverBufferView shortSrc = view(target, 64, 15);
+  EXPECT_EQ(M_DriverCopyBufferBatch(stream.get(), &good, &shortSrc, 1),
+            M_DRIVER_INVALID_ARGUMENT);
+
+  // The views are right; the other arguments are not.
+  EXPECT_EQ(M_DriverCopyHostToBuffer(nullptr, good, hostBytes),
+            M_DRIVER_INVALID_ARGUMENT);
+  EXPECT_EQ(M_DriverCopyHostToBuffer(stream.get(), good, nullptr),
+            M_DRIVER_INVALID_ARGUMENT);
+  EXPECT_EQ(M_DriverCopyBufferToHost(stream.get(), nullptr, good),
+            M_DRIVER_INVALID_ARGUMENT);
+  EXPECT_EQ(M_DriverCopyBufferBatch(stream.get(), nullptr, nullptr, 1),
+            M_DRIVER_INVALID_ARGUMENT);
+  const void *srcHost = hostBytes;
+  void *dstHost = hostBytes;
+  EXPECT_EQ(M_DriverCopyHostToBufferBatch(stream.get(), nullptr, &srcHost, 1),
+            M_DRIVER_INVALID_ARGUMENT);
+  EXPECT_EQ(M_DriverCopyBufferToHostBatch(stream.get(), &dstHost, nullptr, 1),
+            M_DRIVER_INVALID_ARGUMENT);
+  EXPECT_EQ(M_DriverCopyHostToBufferBatch(nullptr, &good, &srcHost, 1),
+            M_DRIVER_INVALID_ARGUMENT);
+  const std::array<const void *, 2> nullSrcHost = {hostBytes, nullptr};
+  const std::array<M_DriverBufferView, 2> twoGood = {good, good};
+  EXPECT_EQ(M_DriverCopyHostToBufferBatch(stream.get(), twoGood.data(),
+                                          nullSrcHost.data(), 2),
+            M_DRIVER_INVALID_ARGUMENT);
+  EXPECT_NE(lastError().find("piece 1 src_host"), std::string::npos)
+      << lastError();
+  const std::array<void *, 2> nullDstHost = {hostBytes, nullptr};
+  EXPECT_EQ(M_DriverCopyBufferToHostBatch(stream.get(), nullDstHost.data(),
+                                          twoGood.data(), 2),
+            M_DRIVER_INVALID_ARGUMENT);
+  EXPECT_NE(lastError().find("piece 1 dst_host"), std::string::npos)
+      << lastError();
+  EXPECT_EQ(M_DriverFillBuffer(nullptr, good, 0), M_DRIVER_INVALID_ARGUMENT);
+
+  // Nothing above reached the device.
+  ASSERT_EQ(M_DriverStreamSynchronize(stream.get()), M_DRIVER_OK)
+      << lastError();
+  std::memset(hostBytes, 0, kBytes);
+  ASSERT_EQ(M_DriverCopyBufferToHost(stream.get(), hostBytes,
+                                     view(target, 0, kBytes)),
+            M_DRIVER_OK)
+      << lastError();
+  ASSERT_EQ(M_DriverStreamSynchronize(stream.get()), M_DRIVER_OK)
+      << lastError();
+  for (uint64_t i = 0; i < kBytes; ++i)
+    ASSERT_EQ(hostBytes[i], 0x5c) << "at byte " << i;
+
+  // A view at the very end of the buffer is in range.
+  EXPECT_EQ(M_DriverFillBuffer(stream.get(), view(target, kBytes - 1, 1), 7),
+            M_DRIVER_OK)
+      << lastError();
+  ASSERT_EQ(M_DriverStreamSynchronize(stream.get()), M_DRIVER_OK)
+      << lastError();
+}
+
+/// A view's device side must be device memory: a pinned allocation and
+/// wrapped host memory are both refused in every role.
+TEST(DriverCApi, ViewsOfHostMemoryAreRefused) {
+  DeviceHandle device;
+  ASSERT_TRUE(makeCpuDevice(device));
+  constexpr uint64_t kBytes = 256;
+  BufferHandle host;
+  uint8_t *hostBytes = allocatePinned(device.get(), kBytes, host);
+  ASSERT_NE(hostBytes, nullptr);
+  std::vector<uint8_t> callerBytes(kBytes, 0);
+  BufferHandle wrapped;
+  ASSERT_EQ(M_DriverBufferFromPointer(device.get(), callerBytes.data(), kBytes,
+                                      /*is_host=*/true, wrapped.receive()),
+            M_DRIVER_OK)
+      << lastError();
+  BufferHandle target;
+  ASSERT_EQ(M_DriverBufferAllocate(device.get(), kBytes, /*pinned_host=*/false,
+                                   target.receive()),
+            M_DRIVER_OK)
+      << lastError();
+  StreamHandle stream;
+  ASSERT_EQ(M_DriverStreamCreate(device.get(), stream.receive()), M_DRIVER_OK)
+      << lastError();
+
+  const M_DriverBufferView good = view(target, 0, 16);
+  expectEveryEntryPointRefuses(stream.get(), view(host, 0, 16), good, hostBytes,
+                               "pinned host buffer");
+  EXPECT_NE(lastError().find("host memory"), std::string::npos) << lastError();
+  expectEveryEntryPointRefuses(stream.get(), view(wrapped, 0, 16), good,
+                               hostBytes, "wrapped host memory");
   ASSERT_EQ(M_DriverStreamSynchronize(stream.get()), M_DRIVER_OK);
-  for (uint8_t byte : dstBytes)
-    EXPECT_EQ(byte, 0);
+  EXPECT_EQ(callerBytes, std::vector<uint8_t>(kBytes, 0));
+
+  // The CPU backend adopts any non null handle as a queue of its own, which
+  // reaches the adopted stream path on a host with no vendor queue to hand
+  // over. A backend that adopts nothing, such as the HAL shim, has no adopted
+  // stream to refuse. The stream is refused before the views are checked, so
+  // a bad view still reads as the adopted stream.
+  const M_DriverBufferView bad = view(host, 0, 16);
+  StreamHandle adopted;
+  if (M_DriverStreamFromNativeHandle(device.get(),
+                                     reinterpret_cast<void *>(0x1234),
+                                     adopted.receive()) == M_DRIVER_OK) {
+    EXPECT_EQ(M_DriverCopyHostToBuffer(adopted.get(), bad, hostBytes),
+              M_DRIVER_NOT_SUPPORTED);
+    EXPECT_EQ(M_DriverCopyBufferToHost(adopted.get(), hostBytes, bad),
+              M_DRIVER_NOT_SUPPORTED);
+    EXPECT_EQ(M_DriverCopyBufferToBuffer(adopted.get(), bad, bad),
+              M_DRIVER_NOT_SUPPORTED);
+    EXPECT_EQ(M_DriverCopyBufferBatch(adopted.get(), &bad, &bad, 1),
+              M_DRIVER_NOT_SUPPORTED);
+    const void *srcHost = hostBytes;
+    void *dstHost = hostBytes;
+    EXPECT_EQ(M_DriverCopyHostToBufferBatch(adopted.get(), &bad, &srcHost, 1),
+              M_DRIVER_NOT_SUPPORTED);
+    EXPECT_EQ(M_DriverCopyBufferToHostBatch(adopted.get(), &dstHost, &bad, 1),
+              M_DRIVER_NOT_SUPPORTED);
+    EXPECT_EQ(M_DriverFillBuffer(adopted.get(), bad, 0),
+              M_DRIVER_NOT_SUPPORTED);
+    EXPECT_EQ(M_DriverCopyBufferPeer(adopted.get(), bad, bad),
+              M_DRIVER_NOT_SUPPORTED);
+    EXPECT_EQ(M_DriverCopyBufferPeerUnordered(adopted.get(), bad, bad),
+              M_DRIVER_NOT_SUPPORTED);
+  }
+}
+
+/// A view names its device, so a stream on another device, or another
+/// backend, is refused rather than handed memory it cannot address.
+TEST(DriverCApi, ViewsOnAnotherDeviceThanTheStreamAreRefused) {
+  if (M_DriverAcceleratorCount() == 0)
+    GTEST_SKIP() << "a second backend needs an accelerator";
+  DeviceHandle cpu;
+  ASSERT_TRUE(makeCpuDevice(cpu));
+  DeviceHandle accelerator;
+  ASSERT_EQ(M_DriverAcceleratorDeviceCreate(0, accelerator.receive()),
+            M_DRIVER_OK)
+      << lastError();
+  constexpr uint64_t kBytes = 256;
+  BufferHandle host;
+  uint8_t *hostBytes = allocatePinned(cpu.get(), kBytes, host);
+  ASSERT_NE(hostBytes, nullptr);
+  BufferHandle onAccelerator;
+  ASSERT_EQ(M_DriverBufferAllocate(accelerator.get(), kBytes,
+                                   /*pinned_host=*/false,
+                                   onAccelerator.receive()),
+            M_DRIVER_OK)
+      << lastError();
+  BufferHandle onCpu;
+  ASSERT_EQ(M_DriverBufferAllocate(cpu.get(), kBytes, /*pinned_host=*/false,
+                                   onCpu.receive()),
+            M_DRIVER_OK)
+      << lastError();
+  StreamHandle cpuStream;
+  ASSERT_EQ(M_DriverStreamCreate(cpu.get(), cpuStream.receive()), M_DRIVER_OK)
+      << lastError();
+  expectEveryEntryPointRefuses(cpuStream.get(), view(onAccelerator, 0, 16),
+                               view(onCpu, 0, 16), hostBytes,
+                               "accelerator buffer on a CPU stream");
+  ASSERT_EQ(M_DriverStreamSynchronize(cpuStream.get()), M_DRIVER_OK);
 }
 
 //===----------------------------------------------------------------------===//
@@ -2617,6 +3241,267 @@ TEST(DriverCApi, AcceleratorAllocatorMemoryInfoMatchesContext) {
   if (before != M_DRIVER_MEMORY_UNKNOWN && after != M_DRIVER_MEMORY_UNKNOWN)
     EXPECT_LE(after, before);
 }
+
+namespace {
+
+/// The query's answer equals the device's own. The legacy and HAL fallbacks
+/// report the device's total memory, so a backend without a lower limit
+/// answers that rather than failing.
+void expectMaxSingleAllocationSizeMatchesDevice(M_DriverDevice *device,
+                                                DeviceContext &context) {
+  ErrorOr<size_t> expected = context.device().maxSingleAllocationSize();
+  uint64_t max = 0;
+  if (expected.isError()) {
+    EXPECT_EQ(M_DriverDeviceMaxSingleAllocationSize(device, &max),
+              M_DRIVER_RUNTIME_ERROR);
+    return;
+  }
+  ASSERT_EQ(M_DriverDeviceMaxSingleAllocationSize(device, &max), M_DRIVER_OK)
+      << lastError();
+  EXPECT_EQ(max, static_cast<uint64_t>(*expected));
+  EXPECT_EQ(M_DriverDeviceMaxSingleAllocationSize(device, nullptr),
+            M_DRIVER_INVALID_ARGUMENT);
+}
+
+} // namespace
+
+TEST(DriverCApi, CpuMaxSingleAllocationSizeMatchesDevice) {
+  DeviceHandle device;
+  ASSERT_TRUE(makeCpuDevice(device));
+  ErrorOr<DeviceContextRef> context =
+      DeviceContext::getOrCreate(M::Driver::Device::cpuAPI, 0);
+  ASSERT_FALSE(context.isError()) << context.getError();
+  expectMaxSingleAllocationSizeMatchesDevice(device.get(), **context);
+  EXPECT_EQ(M_DriverDeviceMaxSingleAllocationSize(nullptr, nullptr),
+            M_DRIVER_INVALID_ARGUMENT);
+}
+
+TEST(DriverCApi, AcceleratorMaxSingleAllocationSizeMatchesDevice) {
+  if (M_DriverAcceleratorCount() == 0)
+    GTEST_SKIP() << "no accelerator on this host";
+  DeviceHandle device;
+  ASSERT_EQ(M_DriverAcceleratorDeviceCreate(0, device.receive()), M_DRIVER_OK)
+      << lastError();
+  ErrorOr<DeviceContextRef> context =
+      DeviceContext::getOrCreate(M::Driver::Device::gpuAPI, 0);
+  ASSERT_FALSE(context.isError()) << context.getError();
+  expectMaxSingleAllocationSizeMatchesDevice(device.get(), **context);
+}
+
+#if MODULAR_HAL_DEVICE_CONTEXT
+TEST(DriverCApi, ReservedBuffersAreNotSupportedInAHalBuild) {
+  DeviceHandle device;
+  ASSERT_TRUE(makeCpuDevice(device));
+  BufferHandle reserved;
+  uint64_t value = 0;
+  EXPECT_EQ(
+      M_DriverBufferCreateReserved(device.get(), 1 << 20, reserved.receive()),
+      M_DRIVER_NOT_SUPPORTED);
+  EXPECT_EQ(M_DriverDeviceCommitGranularity(device.get(), &value),
+            M_DRIVER_NOT_SUPPORTED);
+  EXPECT_EQ(M_DriverDeviceAllocatorHeadroom(device.get(), &value),
+            M_DRIVER_NOT_SUPPORTED);
+}
+#else
+TEST(DriverCApi, CpuCannotReserve) {
+  DeviceHandle device;
+  ASSERT_TRUE(makeCpuDevice(device));
+  BufferHandle reserved;
+  uint64_t value = 0;
+  EXPECT_EQ(
+      M_DriverBufferCreateReserved(device.get(), 1 << 20, reserved.receive()),
+      M_DRIVER_NOT_SUPPORTED);
+  EXPECT_EQ(M_DriverDeviceAllocatorHeadroom(device.get(), &value),
+            M_DRIVER_NOT_SUPPORTED);
+
+  // A buffer that is not reserved is committed in full.
+  BufferHandle plain;
+  ASSERT_EQ(M_DriverBufferAllocate(device.get(), 4096, /*pinned_host=*/false,
+                                   plain.receive()),
+            M_DRIVER_OK)
+      << lastError();
+  ASSERT_EQ(M_DriverBufferCommittedSize(plain.get(), &value), M_DRIVER_OK);
+  EXPECT_EQ(value, 4096u);
+  EXPECT_EQ(M_DriverBufferCommit(plain.get(), 0, 4096),
+            M_DRIVER_INVALID_ARGUMENT);
+}
+
+TEST(DriverCApi, ReservedBufferCommitsAndDecommitsInPlace) {
+  if (M_DriverAcceleratorCount() == 0)
+    GTEST_SKIP() << "no accelerator on this host";
+  DeviceHandle device;
+  ASSERT_EQ(M_DriverAcceleratorDeviceCreate(0, device.receive()), M_DRIVER_OK);
+  uint64_t gran = 0, headroom = 0;
+  if (M_DriverDeviceAllocatorHeadroom(device.get(), &headroom) ==
+      M_DRIVER_NOT_SUPPORTED)
+    GTEST_SKIP() << "the memory manager cannot hand memory back: "
+                 << lastError();
+  ASSERT_EQ(M_DriverDeviceCommitGranularity(device.get(), &gran), M_DRIVER_OK);
+  ASSERT_GT(gran, 0u);
+
+  BufferHandle tooBig;
+  EXPECT_EQ(
+      M_DriverBufferCreateReserved(device.get(), UINT64_MAX, tooBig.receive()),
+      M_DRIVER_INVALID_ARGUMENT);
+
+  BufferHandle reserved;
+  ASSERT_EQ(M_DriverBufferCreateReserved(device.get(), 3 * gran + 1,
+                                         reserved.receive()),
+            M_DRIVER_OK)
+      << lastError();
+  uint64_t value = 0;
+  ASSERT_EQ(M_DriverBufferByteSize(reserved.get(), &value), M_DRIVER_OK);
+  EXPECT_EQ(value, 4 * gran);
+  ASSERT_EQ(M_DriverBufferCommittedSize(reserved.get(), &value), M_DRIVER_OK);
+  EXPECT_EQ(value, 0u);
+
+  EXPECT_EQ(M_DriverBufferCommit(reserved.get(), 1, gran),
+            M_DRIVER_INVALID_ARGUMENT);
+  EXPECT_EQ(M_DriverBufferCommit(reserved.get(), 4 * gran, gran),
+            M_DRIVER_INVALID_ARGUMENT);
+  ASSERT_EQ(M_DriverBufferCommit(reserved.get(), 0, 2 * gran), M_DRIVER_OK)
+      << lastError();
+  ASSERT_EQ(M_DriverBufferCommit(reserved.get(), 0, 2 * gran), M_DRIVER_OK)
+      << lastError();
+  ASSERT_EQ(M_DriverBufferCommittedSize(reserved.get(), &value), M_DRIVER_OK);
+  EXPECT_EQ(value, 2 * gran);
+
+  // The committed bytes hold data.
+  StreamHandle stream;
+  ASSERT_EQ(M_DriverStreamCreate(device.get(), stream.receive()), M_DRIVER_OK);
+  std::vector<uint8_t> source(gran, 0x5A), back(gran, 0);
+  ASSERT_EQ(M_DriverCopyHostToBuffer(
+                stream.get(), M_DriverBufferView{reserved.get(), gran, gran},
+                source.data()),
+            M_DRIVER_OK)
+      << lastError();
+  ASSERT_EQ(
+      M_DriverCopyBufferToHost(stream.get(), back.data(),
+                               M_DriverBufferView{reserved.get(), gran, gran}),
+      M_DRIVER_OK)
+      << lastError();
+  ASSERT_EQ(M_DriverStreamSynchronize(stream.get()), M_DRIVER_OK);
+  EXPECT_EQ(back, source);
+
+  ASSERT_EQ(M_DriverBufferDecommit(reserved.get(), gran, gran), M_DRIVER_OK)
+      << lastError();
+  ASSERT_EQ(M_DriverBufferCommittedSize(reserved.get(), &value), M_DRIVER_OK);
+  EXPECT_EQ(value, gran);
+}
+
+// Reserved buffers commit in the memory manager's arena page, not the
+// device's minimum mapping granularity, so a large pool stays within the
+// process's mapping limit.
+TEST(DriverCApi, ReservedBuffersCommitInArenaPages) {
+  if (M_DriverAcceleratorCount() == 0)
+    GTEST_SKIP() << "no accelerator on this host";
+  DeviceHandle device;
+  ASSERT_EQ(M_DriverAcceleratorDeviceCreate(0, device.receive()), M_DRIVER_OK);
+  uint64_t gran = 0, headroom = 0;
+  if (M_DriverDeviceAllocatorHeadroom(device.get(), &headroom) ==
+      M_DRIVER_NOT_SUPPORTED)
+    GTEST_SKIP() << "the memory manager cannot hand memory back: "
+                 << lastError();
+  ASSERT_EQ(M_DriverDeviceCommitGranularity(device.get(), &gran), M_DRIVER_OK);
+
+  ErrorOr<DeviceContextRef> ctx =
+      DeviceContext::getOrCreate(M::Driver::Device::gpuAPI, 0);
+  ASSERT_FALSE(ctx.isError()) << ctx.getError();
+  ErrorOr<size_t> minGran = (*ctx)->device().vmmGranularity();
+  ASSERT_FALSE(minGran.isError()) << minGran.getError();
+  const size_t page =
+      DeviceContextInternal::memoryManager((*ctx)->device()).vmmPageSize();
+  if (page <= *minGran)
+    GTEST_SKIP() << "the arena page is no larger than the mapping granularity";
+  EXPECT_EQ(gran, (page + *minGran - 1) / *minGran * *minGran);
+
+  // A reservation rounds up to a whole arena page, and a commit smaller than
+  // one is refused.
+  BufferHandle reserved;
+  ASSERT_EQ(
+      M_DriverBufferCreateReserved(device.get(), *minGran, reserved.receive()),
+      M_DRIVER_OK)
+      << lastError();
+  uint64_t value = 0;
+  ASSERT_EQ(M_DriverBufferByteSize(reserved.get(), &value), M_DRIVER_OK);
+  EXPECT_EQ(value, gran);
+  EXPECT_EQ(M_DriverBufferCommit(reserved.get(), 0, *minGran),
+            M_DRIVER_INVALID_ARGUMENT);
+  ASSERT_EQ(M_DriverBufferCommit(reserved.get(), 0, gran), M_DRIVER_OK)
+      << lastError();
+  ASSERT_EQ(M_DriverBufferCommittedSize(reserved.get(), &value), M_DRIVER_OK);
+  EXPECT_EQ(value, gran);
+}
+
+TEST(DriverCApi, CommitTakesBudgetUntilDecommitOrRelease) {
+  if (M_DriverAcceleratorCount() == 0)
+    GTEST_SKIP() << "no accelerator on this host";
+  DeviceHandle device;
+  ASSERT_EQ(M_DriverAcceleratorDeviceCreate(0, device.receive()), M_DRIVER_OK);
+  uint64_t before = 0;
+  if (M_DriverDeviceAllocatorHeadroom(device.get(), &before) ==
+      M_DRIVER_NOT_SUPPORTED)
+    GTEST_SKIP() << "the memory manager cannot hand memory back: "
+                 << lastError();
+  uint64_t gran = 0;
+  ASSERT_EQ(M_DriverDeviceCommitGranularity(device.get(), &gran), M_DRIVER_OK);
+
+  // More than the whole budget never fits, and the refusal changes nothing.
+  // Other tests share the device's memory manager, so this must not leak
+  // budget.
+  uint64_t budget = 0;
+  ASSERT_EQ(M_DriverDeviceAllocatorMemoryInfo(device.get(), &budget, nullptr),
+            M_DRIVER_OK);
+  {
+    BufferHandle huge;
+    ASSERT_EQ(M_DriverBufferCreateReserved(device.get(), budget + gran,
+                                           huge.receive()),
+              M_DRIVER_OK)
+        << lastError();
+    uint64_t size = 0;
+    ASSERT_EQ(M_DriverBufferByteSize(huge.get(), &size), M_DRIVER_OK);
+    EXPECT_EQ(M_DriverBufferCommit(huge.get(), 0, size),
+              M_DRIVER_OUT_OF_MEMORY);
+    uint64_t committed = 1;
+    ASSERT_EQ(M_DriverBufferCommittedSize(huge.get(), &committed), M_DRIVER_OK);
+    EXPECT_EQ(committed, 0u);
+  }
+
+  uint64_t during = 0;
+  {
+    BufferHandle reserved;
+    ASSERT_EQ(M_DriverBufferCreateReserved(device.get(), 3 * gran,
+                                           reserved.receive()),
+              M_DRIVER_OK)
+        << lastError();
+    // Headroom is a lower bound: memory the context caches counts as held
+    // until a commit returns it. The first commit returns it, so headroom
+    // read after it moves only by what later calls take or give back.
+    ASSERT_EQ(M_DriverBufferCommit(reserved.get(), 0, gran), M_DRIVER_OK)
+        << lastError();
+    ASSERT_EQ(M_DriverDeviceAllocatorHeadroom(device.get(), &before),
+              M_DRIVER_OK);
+    ASSERT_GT(before, 2 * gran);
+    ASSERT_EQ(M_DriverBufferCommit(reserved.get(), gran, 2 * gran), M_DRIVER_OK)
+        << lastError();
+    ASSERT_EQ(M_DriverDeviceAllocatorHeadroom(device.get(), &during),
+              M_DRIVER_OK);
+    EXPECT_EQ(during + 2 * gran, before);
+
+    // Decommitting gives its bytes back.
+    ASSERT_EQ(M_DriverBufferDecommit(reserved.get(), gran, gran), M_DRIVER_OK)
+        << lastError();
+    uint64_t afterDecommit = 0;
+    ASSERT_EQ(M_DriverDeviceAllocatorHeadroom(device.get(), &afterDecommit),
+              M_DRIVER_OK);
+    EXPECT_EQ(afterDecommit, during + gran);
+  }
+  // The buffer gave back the two pages it still held when it went.
+  uint64_t after = 0;
+  ASSERT_EQ(M_DriverDeviceAllocatorHeadroom(device.get(), &after), M_DRIVER_OK);
+  EXPECT_EQ(after, during + 3 * gran);
+}
+#endif
 
 #if MODULAR_HAL_DEVICE_CONTEXT
 TEST(DriverCApi, AllocatorStatsAreNotSupportedInAHalBuild) {
@@ -2818,12 +3703,10 @@ TEST(DriverCApi, HostFunctionRunsAfterPriorWork) {
                                    filled.receive()),
             M_DRIVER_OK)
       << lastError();
-  void *filledAddress = nullptr;
-  ASSERT_EQ(M_DriverBufferPointer(filled.get(), &filledAddress), M_DRIVER_OK);
   ASSERT_EQ(M_DriverStreamWaitForDevice(stream.get(), device.get()),
             M_DRIVER_OK);
-  ASSERT_EQ(M_DriverCopyHostToDevice(stream.get(), filledAddress, hostAddress,
-                                     kBytes),
+  ASSERT_EQ(M_DriverCopyHostToBuffer(stream.get(), view(filled, 0, kBytes),
+                                     hostAddress),
             M_DRIVER_OK)
       << lastError();
   ASSERT_EQ(M_DriverStreamSynchronize(stream.get()), M_DRIVER_OK);
@@ -2832,8 +3715,8 @@ TEST(DriverCApi, HostFunctionRunsAfterPriorWork) {
   HostCopy copy;
   copy.from = hostAddress;
   copy.into.assign(kBytes, 0);
-  ASSERT_EQ(M_DriverCopyDeviceToHost(stream.get(), hostAddress, filledAddress,
-                                     kBytes),
+  ASSERT_EQ(M_DriverCopyBufferToHost(stream.get(), hostAddress,
+                                     view(filled, 0, kBytes)),
             M_DRIVER_OK)
       << lastError();
   const M_DriverStatus status =

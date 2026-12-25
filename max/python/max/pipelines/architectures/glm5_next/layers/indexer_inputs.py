@@ -48,13 +48,19 @@ class KpoolTailReplayInputs(NamedTuple):
     """
 
     k: Tensor
-    """``[total_tokens, index_head_dim]`` layer-normed keys."""
+    """``[total_tokens, index_head_dim]`` layer-normed keys, or raw ones
+    with ``k_norm_weight`` set."""
     gate: Tensor
     """``[total_tokens, index_head_dim]`` compression-gate scores."""
-    tail: Tensor
-    """The tail ring, every sparse layer's rows."""
     slot_idx: Tensor
     """``[batch]`` ring rows of this layer."""
     cache_lengths: Tensor
     """``[batch]`` cached-prefix length the call ran at."""
     kpool: int
+    k_norm_weight: Tensor | None = None
+    """The key norm's scale when ``k`` holds raw keys, which the seed then
+    norms itself; see :func:`~max.nn._graph_ops.mla_kpool_seed_tail`."""
+    k_norm_bias: Tensor | None = None
+    """The key norm's shift, with ``k_norm_weight``."""
+    k_norm_epsilon: float | None = None
+    """The key norm's epsilon, with ``k_norm_weight``."""

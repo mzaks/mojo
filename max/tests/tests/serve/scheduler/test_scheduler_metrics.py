@@ -16,7 +16,7 @@ import json
 import logging
 import queue
 import re
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, call, patch
@@ -38,8 +38,6 @@ from max.pipelines.modeling.types import (
     CompletedBatchStats,
     TextGenerationInputs,
 )
-from max.serve.scheduler.decode_scheduler import DecodeScheduler
-from max.serve.scheduler.prefill_scheduler import PrefillScheduler
 from max.serve.scheduler.utils import (
     BatchMetrics,
     SchedulerLogger,
@@ -48,7 +46,6 @@ from max.serve.scheduler.utils import (
 from pythonjsonlogger import jsonlogger
 from tests.serve.scheduler.common import (
     FakeOverlapPipeline,
-    create_jenga_kv_cache,
     create_paged_scheduler,
     enqueue_request,
 )
@@ -526,6 +523,7 @@ def test_dkv_peer_counters_are_silent_without_a_tier() -> None:
     mock_metrics.dkv_settle_queue_depth.assert_not_called()
     mock_metrics.dkv_settle_jobs_finished.assert_not_called()
     mock_metrics.dkv_owner_releases_halted.assert_not_called()
+    mock_metrics.dkv_offloads_capacity_refused.assert_not_called()
 
     extra = metrics.to_log_extra()
     assert "dkv_peer_loads" not in extra
@@ -548,9 +546,11 @@ def test_dkv_settle_metrics_reach_the_log_and_the_published_metrics() -> None:
         dkv_settle_queue_oldest_age_ms=2.5,
         dkv_settle_jobs_finished=9,
         dkv_owner_releases_halted=1,
+        dkv_offloads_capacity_refused=4,
     )
 
     extra = metrics.to_log_extra()
+    assert extra["dkv_offloads_capacity_refused"] == 4
     assert extra["dkv_settle_queue_depth"] == 3
     assert extra["dkv_settle_queue_oldest_age_ms"] == 2.5
     assert extra["dkv_settle_jobs_finished"] == 9
@@ -563,6 +563,7 @@ def test_dkv_settle_metrics_reach_the_log_and_the_published_metrics() -> None:
     mock_metrics.dkv_settle_queue_oldest_age_ms.assert_called_once_with(2.5)
     mock_metrics.dkv_settle_jobs_finished.assert_called_once_with(9)
     mock_metrics.dkv_owner_releases_halted.assert_called_once_with(1)
+    mock_metrics.dkv_offloads_capacity_refused.assert_called_once_with(4)
 
 
 def test_dkv_peer_counters_carry_their_values_to_every_surface() -> None:
@@ -2242,6 +2243,62 @@ def test_connector_load_failures_are_silent_while_none_fail() -> None:
     assert "connector_load_failures" not in metrics.to_log_extra()
 
 
+def test_create_carries_connector_quarantined_blocks_through() -> None:
+    """The managers' quarantined block count reaches the batch."""
+    kv_cache = MagicMock()
+    kv_cache.block_count.return_value = BlockCount(free=60, total=100)
+    kv_cache.pressure_pct.return_value = 40.0
+    kv_cache.host_byte_count.return_value = ByteCount(free=0, total=0)
+    kv_cache.disk_byte_count.return_value = ByteCount(free=0, total=0)
+    kv_cache.take_metrics_aggregated.return_value = KVCacheMetrics(
+        connector_quarantined_blocks=12
+    )
+
+    metrics = BatchMetrics.create(
+        sch_config=_mock_sch_config(),
+        inputs=_mock_inputs(batch_size=1, batch_type=BatchType.TG),
+        kv_cache=kv_cache,
+        batch_creation_time_s=0.001,
+        batch_execution_time_s=0.1,
+        num_pending_reqs=0,
+        num_terminated_reqs=0,
+        total_preemption_count=0,
+    )
+
+    assert metrics.connector_quarantined_blocks == 12
+
+
+def test_connector_quarantined_blocks_are_sent_wherever_dkv_is_attached() -> (
+    None
+):
+    """The level is sent with dKV attached, zero included, so a dashboard
+    has the series before the first block is held."""
+    for held in (0, 12):
+        metrics = _make_metrics(
+            dkv_total_clients=1, connector_quarantined_blocks=held
+        )
+
+        with patch("max.serve.scheduler.utils.METRICS") as mock_metrics:
+            metrics.publish_metrics()
+
+        mock_metrics.cache_connector_quarantined_blocks.assert_called_once_with(
+            held
+        )
+        assert metrics.to_log_extra()["connector_quarantined_blocks"] == held
+
+
+def test_connector_quarantined_blocks_are_silent_without_dkv_or_any_held() -> (
+    None
+):
+    metrics = _make_metrics()
+
+    with patch("max.serve.scheduler.utils.METRICS") as mock_metrics:
+        metrics.publish_metrics()
+
+    mock_metrics.cache_connector_quarantined_blocks.assert_not_called()
+    assert "connector_quarantined_blocks" not in metrics.to_log_extra()
+
+
 def test_create_carries_dkv_fail_open_counters_through() -> None:
     """The connector's fail-open counts reach the batch, with no host tier."""
     kv_cache = MagicMock()
@@ -2254,6 +2311,8 @@ def test_create_carries_dkv_fail_open_counters_through() -> None:
         dkv_prepare_load_degraded=1,
         dkv_load_with_plan_degraded=2,
         dkv_load_with_plan_expired=3,
+        dkv_expired_leases_released=4,
+        dkv_expired_lease_keys_released=400,
     )
 
     metrics = BatchMetrics.create(
@@ -2270,6 +2329,8 @@ def test_create_carries_dkv_fail_open_counters_through() -> None:
     assert metrics.dkv_prepare_load_degraded == 1
     assert metrics.dkv_load_with_plan_degraded == 2
     assert metrics.dkv_load_with_plan_expired == 3
+    assert metrics.dkv_expired_leases_released == 4
+    assert metrics.dkv_expired_lease_keys_released == 400
 
 
 def test_dkv_fail_open_counters_reach_the_log_and_the_counters() -> None:
@@ -2280,6 +2341,8 @@ def test_dkv_fail_open_counters_reach_the_log_and_the_counters() -> None:
         dkv_prepare_load_degraded=4,
         dkv_load_with_plan_degraded=5,
         dkv_load_with_plan_expired=6,
+        dkv_expired_leases_released=7,
+        dkv_expired_lease_keys_released=700,
     )
 
     with patch("max.serve.scheduler.utils.METRICS") as mock_metrics:
@@ -2288,10 +2351,14 @@ def test_dkv_fail_open_counters_reach_the_log_and_the_counters() -> None:
     mock_metrics.dkv_prepare_load_degraded.assert_called_once_with(4)
     mock_metrics.dkv_load_with_plan_degraded.assert_called_once_with(5)
     mock_metrics.dkv_load_with_plan_expired.assert_called_once_with(6)
+    mock_metrics.dkv_expired_leases_released.assert_called_once_with(7)
+    mock_metrics.dkv_expired_lease_keys_released.assert_called_once_with(700)
     extra = metrics.to_log_extra()
     assert extra["dkv_prepare_load_degraded"] == 4
     assert extra["dkv_load_with_plan_degraded"] == 5
     assert extra["dkv_load_with_plan_expired"] == 6
+    assert extra["dkv_expired_leases_released"] == 7
+    assert extra["dkv_expired_lease_keys_released"] == 700
 
 
 def test_dkv_fail_open_counters_are_silent_without_a_tier() -> None:
@@ -2303,10 +2370,16 @@ def test_dkv_fail_open_counters_are_silent_without_a_tier() -> None:
     mock_metrics.dkv_prepare_load_degraded.assert_not_called()
     mock_metrics.dkv_load_with_plan_degraded.assert_not_called()
     mock_metrics.dkv_load_with_plan_expired.assert_not_called()
+    mock_metrics.dkv_expired_leases_released.assert_not_called()
+    mock_metrics.dkv_expired_lease_keys_released.assert_not_called()
     mock_metrics.dkv_peer_rounds_while_degraded.assert_not_called()
     mock_metrics.dkv_own_runs_short_of_hint.assert_not_called()
     mock_metrics.dkv_split_loads.assert_not_called()
     mock_metrics.dkv_overlapped_peer_lookups.assert_not_called()
+    mock_metrics.dkv_overlap_reads_moved_by_probe.assert_not_called()
+    mock_metrics.dkv_overlap_blocks_moved_by_probe.assert_not_called()
+    mock_metrics.dkv_own_runs_short_of_probe.assert_not_called()
+    mock_metrics.dkv_own_run_blocks_short_of_probe.assert_not_called()
     mock_metrics.dkv_peer_writeback_blocks.assert_not_called()
     mock_metrics.dkv_peer_writeback_blocks_evicted.assert_not_called()
     mock_metrics.dkv_peer_writeback_blocks_dropped.assert_not_called()
@@ -2413,6 +2486,10 @@ def test_dkv_overlapped_lookup_counters_reach_the_log_and_the_counters() -> (
         dkv_own_runs_short_of_hint=2,
         dkv_split_loads=3,
         dkv_overlapped_peer_lookups=4,
+        dkv_overlap_reads_moved_by_probe=6,
+        dkv_overlap_blocks_moved_by_probe=8,
+        dkv_own_runs_short_of_probe=7,
+        dkv_own_run_blocks_short_of_probe=9,
         dkv_hinted_lookups=5,
         dkv_hinted_lookup_ms_total=12.5,
     )
@@ -2433,12 +2510,20 @@ def test_dkv_overlapped_lookup_counters_reach_the_log_and_the_counters() -> (
     mock_metrics.dkv_own_runs_short_of_hint.assert_called_once_with(2)
     mock_metrics.dkv_split_loads.assert_called_once_with(3)
     mock_metrics.dkv_overlapped_peer_lookups.assert_called_once_with(4)
+    mock_metrics.dkv_overlap_reads_moved_by_probe.assert_called_once_with(6)
+    mock_metrics.dkv_overlap_blocks_moved_by_probe.assert_called_once_with(8)
+    mock_metrics.dkv_own_runs_short_of_probe.assert_called_once_with(7)
+    mock_metrics.dkv_own_run_blocks_short_of_probe.assert_called_once_with(9)
     mock_metrics.dkv_hinted_lookups.assert_called_once_with(5)
     mock_metrics.dkv_hinted_lookup_latency.assert_called_once_with(2.5)
     extra = metrics.to_log_extra()
     assert extra["dkv_own_runs_short_of_hint"] == 2
     assert extra["dkv_split_loads"] == 3
     assert extra["dkv_overlapped_peer_lookups"] == 4
+    assert extra["dkv_overlap_reads_moved_by_probe"] == 6
+    assert extra["dkv_overlap_blocks_moved_by_probe"] == 8
+    assert extra["dkv_own_runs_short_of_probe"] == 7
+    assert extra["dkv_own_run_blocks_short_of_probe"] == 9
     assert extra["dkv_hinted_lookups"] == 5
     assert extra["dkv_hinted_lookup_avg_ms"] == 2.5
 
@@ -2841,79 +2926,6 @@ def test_sync_executor_interval_excludes_advancement_and_response_publication() 
     step_metrics.scheduler_batch_step_time.assert_called_once_with(
         3250.0, batch_type="CE"
     )
-
-
-@pytest.mark.parametrize("role", ["prefill", "decode"])
-def test_disaggregated_executor_interval_excludes_advancement(
-    role: str,
-) -> None:
-    scheduler, requests = create_paged_scheduler(
-        max_seq_len=17,
-        num_blocks=64,
-        max_batch_size=4,
-        page_size=8,
-        kv_cache=create_jenga_kv_cache(
-            num_blocks=64, max_seq_len=17, max_batch_size=4, page_size=8
-        ),
-    )
-    actor: PrefillScheduler | DecodeScheduler
-    # The transfer engine is a GPU/NIXL boundary; scheduler state is real.
-    with patch(
-        f"max.serve.scheduler.{role}_scheduler.KVTransferEngine.from_paged_kv_cache"
-    ):
-        if role == "prefill":
-            actor = PrefillScheduler(
-                pipeline=scheduler.pipeline,
-                scheduler_config=scheduler.scheduler_config,
-                kv_cache=scheduler.batch_constructor.kv_cache,
-                dispatcher=MagicMock(),
-            )
-        else:
-            actor = DecodeScheduler(
-                pipeline=scheduler.pipeline,
-                scheduler_config=scheduler.scheduler_config,
-                kv_cache=scheduler.batch_constructor.kv_cache,
-                request_queue=scheduler.request_queue,
-                response_queue=scheduler.response_queue,
-                cancel_queue=scheduler.cancel_queue,
-                dispatcher=MagicMock(),
-            )
-    actor.batch_constructor = scheduler.batch_constructor
-    enqueue_request(requests, prompt_len=16, max_seq_len=17)
-    scheduler._retrieve_pending_requests()
-    inputs = actor.batch_constructor.construct_batch()
-    clock = [0.0]
-    execute = actor.pipeline.execute
-    advance = actor.batch_constructor.advance_requests
-
-    def timed_execute(batch: Any) -> Any:
-        outputs = execute(batch)
-        clock[0] += 0.25
-        return outputs
-
-    def delayed_advance(batch: Any) -> None:
-        advance(batch)
-        clock[0] += 10.0
-
-    with (
-        patch.object(actor, "initiate_transfer_and_send_reply")
-        if isinstance(actor, PrefillScheduler)
-        else nullcontext(),
-        patch(
-            f"max.serve.scheduler.{role}_scheduler.time",
-            SimpleNamespace(monotonic=lambda: clock[0]),
-        ),
-        patch.object(scheduler.pipeline, "execute", side_effect=timed_execute),
-        patch.object(
-            scheduler.batch_constructor,
-            "advance_requests",
-            side_effect=delayed_advance,
-        ),
-    ):
-        result = actor.schedule(inputs)
-    assert result.execution_time_s == 0.25
-    assert result.output_tokens == 1
-    assert clock[0] == 10.25
 
 
 def test_dkv_attach_wait_metrics_reach_the_log_and_the_counters() -> None:

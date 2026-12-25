@@ -135,6 +135,25 @@ def test_trait_method_contract():
     assert_mojo_format(source, expected)
 
 
+def test_clauses_that_read_as_effects():
+    """`requires f(x)` is a clause, not the effects `requires` and `f(x)`."""
+    source = (
+        "def release(p: Int)\n"
+        "    requires _allocated(p)\n"
+        "    ensures not_allocated(p, after_the_call=True, and_for_good=True):\n"
+        "    pass\n"
+        "\n"
+        "\n"
+        "def holds(claim: Bool) requires claim:\n"
+        "    pass\n"
+        "\n"
+        "\n"
+        "def next():\n"
+        "    pass\n"
+    )
+    assert_mojo_format(source, source)
+
+
 def test_contract_keywords_are_names_elsewhere():
     source = (
         "def f(requires: Int) -> Int:\n"

@@ -297,6 +297,12 @@ StringRef Config::getPath(StringRef key, StringRef relativePath) {
 
   const auto [section, _] = key.split('.');
   StringRef packageRoot = getValue((section + ".package_root").str());
+  // A dev install under `.derived` is made of symlinks, so no root can be
+  // derived from the binary's location. This is the last resort.
+  std::optional<std::string> derivedPath;
+  if (packageRoot.empty() &&
+      (derivedPath = llvm::sys::Process::GetEnv("MODULAR_DERIVED_PATH")))
+    packageRoot = *derivedPath;
   std::string &value = kv[keyStr];
   value = (packageRoot + "/" + relativePath).str();
   return value;
@@ -400,7 +406,8 @@ void Config::parseModularDebugEnv() {
       } else if (llvm::is_contained({"nan-check", "uninitialized-read-check",
                                      "device-sync-mode", "stack-trace-on-error",
                                      "stack-trace-on-crash",
-                                     "source-tracebacks", "pre-jit"},
+                                     "macos-crash-report", "source-tracebacks",
+                                     "pre-jit"},
                                     tokenRef)) {
         setGlobalValue(("max-debug." + tokenRef).str(), "true");
       } else {

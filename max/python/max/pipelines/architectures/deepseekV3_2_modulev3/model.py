@@ -21,7 +21,7 @@ from max.dtype import DType
 from max.graph import DeviceRef
 from max.nn.kv_cache import KVCacheParamInterface
 from max.tensor import default_device
-from transformers import AutoConfig
+from transformers import PreTrainedConfig
 from typing_extensions import override
 
 from ..deepseekV3_modulev3.model import DeepseekV3Model
@@ -43,7 +43,7 @@ class DeepseekV3_2Model(DeepseekV3Model):
     @classmethod
     def get_kv_params(
         cls,
-        huggingface_config: AutoConfig,
+        huggingface_config: PreTrainedConfig,
         pipeline_config: Any,
         devices: list[DeviceRef],
         kv_cache_config: Any,
@@ -63,5 +63,5 @@ class DeepseekV3_2Model(DeepseekV3Model):
         assert model_config.mesh is not None
         with default_device(model_config.mesh):
             return DeepseekV3_2(
-                model_config, self.kv_params, self._ep_batch_manager
+                model_config, self.kv_params, model_config.ep_config
             )

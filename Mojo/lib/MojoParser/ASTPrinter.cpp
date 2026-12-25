@@ -47,6 +47,18 @@ static T getSingleElementStructAttr(TypedAttr param) {
   return {};
 }
 
+/// Return `x` if `op` is `not x`, spelled `xor(x, true)`.
+static TypedAttr getNotOperand(ParamOperatorAttr op) {
+  if (op.getOpcode() != POC::Xor || op.getOperands().size() != 2 ||
+      !isScalarOf<KGENDType::kBool>(op.getType()))
+    return {};
+  if (isTriviallyTrueProposition(op.getOperand(1)))
+    return op.getOperand(0);
+  if (isTriviallyTrueProposition(op.getOperand(0)))
+    return op.getOperand(1);
+  return {};
+}
+
 /// Given a SymbolRefAttr, return the underlying symbol name.
 static StringRef getNameFromSymbolRef(SymbolRefAttr symbol) {
   StringAttr leaf;
@@ -79,6 +91,21 @@ tryGetSymbolNameAndParams(TypedAttr param) {
   if (!symbol.isFullyBound())
     return {symbol.getSymbol(), {}};
   return {symbol.getSymbol(), symbol.getParamValues()};
+}
+
+/// Returns true for Boolean conversions the printer omits.
+static bool isElidedConversion(TypedAttr value) {
+  auto op = dyn_cast<ParamOperatorAttr>(value);
+  if (!op ||
+      (op.getOpcode() != POC::Apply &&
+       op.getOpcode() != POC::ApplyResultSlot) ||
+      op.getOperands().size() != 2)
+    return false;
+  auto [nameAttr, calleeParams] = tryGetSymbolNameAndParams(op.getOperand(0));
+  if (!nameAttr)
+    return false;
+  StringRef name = getNameFromSymbolRef(nameAttr);
+  return name == "__bool__" || name == "__mlir_i1__";
 }
 
 /// If the value is a call to an implicit constructor of the value's type,
@@ -134,9 +161,8 @@ static StringRef tryGetTypeNameFromSymbolRef(SymbolRefAttr symbol) {
 /// type, allowing us to print just "x" instead.
 ///
 /// This is safe because StructType::getParamValues() always contains an entry
-/// for every declared parameter (unbound slots use UnboundAttr), so we never
-/// match a partial application — any non-auto-param entry causes early
-/// bail-out.
+/// for every declared parameter, so we never match a partial application — any
+/// non-auto-param entry causes early bail-out.
 static StringRef getIdentityReconstructionArgName(ArrayRef<TypedAttr> params) {
   if (params.empty())
     return {};
@@ -378,16 +404,6 @@ static void printParamList(raw_ostream &os, PogListAttr paramInfo,
   }
 }
 
-/// Bind every input of a generator to an UnboundAttr, so that a generator over
-/// a struct prints as the partially bound struct, e.g. `SIMD[.int, _]`.
-static ParameterEvaluator getUnboundInputsEvaluator(ArrayRef<Type> inputTypes) {
-  ParameterEvaluator evaluator;
-  for (Type type : inputTypes)
-    evaluator.appendIndexBinding(
-        UnboundAttr::get(evaluator.getReboundType(type)));
-  return evaluator;
-}
-
 /// Print the input parameter types of a generator type/attr.
 /// This needs to handle the case when 'paramInfo' is null.
 /// An additional attr/type body can be provided that will also be rebound with
@@ -434,10 +450,6 @@ printGeneratorInterface(raw_ostream &os, ArrayRef<Type> inputParamTypes,
       }
       // Any direct use of this should print as _ since we're not going to show
       // the declaration.
-      // Use UnknownAttr instead of UnboundAttr here since UnboundAttr are
-      // treated specially in a lot of places. E.g., by `BindParamAttr`. In this
-      // case, we mean a concrete value that we don't care (instead of a
-      // unprovided parameter values).
       evaluator.appendIndexBinding(UnknownAttr::get(reboundType));
       continue;
     }
@@ -719,6 +731,65 @@ void ASTType::printParam(raw_ostream &os, TypedAttr param,
       return;
   }
 
+  // Use the precedence of the printed expression, from weakest to strongest.
+  enum BoolPrecedence { kTernary, kOr, kAnd, kNot, kAtom };
+  auto getBoolPrecedence = [&](TypedAttr value) -> BoolPrecedence {
+    while (true) {
+      if (auto sugar = dyn_cast<SugarAttr>(value))
+        value = diagShared ? sugar.getSugared() : sugar.getExpanded();
+      else if (auto cast = dyn_cast<CastFromBuiltinAttr>(value))
+        value = cast.getArg();
+      else if (auto cast = dyn_cast<CastToBuiltinAttr>(value))
+        value = cast.getArg();
+      else if (auto extract = dyn_cast<LIT::StructExtractAttr>(value);
+               extract && diagShared && extract.getField() == "_mlir_value")
+        value = extract.getStructValue();
+      else if (isElidedConversion(value))
+        value = dyn_cast<ParamOperatorAttr>(value).getOperand(1);
+      else
+        break;
+    }
+    if (auto chain = dyn_cast<PropositionChainAttr>(value))
+      return chain.getKind() == PropositionChainKind::And ? kAnd : kOr;
+    auto op = dyn_cast<ParamOperatorAttr>(value);
+    if (!op)
+      return kAtom;
+    switch (op.getOpcode()) {
+    case POC::And:
+      return kAnd;
+    case POC::Or:
+      return kOr;
+    case POC::Cond:
+      return kTernary;
+    case POC::Xor:
+      return diagShared && getNotOperand(op) ? kNot : kAtom;
+    case POC::Apply: {
+      auto [nameAttr, calleeParams] =
+          tryGetSymbolNameAndParams(op.getOperand(0));
+      return nameAttr && getNameFromSymbolRef(nameAttr) == "__invert__" ? kNot
+                                                                        : kAtom;
+    }
+    default:
+      return kAtom;
+    }
+  };
+  auto printBoolOperand = [&](TypedAttr value, BoolPrecedence minPrecedence) {
+    bool needParens = getBoolPrecedence(value) < minPrecedence;
+    if (needParens)
+      os << '(';
+    printParam(os, value, ctx);
+    if (needParens)
+      os << ')';
+  };
+  auto printLogical = [&](ArrayRef<TypedAttr> operands, bool isAnd) {
+    llvm::interleave(
+        operands,
+        [&](TypedAttr operand) {
+          printBoolOperand(operand, isAnd ? kAnd : kOr);
+        },
+        [&] { os << (isAnd ? " and " : " or "); });
+  };
+
   auto printOperands =
       [&](ArrayRef<TypedAttr> operands, StringRef separator = ", ",
           StringRef lSeparator = "(", StringRef rSeparator = ")") -> void {
@@ -729,7 +800,10 @@ void ASTType::printParam(raw_ostream &os, TypedAttr param,
           // Don't print extracts out of Int.value.
           if (auto extract = dyn_cast<LIT::StructExtractAttr>(value))
             value = extract.getStructValue();
-          printParam(os, value, ctx);
+          if (!value)
+            os << "_";
+          else
+            printParam(os, value, ctx);
         },
         separator);
     os << rSeparator;
@@ -742,13 +816,15 @@ void ASTType::printParam(raw_ostream &os, TypedAttr param,
     PogListAttr paramList =
         sugarCast<GeneratorType>(bindParams.getGenerator().getType())
             .getParamListAttrs();
-    if (ctx.shared && paramList &&
-        paramList.size() == bindParams.getParamValues().size()) {
-      printParamList(os, paramList, bindParams.getParamValues(), ctx,
+
+    if (ctx.shared && paramList && bindParams.getParams().isFullyBound()) {
+      printParamList(os, paramList,
+                     bindParams.getParams().getDenseBindingArray(), ctx,
                      /*typesImplied=*/true);
       return;
     }
-    printOperands(bindParams.getParamValues(), ", ", "[", "]");
+    printOperands(bindParams.getParams().getDenseBindingArray(), ", ", "[",
+                  "]");
     return;
   }
 
@@ -765,7 +841,9 @@ void ASTType::printParam(raw_ostream &os, TypedAttr param,
 
   if (auto genAttr = dyn_cast<GeneratorAttr>(param)) {
     if (auto structGen = StructTypeGenerator::dynCast(genAttr)) {
-      printParam(os, structGen.getBodyWithUnboundInputs(), ctx);
+      ASTTypePrinterContext bodyCtx = ctx;
+      bodyCtx.printGeneratorInputsAsUnbound = true;
+      ASTType(structGen.getStructType()).print(os, bodyCtx);
       return;
     }
     os << "comptime";
@@ -907,8 +985,7 @@ void ASTType::printParam(raw_ostream &os, TypedAttr param,
 
       ArrayRef<TypedAttr> operandsToPrint = operands.drop_front();
       StringRef name = getNameFromSymbolRef(nameAttr);
-      // Don't print conversions of boolean's to i1.
-      if (name == "__mlir_i1__" && operands.size() == 2)
+      if (isElidedConversion(op))
         return printParam(os, operands.back(), ctx);
 
       // Don't print Bool.__init__ wrapping conformance attrs. The Bool wrapper
@@ -953,6 +1030,8 @@ void ASTType::printParam(raw_ostream &os, TypedAttr param,
       if (auto it = unaryOpNames.find(name); it != unaryOpNames.end()) {
         if (!operandsToPrint.empty()) {
           os << it->second;
+          if (name == "__invert__")
+            return printBoolOperand(operandsToPrint.front(), kNot);
           return printParam(os, operandsToPrint.front(), ctx);
         }
         // A unary op with no operands is malformed AST.
@@ -1059,19 +1138,9 @@ void ASTType::printParam(raw_ostream &os, TypedAttr param,
       // Finally, also print any operands.
       return printApplyOperands(operandsToPrint, fullSig, calleeIsMethod);
     }
-    // TODO(MOTO-1632): Operands are never parenthesized, so a nested operand
-    // of lower precedence reparses as something else: `(a or b) and c` prints
-    // as `a or b and c`, which reads as `a or (b and c)`. Parenthesize an
-    // operand whose opcode binds less tightly than its parent's.
     case POC::And:
-      llvm::interleave(
-          operands, [&](TypedAttr op) { printParam(os, op, ctx); },
-          [&] { os << " and "; });
-      return;
     case POC::Or:
-      llvm::interleave(
-          operands, [&](TypedAttr op) { printParam(os, op, ctx); },
-          [&] { os << " or "; });
+      printLogical(operands, op.getOpcode() == POC::And);
       return;
     case POC::Cond: {
       auto cond = operands[0];
@@ -1111,6 +1180,13 @@ void ASTType::printParam(raw_ostream &os, TypedAttr param,
       // Just omit the types.
       printParam(os, operands.front(), ctx);
       return;
+    case POC::Xor:
+      if (TypedAttr inner = getNotOperand(op); inner && diagShared) {
+        os << "not ";
+        printBoolOperand(inner, kNot);
+        return;
+      }
+      [[fallthrough]];
     default:
       // Otherwise, fall back to printing as a parenthesized form like the KGEN
       // printer does.  We don't fall back to the kgen printer because it will
@@ -1143,6 +1219,12 @@ void ASTType::printParam(raw_ostream &os, TypedAttr param,
     os << "(";
     ASTType(downcast.getType()).print(os, ctx);
     os << ")";
+    return;
+  }
+
+  if (auto chain = dyn_cast<PropositionChainAttr>(param)) {
+    printLogical(chain.getOperands(),
+                 chain.getKind() == PropositionChainKind::And);
     return;
   }
 
@@ -1325,7 +1407,7 @@ void ASTType::printParam(raw_ostream &os, TypedAttr param,
           if (intAttr.getValue().isZero()) {
             if (!hasContextualType)
               os << "AddressSpace";
-            os << ".GENERIC";
+            os << ".generic";
             return;
           }
         }
@@ -1421,6 +1503,10 @@ void ASTType::printParam(raw_ostream &os, TypedAttr param,
 
   // Try to resolve an indexRef to a ParamDeclRefAttr for better printing.
   if (auto indexRef = dyn_cast<ParamIndexRefAttr>(param)) {
+    if (ctx.printGeneratorInputsAsUnbound && indexRef.getDepth() == 0) {
+      os << '_';
+      return;
+    }
     if (auto declRef = findDeclRefForIndexRef(indexRef, diagShared))
       return printParam(os, declRef, ctx);
 
@@ -1476,11 +1562,6 @@ void ASTType::printParam(raw_ostream &os, TypedAttr param,
     os << " == ";
     printOriginParam(os, eqAttr.getRhs(), diagShared, /*elideOriginOf=*/false);
     os << ")";
-    return;
-  }
-
-  if (isa<UnboundAttr>(param)) {
-    os << "_";
     return;
   }
 
@@ -1555,34 +1636,22 @@ void ASTType::printOriginParam(raw_ostream &os, TypedAttr param,
 
 static void printRef(RefType refType, raw_ostream &os,
                      ASTTypePrinterContext ctx) {
-  os << "ref";
-  bool printed = false;
-
-  // Just print "ref" in the presence of "ref [_]".
-  // NOTE: This makes it impossible to know what the mutability is if hard
-  // coded - print something like "ref [mut=True]"?
-  if (!isa<UnboundAttr>(refType.getOrigin())) {
-    os << '[';
-    ASTType::printRefOriginParam(os, refType.getOrigin(), ctx.shared);
-    printed = true;
-  }
-
+  os << "ref[";
+  ASTType::printRefOriginParam(os, refType.getOrigin(), ctx.shared);
   if (!refType.isDefaultAddrSpace()) {
-    if (printed)
-      os << ", ";
+    os << ", ";
     ASTType::printParam(
         os, ASTType::getAddressSpaceForDisplay(refType.getAddressSpace()), ctx);
-    printed = true;
   }
-  os << (printed ? "] " : " ");
+  os << "] ";
 }
 
 static void printFnGeneratorType(FnOrFnLiteralTypeGeneratorType type,
                                  raw_ostream &os, ASTTypePrinterContext ctx) {
-  bool isClosureSignature = ctx.isClosureSignature;
-  ctx.isClosureSignature = false;
-  if (type.isAsync())
-    os << "__async ";
+  std::optional<ArgConvention> conventionForThisSignature =
+      ctx.closureConvention;
+  StringRef resultSeparator = conventionForThisSignature ? " -> " : " thin -> ";
+  ctx.closureConvention.reset();
   os << "def";
   if (auto fnLiteralGen = type.getIfFnLiteralTypeGenerator()) {
     os << " "
@@ -1645,14 +1714,11 @@ static void printFnGeneratorType(FnOrFnLiteralTypeGeneratorType type,
         os << "*, ";
     }
 
-    if (convention == ArgConvention::OwnedMem ||
-        convention == ArgConvention::Mut ||
-        convention == ArgConvention::ByRefResult ||
-        convention == ArgConvention::DeinitMem)
-      os << getUserSyntax(convention) << ' ';
-    else if (convention == ArgConvention::Ref ||
-             convention == ArgConvention::MutRef)
+    if (convention == ArgConvention::Ref || convention == ArgConvention::MutRef)
       printRef(cast<RefType>(type), os, ctx);
+    else if (convention != ArgConvention::ImmReg &&
+             convention != ArgConvention::ImmMem)
+      os << getUserSyntax(convention) << ' ';
 
     os << stars;
     if (!name.empty())
@@ -1701,7 +1767,11 @@ static void printFnGeneratorType(FnOrFnLiteralTypeGeneratorType type,
     }
   }
 
-  os << (isClosureSignature ? " -> " : " thin -> ");
+  if (conventionForThisSignature &&
+      *conventionForThisSignature != ArgConvention::Mut)
+    os << ' ' << getUserSyntax(*conventionForThisSignature);
+
+  os << resultSeparator;
   Type resultType = fnType.getUserResultType();
 
   if (fnType.isRefResult()) {
@@ -1715,6 +1785,52 @@ static void printFnGeneratorType(FnOrFnLiteralTypeGeneratorType type,
   else
     ASTType(resultType).print(os, ctx);
   printGeneratorBodyConstraints(os, type.getParamListAttrs(), evaluator, ctx);
+  auto originMetadata = cast<FnOriginMetadataAttr>(fnType.getMetadata());
+  if (!originMetadata.getAccessSets().empty()) {
+    os << " __accesses(";
+    bool first = true;
+    for (OriginAccessSetAttr accessSet : originMetadata.getAccessSets()) {
+      if (accessSet.getAccesses().empty()) {
+        if (!first)
+          os << ", ";
+        first = false;
+        os << "none ";
+        ASTType::printOriginParam(os, accessSet.getRoot(), ctx.shared,
+                                  /*elideOriginOf=*/true);
+        continue;
+      }
+      for (TypedAttr access : accessSet.getAccesses()) {
+        if (!first)
+          os << ", ";
+        first = false;
+        bool isMutable =
+            cast<OriginType>(access.getType()).isMutableKnown(true);
+        os << (isMutable ? "mut " : "imm ");
+        ASTType::printOriginParam(os, OriginMutCastAttr::strip(access),
+                                  ctx.shared, /*elideOriginOf=*/true);
+      }
+    }
+    os << ')';
+  } else {
+    // Keep unsafe promises visible in diagnostics, even though callers see
+    // the same permissions as for the checked forms.
+    switch (originMetadata.getNestedOriginAccessMode()) {
+    case NestedOriginAccess::Unrestricted:
+      break;
+    case NestedOriginAccess::ReadOnly:
+      os << " __accesses(nested_origins=.read_only)";
+      break;
+    case NestedOriginAccess::ReadNone:
+      os << " __accesses(nested_origins=.read_none)";
+      break;
+    case NestedOriginAccess::UncheckedReadOnly:
+      os << " __accesses(\"__unsafe_nested_origins_read_only\")";
+      break;
+    case NestedOriginAccess::UncheckedReadNone:
+      os << " __accesses(\"__unsafe_nested_origins_read_none\")";
+      break;
+    }
+  }
 }
 
 static bool tryPrintParamClosureSourceName(ASTTypePrinterContext ctx,
@@ -1731,7 +1847,7 @@ static bool tryPrintParamClosureSourceName(ASTTypePrinterContext ctx,
         ctx.shared->getClosureFnSigWithoutSelf(closureTrait);
 
     // Not a thin function.
-    ctx.isClosureSignature = true;
+    ctx.closureConvention = ctx.shared->getClosureTraitConvention(closureTrait);
     printFnGeneratorType(sig, os, ctx);
     return true;
   }
@@ -1745,7 +1861,7 @@ static bool tryPrintParamClosureSourceName(ASTTypePrinterContext ctx,
     // We have a deterministic naming scheme for closures.
     FnTypeGeneratorType sig = ctx.shared->getClosureFnSigWithoutSelf(trait);
     // Not a thin function.
-    ctx.isClosureSignature = true;
+    ctx.closureConvention = ctx.shared->getClosureTraitConvention(trait);
     printFnGeneratorType(sig, os, ctx);
     return true;
   }
@@ -1941,9 +2057,10 @@ void ASTType::print(raw_ostream &os, ASTTypePrinterContext ctx) const {
     printParam(os, paramRef.getParam(), ctx);
   } else if (auto genType = dyn_cast<GeneratorType>(type);
              genType && sugarIsa<StructMetaType>(genType.getBody())) {
-    ASTType(getUnboundInputsEvaluator(genType.getInputParamTypes())
-                .getReboundType(genType.getBody()))
-        .print(os, ctx);
+    // Print the generator as the partially bound struct, e.g. `SIMD[.int, _]`.
+    ASTTypePrinterContext bodyCtx = ctx;
+    bodyCtx.printGeneratorInputsAsUnbound = true;
+    ASTType(genType.getBody()).print(os, bodyCtx);
   } else if (auto genType = dyn_cast<GeneratorType>(type)) {
     PogListAttr paramList = genType.getParamListAttrs();
     ParameterEvaluator evaluator;

@@ -75,7 +75,6 @@ from nn.attention.gpu.mla_graph import (
 from nn.attention.mha_mask import NullMask, PaddingMask
 from nn.attention.mha_utils import MHAConfig
 from std.testing import assert_raises, assert_true
-from std.utils import IndexList
 from std.utils.numerics import nan
 
 comptime KV_LATENT_DIM = 512
@@ -320,8 +319,8 @@ def _run_case[
         kv_params,
         PAGE_SIZE,
         MutAnyOrigin,
-        ImmutAnyOrigin,
-        ImmutAnyOrigin,
+        ImmAnyOrigin,
+        ImmAnyOrigin,
         MutAnyOrigin,
     ]
     var kv_collection = Collection(
@@ -482,9 +481,9 @@ def _run_case[
     ctx.enqueue_copy(out_red_host_buf, out_red_device)
     ctx.synchronize()
     for i in range(out_size):
-        out_host[i] = out_host_buf[i]
+        out_host.unsafe_offset(i)[] = out_host_buf[i]
     for i in range(out_red_size):
-        out_red_host[i] = out_red_host_buf[i]
+        out_red_host.unsafe_offset(i)[] = out_red_host_buf[i]
 
     _ = blocks_device
     _ = cache_lengths_device
@@ -554,7 +553,7 @@ def _oracle[
                                 _real_k_pattern(bi, toks[i], vd)
                             )
                         )
-                    out_ref[o_base + vd] = acc
+                    out_ref.unsafe_offset(o_base + vd)[] = acc
                 _ = logits
                 _ = toks
 
@@ -764,8 +763,8 @@ def _check_attn_sink_guard(ctx: DeviceContext) raises:
         kv_params,
         PAGE_SIZE,
         MutAnyOrigin,
-        ImmutAnyOrigin,
-        ImmutAnyOrigin,
+        ImmAnyOrigin,
+        ImmAnyOrigin,
         MutAnyOrigin,
     ]
     var kv_collection = Collection(
@@ -876,9 +875,9 @@ def _check_attn_sink_guard(ctx: DeviceContext) raises:
     @always_inline
     def kv_input_fn[
         width: Int
-    ](coords: IndexList[2]) {var kv_in_tt} -> SIMD[dtype, width]:
+    ](coords: Coord[Int, Int]) {var kv_in_tt} -> SIMD[dtype, width]:
         comptime assert type_of(kv_in_tt).flat_rank == 2
-        return kv_in_tt.load[width=width](Coord(coords))
+        return kv_in_tt.load[width=width](coords)
 
     with assert_raises(contains="attention sink"):
         mla_prefill_branch_sparse_fp8[

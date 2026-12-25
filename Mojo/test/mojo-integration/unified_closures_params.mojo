@@ -167,17 +167,17 @@ def closureFromCapturedInt[a: Int, b: Int, c: Int](x: Int):
 
 def must_be_read_only_with_origin[
     Mut: Bool, //, o: Origin[mut=Mut], FuncType: def() -> None
-](impl: FuncType, ptr: Pointer[Int, o, address_space=.GENERIC]):
+](impl: FuncType, ptr: Pointer[Int, o, address_space=.generic]):
     impl()
 
 
 def demo_origin_closure[
     o: Origin[mut=True]
-](ptr: Pointer[Int, o, address_space=.GENERIC]):
+](ptr: Pointer[Int, o, address_space=.generic]):
     var immut_ptr = ptr.as_imm()
 
     def read() {imm immut_ptr}:
-        print("read only", immut_ptr[unsafe_offset=0])
+        print("read only", immut_ptr.unsafe_offset(0)[])
 
     must_be_read_only_with_origin(read, immut_ptr)
 

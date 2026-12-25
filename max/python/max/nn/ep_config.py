@@ -15,7 +15,7 @@
 
 import os
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Literal
 
 from max.driver import (
     accelerator_api,
@@ -50,6 +50,9 @@ from max.support.math import ceildiv
 # dispatch buffers for the next iteration.
 NUM_GROUPS = 2
 
+NVSHMEM_EP_BACKEND = "nvshmem"
+"""The name of the built-in EP backend."""
+
 EP_COMBINE_MX_MIN_TOKENS = 2048
 """Step size, in tokens across all ranks, from which a model that asks for an
 MXFP8 combine sends it; below it the combine is latency-bound and stays exact."""
@@ -62,10 +65,13 @@ class EPConfig:
     .. note::
 
        The EP kernel requires ``n_gpus_per_node * n_nodes >= 2``.
-       Single-GPU MoE configs pass Python construction but fail at
-       Mojo kernel compile (``constraint failed``) after 2-3 minutes.
-       For single-GPU MoE, instantiate the MoE block without an EP
-       manager and use ``ShardingStrategy.tensor_parallel(1)``.
+       :func:`max.nn.ep.check_supported` accepts a one-device mesh when
+       ``n_gpus_per_node == 1``, so that a rank-local simulation can run
+       one rank's share of the exchange on one GPU. A real deployment on
+       one single-GPU node passes that check but fails at Mojo kernel
+       compile (``constraint failed``) after 2-3 minutes. For single-GPU
+       MoE, build the MoE block without an EP config and use
+       ``ShardingStrategy.tensor_parallel(1)``.
     """
 
     dispatch_dtype: DType
@@ -93,7 +99,11 @@ class EPConfig:
     """Total number of nodes in the distributed setup."""
 
     node_id: int = -1
-    """ID of the current node. Will be set by the EPCommInitializer."""
+    """ID of the current node, which EP init finds."""
+
+    backend: str = NVSHMEM_EP_BACKEND
+    """The token exchange's backend, :data:`NVSHMEM_EP_BACKEND` or the name
+    of an alternate backend that :mod:`max.nn.ep_backend` registers."""
 
     dispatch_quant_config: QuantConfig | None = None
     """Quantization configuration used for dispatch token quantization."""
@@ -144,14 +154,18 @@ class EPConfig:
     moe_dim: int = 0
     """Intermediate width of the routed experts' FFN, when the model provides
     it. A config that gives it gets the fused MoE counters' reserve in its EP
-    sync-counter buffers. It does not request the fused MoE, which needs
-    ``MODULAR_EP_FUSED_MOE=1`` and a configuration the backend serves."""
+    sync-counter buffers. It does not request the fused MoE: see
+    :attr:`fused_moe`."""
+
+    fused_moe: bool = False
+    """Whether EP init sets up the backend's one-launch fused MoE. A ModuleV3
+    pipeline sets it from ``MODULAR_EP_FUSED_MOE=1``, which the legacy
+    ``EPCommInitializer`` reads itself."""
 
     fused_moe_ready: bool = False
     """Whether EP init set up the backend's one-launch fused MoE for this
-    configuration. Set by :class:`EPCommInitializer` when
-    ``MODULAR_EP_FUSED_MOE=1`` requests it and the backend serves the
-    configuration; layers whose experts the fused op serves then run
+    configuration: it was requested and the backend serves the
+    configuration. Layers whose experts the fused op serves then run
     dispatch, FFN and combine as one launch."""
 
     use_allreduce: bool = False
@@ -177,7 +191,8 @@ class EPConfig:
 
     # EPLB parameters (used only when eplb_enabled is True)
     eplb_enabled: bool = False
-    """When true, EPBatchManager exposes log2phy / logcnt input buffer. """
+    """When true, the exchange's graph inputs include each GPU's ``log2phy``
+    and ``logcnt`` maps (:attr:`max.nn.ep.EPBuffers.eplb`)."""
 
     num_moe_layers: int = 0
     """Number of MoE layers; sizes the per layer EPLB buffer. """
@@ -185,25 +200,14 @@ class EPConfig:
     max_replicas: int = 1
     """Largest replica count across all (layer, logical) cells. Also the trailing dim of log2phy."""
 
-    eplb_router_folded: bool = False
-    """When true, the router's expert-indexed weights are stored in physical
-    slot order, so the router emits physical expert ids and dispatch skips
-    the EPLB remap. Only valid for a placement that is a pure permutation
-    (``max_replicas == 1``)."""
-
     eplb_count_expert_load: bool = False
-    """When true, EPBatchManager exposes one ``[num_moe_layers,
-    n_local_experts]`` uint64 tally per GPU and every dispatch adds each local
-    expert slot's routed-token count to the row of its MoE layer. The tally is
-    a running total the engine reads and differences on the host. Independent
-    of ``eplb_enabled``: a static placement can be profiled too."""
-
-    eplb_phy2log_plan: Any = None
-    """Optional pre-computed EPLB plan (phy2log numpy array, shape
-    [num_moe_layers, num_phy]). When non-None, EPBatchManager picks it
-    up at construction time so that MoE.shard sees the plan during the
-    model's first __init__ pass (no re-shard needed).
-    """
+    """When true, the exchange's graph inputs include one ``[num_moe_layers,
+    n_local_experts]`` uint64 tally per GPU
+    (:attr:`max.nn.ep.EPBuffers.expert_load`), and every dispatch adds each
+    local expert slot's routed-token count to the row of its MoE layer. The
+    tally is a running total the engine reads and differences on the host.
+    Independent of ``eplb_enabled``: a static placement can be profiled
+    too."""
 
     # In EPConfig, alongside n_experts / num_moe_layers / max_replicas:
 
@@ -217,17 +221,37 @@ class EPConfig:
     def uses_p2p_small_path(self) -> bool:
         """Whether the EP buffers carry the P2P small path's flags and words.
 
-        The EP kernels take the small path for decode-sized steps only on AMD
-        GPUs, on a single node, without allreduce and with a fused shared
-        expert, and only when the sync-counter buffers end in its words. Every
-        other configuration keeps the buffers it had without the small path.
-        The GPU vendor is the graph's target (see :func:`_ep_targets_amd`), not
-        the host's. It also needs :attr:`tokens_split_evenly`, and a dispatch
-        format other than NVFP4, whose dispatch the small kernel cannot serve.
-        The remaining terms mirror the bounds of ``ep_p2p_small_on`` in
-        ``ep.mojo``, so the buffers are sized for the small path only when the
-        kernels will take it.
+        The EP kernels take the small path for decode-sized steps on a single
+        node without allreduce: on AMD with a fused shared expert, evenly split
+        tokens and a dispatch format other than NVFP4; on NVIDIA only when
+        ``MAX_DSV41_EP_P2P_SMALL=1`` opts in, without a fused shared expert and
+        with an MX dispatch format other than NVFP4. The GPU vendor is the
+        graph's target (see :func:`_ep_targets_amd`), not the host's. The
+        remaining terms mirror ``ep_p2p_small_on`` and ``ep_p2p_small_nv_on``
+        in ``ep.mojo``, so the buffers are sized for the small path only when
+        the kernels will take it.
         """
+        if _ep_p2p_small_nv_selected():
+            return (
+                not self.fused_shared_expert
+                and not self.use_allreduce
+                and self.n_nodes == 1
+                and self.n_gpus_per_node <= _EP_MAX_GPUS_PER_NODE
+                and self.max_tokens_per_rank >= 2 * _EP_P2P_SMALL_NV_MAX_TOKENS
+                and self.n_experts // self.n_gpus_per_node <= 256
+                and self.top_k <= 12
+                and (
+                    self.n_gpus_per_node
+                    * _EP_P2P_SMALL_NV_MAX_TOKENS
+                    * self.top_k
+                    * 4
+                    <= 28672
+                )
+                and self.hidden_size % 512 == 0
+                and self.dispatch_quant_config is not None
+                and self.dispatch_quant_config.is_mx
+                and not self.dispatch_quant_config.is_nvfp4
+            )
         return (
             self.fused_shared_expert
             and self.tokens_split_evenly
@@ -351,9 +375,12 @@ class EPConfig:
                 " the shared expert"
             )
 
-        if self.use_allreduce and self.n_nodes > 1:
+        if self.use_allreduce and (
+            self.n_nodes > 1 or self.backend != NVSHMEM_EP_BACKEND
+        ):
             raise ValueError(
-                "Using allreduce as communication backend is not supported when n_nodes > 1"
+                "Using allreduce as communication backend is not supported"
+                " with multi-node or alternate EP"
             )
 
         if self.combine_mx_min_tokens > 0 and (
@@ -379,7 +406,10 @@ class EPConfig:
             #
             # Multi-node launches via mpirun always set OMPI_COMM_WORLD_SIZE (the
             # only MPI launcher used in this codebase — see utils/bmpirun.sh).
-            if "OMPI_COMM_WORLD_SIZE" not in os.environ:
+            if (
+                self.backend == NVSHMEM_EP_BACKEND
+                and "OMPI_COMM_WORLD_SIZE" not in os.environ
+            ):
                 ep_size = self.n_gpus_per_node * self.n_nodes
                 raise ValueError(
                     f"ep_size={ep_size} with {self.n_gpus_per_node} GPU(s) on"
@@ -400,7 +430,9 @@ def _ep_targets_amd() -> bool:
     otherwise the attached accelerator does.
     """
     if is_virtual_device_mode():
-        return get_virtual_device_api() == "hip"
+        # Callers may name the virtual API after the Mojo target vendor, as
+        # the precompile record run does with `--target-accelerator=amdgpu`.
+        return get_virtual_device_api() in ("hip", "amdgpu", "amd")
     return accelerator_api() == "hip"
 
 
@@ -420,9 +452,10 @@ def estimate_ep_memory_usage(
 ) -> int:
     """Estimate the EP communication memory usage per device per buffer group.
 
-    This is a standalone function so it can be called both from
-    :class:`~max.nn.legacy.comm.ep.ep_manager.EPCommInitializer` (which has a fully-validated ``EPConfig``)
-    and from memory estimators that only need the numeric fields.
+    This is a standalone function so it can be called both through
+    :meth:`EPConfig.estimate_memory_usage`, which EP init calls on a
+    fully-validated ``EPConfig``, and from
+    memory estimators that only need the numeric fields.
 
     Args:
         hidden_size: Model hidden dimension.
@@ -511,6 +544,7 @@ def calculate_ep_max_tokens_per_rank(
     ep_size: int,
     data_parallel_degree: int,
     use_allreduce: bool = False,
+    n_gpus_per_node: int | None = None,
 ) -> int:
     """Calculate the maximum number of tokens per rank for EP communication.
 
@@ -524,13 +558,17 @@ def calculate_ep_max_tokens_per_rank(
         ep_size: Expert parallelism size (total number of GPUs across nodes).
         data_parallel_degree: Degree of data parallelism.
         use_allreduce: Is allreduce-backed expert parallelism enabled.
+        n_gpus_per_node: GPUs on each node. Attention runs within a node, so
+            across nodes the tensor parallelism degree is this over the data
+            parallelism degree rather than ``ep_size`` over it.
 
     Returns:
         Maximum tokens per rank for EP communication buffers.
     """
     if use_allreduce:
         return max_batch_input_tokens
-    tp_size = ep_size // data_parallel_degree
+    attention_gpus = ep_size if n_gpus_per_node is None else n_gpus_per_node
+    tp_size = max(1, attention_gpus // data_parallel_degree)
     # Match the ceiling-biased ragged binning in ops.reducescatter.sum: when
     # max_batch_input_tokens is not divisible by tp_size, the first
     # (max_batch_input_tokens % tp_size) ranks receive
@@ -561,6 +599,22 @@ _EP_P2P_SMALL_DISPATCH_BYTES = 4096
 _EP_P2P_SMALL_COMBINE_BYTES = 4096
 """Mirrors ``EP_P2P_SMALL_COMBINE_BYTES`` in ``ep_comm.mojo``."""
 
+_EP_P2P_SMALL_NV_MAX_TOKENS = 144
+"""Mirrors ``EP_P2P_SMALL_NV_MAX_TOKENS`` in ``ep_comm.mojo``."""
+
+_EP_P2P_SMALL_NV_DISPATCH_BYTES = 65536
+"""Mirrors ``EP_P2P_SMALL_NV_DISPATCH_BYTES`` in ``ep_comm.mojo``."""
+
+
+def _ep_p2p_small_nv_selected() -> bool:
+    """Returns whether ``MAX_DSV41_EP_P2P_SMALL=1`` is set for NVIDIA."""
+    requested = os.environ.get("MAX_DSV41_EP_P2P_SMALL", "0").lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    return requested and not _ep_targets_amd()
+
 
 _EP_P2P_SMALL_HIDDEN_MULTIPLE = 64 * 16
 """Mirrors ``EP_P2P_SMALL_HIDDEN_MULTIPLE`` in ``ep_comm.mojo``."""
@@ -575,6 +629,8 @@ def _ep_p2p_header_bytes(
     ``ep_p2p_combine_header_bytes`` in ``ep_comm.mojo``: the small path's
     flags, and the prefill scratch when ``ep_p2p_prefill_on`` holds.
     """
+    if _ep_p2p_small_nv_selected():
+        return _EP_P2P_SMALL_NV_DISPATCH_BYTES, 0
     dispatch = _EP_P2P_SMALL_DISPATCH_BYTES
     combine = _EP_P2P_SMALL_COMBINE_BYTES
     prefill_on = (

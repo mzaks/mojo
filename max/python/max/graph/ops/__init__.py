@@ -64,7 +64,7 @@ from . import (
     reducescatter,
 )
 from .all_to_all import all_to_all
-from .allgather import allgather, allgather_rows_slice
+from .allgather import allgather
 from .allgather_rms_norm import (
     allgather_gated_residual_rms_norm,
     allgather_rms_norm,
@@ -75,6 +75,7 @@ from .allreduce_rms_norm import (
     allreduce_post_norm_residual_rms_norm,
     allreduce_rms_norm,
 )
+from .allreduce_rms_norm_exit_concat import allreduce_rms_norm_exit_concat
 from .argsort import argsort
 from .band_part import band_part
 from .bottom_k import bottom_k
@@ -160,6 +161,7 @@ from .top_k import top_k
 from .transfer_to import transfer_to
 from .transpose import transpose
 from .unsqueeze import unsqueeze
+from .vocab_shard_lookup import vocab_shard_lookup
 from .where import where
 from .while_loop import while_loop
 

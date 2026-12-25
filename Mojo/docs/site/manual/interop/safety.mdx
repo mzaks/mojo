@@ -6,10 +6,16 @@ description: >
   avoid unsafe calls across language boundaries.
 ---
 
-Mojo checks types and lifetimes, but it can't inspect what happens inside
-functions written in other languages. At the foreign function interface
-(FFI), Mojo trusts the interface you declare. A wrong declaration can
-compile successfully and still produce incorrect results or crash.
+{/* Compiler verified: 2026-12-16, Mojo 1.3.0.dev2026121017 (07012fe3) on macOS
+    ARM64 and Linux ARM64. */}
+{/* Last updated: 2026-12-16 (DOCS-3173: 1.3 sweep; reassignment,
+    CStringSpan, and Python exception rules) */}
+
+Mojo checks types, mutability, and lifetimes, but it can't inspect what
+happens inside functions written in other languages. At the foreign
+function interface (FFI), Mojo trusts the interface you declare. A wrong
+declaration can compile successfully and still produce incorrect results or
+crash.
 
 That makes you the type checker. Treat the library's headers and API docs
 as the contract. Three rules matter most:
@@ -40,7 +46,7 @@ that bypass some of those checks use the `unsafe_` prefix. For example:
 
 - **`unsafe_ptr()`** to hand foreign code a raw pointer.
 - **`unsafe_bitcast()`** to reinterpret one.
-- **`unsafe_offset=`** to index past the first element.
+- **`unsafe_offset()`** to index past the first element.
 - **`String(unsafe_from_utf8_ptr=)`** to trust bytes foreign code gave you.
 
 With each `unsafe_` operation, you take responsibility for a guarantee
@@ -54,10 +60,11 @@ A callable returned by `OwnedDLHandle.get_function()` borrows the library
 handle, keeping the library open while the callable is in use.
 
 An origin stops you from moving the owner while a pointer or callable
-depends on it, but not from reassigning it. Assigning a new value to
-`line` or `lib` destroys the old value, and a span or callable from it
-then refers to freed memory or a closed library. Don't reassign the
-owner while you use anything that borrows from it.
+depends on it. It also stops you from changing a string while a span from
+it is in use. It doesn't stop you from reassigning `lib`: assigning a new
+handle closes the old library, and a callable from it then refers to a
+closed library. Don't reassign the owner while you use anything that
+borrows from it.
 
 For Python objects, checked downcasts raise on type mismatches, and Python
 exceptions reach Mojo as catchable `Error` values.
@@ -74,8 +81,8 @@ are useful, but they don't verify a function against its C declaration.
 - **Conflicting C ABI signatures for one symbol** (`external_call()`):
   Declaring `strchr` twice in the same module with incompatible lowered C
   ABI signatures won't build. Different Mojo types that lower to the same
-  signature don't trigger this check. The diagnostic points into `std.ffi`
-  rather than at either of your call sites. This is easy to hit when a
+  signature don't trigger this check. The error is reported inside
+  `std.ffi`, with a note at one of the calls. This is easy to hit when a
   wrapper and an inline call disagree. `get_function()` casts a runtime
   pointer instead, so it has no module-level declaration to collide.
 - **String arguments** (`external_call()`): Passing a Mojo `String` is
@@ -86,30 +93,20 @@ are useful, but they don't verify a function against its C declaration.
   `OwnedDLHandle` doesn't repeat the check.
 - **Return types must be `RegisterPassable`**: `return_type` is bound to
   `RegisterPassable`, so the compiler rejects a return type that doesn't
-  conform. A conforming struct of integer fields can be large: a C
-  function that returns a struct of four `Int64` fields by value works,
-  because Mojo handles the C ABI's hidden return pointer for you. The
-  compiler doesn't reject the floating-point struct shapes that cross
-  incorrectly by value:
-  - A struct with a floating-point array field arrives with undefined
-    content in either direction.
-
-  Pass these shapes as
-  [the struct rule](/docs/manual/interop/data-types#structs) describes.
-
-  {/* Struct by-value limits track open C ABI issues. UPDATE THIS SECTION */}
-- **`raises` on `abi("C")` functions** (`@export`): An `abi("C")`
+  conform.
+- **`raises` on `abi(.c)` functions** (`@export`): An `abi(.c)`
   function can't be marked `raises`, and the compiler rejects it. Foreign
   callers have no way to receive a Mojo error, so return failures as
-  values. An `@export` without `abi("C")` only gets a warning, and a
-  raising function builds, so always write `abi("C")` on exports.
+  values. An `@export` without `abi(.c)` only gets a warning, and a
+  raising function builds, so always write `abi(.c)` on exports.
 
 ## Availability checks
 
 Loading a missing library with `OwnedDLHandle`, or looking up a missing
 symbol with `get_function[]()`, raises an error you can catch. This lets
 you check for optional features and provide fallbacks.
-`OwnedDLHandle.call[]()` and `borrow()` abort on a missing symbol instead.
+`OwnedDLHandle.call[]()` aborts on a missing symbol instead, and so do
+lookups through the handle that `borrow()` returns.
 
 For example, loading an unavailable library raises an error:
 
@@ -127,6 +124,7 @@ def main():
         # use the optional feature
     except:
         # fall back
+        pass
 ```
 
 Use `check_symbol()` to test whether a library exports a function or
@@ -171,7 +169,7 @@ on another platform.
 
 - **Return type width:** Declaring a narrower return than C returns keeps
   only the low bits. Declare `strchr`'s `char*` return as `c_int` and the
-  pointer comes back truncated. That's truncation rather than noise, so a
+  address comes back truncated. That's truncation rather than noise, so a
   wrong value can still look plausible.
 - **Argument types:** Mojo uses the widths and signedness you declare;
   it doesn't compare them with the C function's actual signature.
@@ -201,7 +199,7 @@ on another platform.
 ### Pointers and memory
 
 - **Pointers returned into a library** (`OwnedDLHandle`): When a C
-  function returns a pointer into its own library, the return type
+  function returns a `Pointer` into its own library, the return type
   must borrow from the handle. For a C string, declare it as
   `CStringSpan[lib_origin]` where
   `comptime lib_origin = ImmOrigin(origin_of(lib))`. Declaring
@@ -218,26 +216,70 @@ on another platform.
   documentation for whether a function retains the pointer.
 - **Non-nul-terminated buffers:** A bare `Pointer[c_char]` into a
   buffer with no terminator sends a C string function reading off
-  the end. `CStringSpan` is the guardrail for this, ensuring a null
-  terminator is present.
+  the end. Building a `CStringSpan` from a `Span[Byte]` or `StringSpan`
+  checks for the terminator and raises if it's missing.
+  `CStringSpan(unsafe_from_ptr=)` trusts the pointer.
 
 ### Callbacks and exports
 
-- **Callbacks without `abi("C")`:** A Mojo function passed to foreign
-  code as a callback needs `abi("C")`.
+- **Callbacks without `abi(.c)`:** A Mojo function passed to foreign
+  code as a callback needs `abi(.c)`.
 - **Capturing lambdas as callbacks:** Use thin lambdas, not closures that
   capture values.
-- **Exported signatures** (`@export`): An `abi("C")` export accepts Mojo
+- **Exported signatures** (`@export`): An `abi(.c)` export accepts Mojo
   types such as `String` and `List`, and symbol names C can't spell,
   such as `not-a-c-name`. Foreign callers can't construct those types
   or name those symbols. Use only C-compatible types and valid C
   identifiers.
-- **Runtime initialization** (`@export`): Call `initialize_runtime()` at
-  the start of each exported function. Code that uses the Mojo runtime
-  crashes under a foreign host without it. If you export a separate
-  initialization function instead, every host, whether it's written in C,
-  C++, Rust, or Swift, has to call it first, and a host that forgets
-  crashes the same way.
+- **Runtime initialization** (`@export`): Call `initialize_runtime()` at the
+  start of an exported function that uses the Mojo runtime's worker threads,
+  such as code that runs work in parallel or calls `parallelism_level()`. A
+  foreign host never runs Mojo's startup code, so those threads don't exist
+  until you initialize the runtime, and code that needs them crashes. Exported
+  functions that don't use worker threads don't need it.
+
+  If you export a separate initialization function, every host, whether it's
+  written in C, C++, Rust, etc, has to call it first, and a host that forgets
+  crashes the same way. `initialize_runtime()` is idempotent, so calling it
+  multiple times is safe:
+
+  ```mojo
+  from std.runtime import initialize_runtime
+
+  initialize_runtime()  # call first in affected exported functions
+  ```
+
+  {/* markdownlint-disable MD013 */}
+
+  For more details,
+  [see](https://github.com/modular/modular/blob/main/Mojo/stdlib/std/runtime/__init__.mojo).
+
+  {/* markdownlint-enable MD013 */}
+
+## Python
+
+### Python-specific interoperability
+
+- **Python version support.** Mojo supports CPython 3.10 and later,
+  but not free-threaded Python builds.
+- **Mojo errors become generic Python exceptions.** A Mojo `Error`
+  raised from a function registered with `def_function()` reaches
+  Python as `Exception`. To raise a specific type, register a raw
+  wrapper with `def_py_c_function()` and return
+  `raise_python_exception(e, ExceptionType.ValueError)` (or
+  `.TypeError`) from it. `ExceptionType` provides `Exception`,
+  `TypeError`, and `ValueError`.
+
+### Python-specific memory and pointers
+
+- **NumPy views:** `from_numpy_array()` gives Mojo a view of the
+  array's buffer, not a copy. Resizing or reallocating the array
+  while you use the view leaves the view pointing at freed memory.
+- **Downcast pointers:** `downcast_value_ptr[T]()` returns a pointer
+  with a wildcard origin, so Mojo doesn't track aliasing through
+  it. Don't mutate an object through two downcast pointers at the
+  same time. `unchecked_downcast_value_ptr[T]()` keeps the object's
+  origin but skips the type check.
 
 ### Python-specific conversions
 
@@ -251,71 +293,3 @@ on another platform.
   `int()`, so `3.9` becomes `3` and `"12"` becomes `12`.
   `Bool(py=)` uses truthiness. Check the Python type first when
   the input could be the wrong kind.
-
-### Python-specific memory and pointers
-
-- **NumPy views:** `from_numpy_array()` gives Mojo a view of the
-  array's buffer, not a copy. Resizing or reallocating the array
-  while you use the view leaves the view pointing at freed memory.
-- **Downcast pointers:** `downcast_value_ptr[T]()` returns a pointer
-  with a wildcard origin, so Mojo doesn't track aliasing through
-  it. Don't mutate an object through two downcast pointers at the
-  same time. `unchecked_downcast_value_ptr[T]()` also skips the
-  type check.
-
-## API and platform limitations
-
-The preceding failures concern unsafe calls that the compiler can't
-validate. The following are different: restrictions on supported calls,
-library resolution, and the runtime environment. Plan for them when
-building or distributing an application.
-
-### Calling foreign libraries
-
-- **`external_call()` doesn't load libraries.** It calls functions by
-  their C symbol names, which the linker must resolve. Link libraries
-  other than libc with `-Xlinker -l<name>` on `mojo build` or `mojo run`.
-  Use `OwnedDLHandle` to load libraries at runtime.
-- **Functions need C symbol names.** C++ functions need `extern "C"`,
-  Rust functions need `#[no_mangle] extern "C"`, and Swift functions
-  need `@_cdecl("name")`.
-- **`OwnedDLHandle` resolves symbols at runtime.** The library must be
-  installed on the machine running your program. Missing libraries
-  and symbols cause runtime errors. `check_symbol()` checks whether
-  a symbol exists, not whether its signature is correct.
-- **`mojo run` and `mojo build` resolve symbols differently.**
-  `mojo run` searches the loaded process image, while `mojo build`
-  links through a C compiler driver. libc is available to both, but
-  other system libraries may require explicit linking with
-  `-Xlinker -l<name>`.
-
-### Exporting Mojo to foreign code
-
-- **Exported libraries need the Mojo runtime.** Ship the Mojo runtime
-  libraries your library depends on with your shared library or Python
-  extension. List them with `ldd` (Linux) or `otool -L` (macOS) on the
-  built library, and on each Mojo library it lists. `mojo build`
-  records absolute paths into the Mojo install, so on the build machine
-  the library still finds the install's copies, and a missing library
-  shows up only on another machine. Configure relative paths such as
-  `@rpath` or `$ORIGIN` before distribution. On macOS, set the
-  library's install name with
-  `install_name_tool -id @rpath/libmylib.dylib`.
-  Otherwise, the host may fail to load the library.
-- **Crashes don't produce Mojo stack traces.** The foreign host owns
-  the process, so Mojo doesn't install its usual crash signal handler.
-  Use the host's crash reporting tools.
-- **The host controls process state.** `sys.argv()` doesn't receive
-  the host's command-line arguments. Once initialized, the Mojo
-  runtime remains active until the process exits. It can't be shut
-  down through an API.
-
-### Python-specific interoperability
-
-- **Python version support.** Mojo supports CPython 3.10 and later,
-  but not free-threaded Python builds.
-- **Mojo errors become generic Python exceptions.** A Mojo `Error`
-  raised from a function registered with `def_function()` reaches
-  Python as `Exception`. Use `raise_python_exception()` with an
-  `ExceptionType` to raise a specific type, such as `ValueError`
-  or `TypeError`.

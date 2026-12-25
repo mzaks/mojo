@@ -16,12 +16,12 @@ from max.algorithm.functional import stencil
 from std.testing import TestSuite
 
 from std.utils import IndexList
-from std.utils.coord import Coord
+from std.utils.coord import Coord, DynamicCoord
 from std.utils.numerics import min_or_neg_inf
 
 
 def _linear_index[rank: Int](coords: Coord, shape: IndexList[rank]) -> Int:
-    """Convert multi-dimensional coordinates to linear index (row-major)."""
+    """Converts multi-dimensional coordinates to linear index (row-major)."""
     var linear_idx = 0
     var stride = 1
 
@@ -37,6 +37,7 @@ def test_stencil_avg_pool() raises:
     print("== test_stencil_avg_pool")
     comptime rank = 4
     comptime stencil_rank = 2
+    comptime StencilPoint = DynamicCoord[DType.int, stencil_rank]
     comptime dtype = DType.float32
     comptime simd_with = 1
 
@@ -57,7 +58,7 @@ def test_stencil_avg_pool() raises:
 
     var input_stack = Array[
         Scalar[dtype], Int(input_shape_dims.flattened_length())
-    ](fill_with=lambda (i: Int) -> Scalar[dtype]: Scalar[dtype](i) + 1)
+    ](fill_with=lambda i: Scalar[dtype](i) + 1)
     var input_shape = IndexList[rank](1, input_height, input_width, 1)
     var output_stack = Array[
         Scalar[dtype], Int(output_shape_dims.flattened_length())
@@ -67,10 +68,10 @@ def test_stencil_avg_pool() raises:
     var output_ptr: Pointer[output.T, output.origin] = output.unsafe_ptr()
 
     def map_fn(
-        point: IndexList[stencil_rank, ...],
-    ) -> Tuple[IndexList[stencil_rank], IndexList[stencil_rank]]:
-        var lower_bound = IndexList[stencil_rank](point[0], point[1])
-        var upper_bound = IndexList[stencil_rank](
+        point: StencilPoint,
+    ) -> Tuple[StencilPoint, StencilPoint]:
+        var lower_bound = StencilPoint(point[0], point[1])
+        var upper_bound = StencilPoint(
             point[0] + pool_window_h, point[1] + pool_window_w
         )
         return lower_bound, upper_bound
@@ -123,16 +124,14 @@ def test_stencil_avg_pool() raises:
         var output_ptr: Pointer[output.T, output.origin] = output.unsafe_ptr()
         output_ptr.unsafe_store(linear_idx, res)
 
-    comptime stencil_axis = IndexList[stencil_rank](1, 2)
     stencil[
         rank,
         stencil_rank,
-        stencil_axis,
         simd_with,
         dtype,
     ](
-        output_shape,
-        input_shape,
+        Coord(output_shape),
+        Coord(input_shape),
         map_fn,
         dilation_fn,
         load_fn,
@@ -147,7 +146,7 @@ def test_stencil_avg_pool() raises:
     for i in range(0, output_height):
         for j in range(0, output_width):
             var idx = _linear_index(Coord(0, i, j, 0), output_shape)
-            print(output_ptr[unsafe_offset=idx], "\t", end="")
+            print(output_ptr.unsafe_offset(idx)[], "\t", end="")
         print("")
 
 
@@ -156,6 +155,7 @@ def test_stencil_avg_pool_padded() raises:
     print("== test_stencil_avg_pool_padded")
     comptime rank = 4
     comptime stencil_rank = 2
+    comptime StencilPoint = DynamicCoord[DType.int, stencil_rank]
     comptime dtype = DType.float32
     comptime simd_with = 1
 
@@ -177,7 +177,7 @@ def test_stencil_avg_pool_padded() raises:
     comptime output_shape_dims = IndexList[4](1, output_height, output_width, 1)
 
     var input_stack = Array[Scalar[dtype], input_shape_dims.flattened_length()](
-        fill_with=lambda (i: Int) -> Scalar[dtype]: Scalar[dtype](i) + 1
+        fill_with=lambda i: Scalar[dtype](i) + 1
     )
     var input_shape = IndexList[rank](1, input_height, input_width, 1)
     var output_stack = Array[
@@ -188,12 +188,10 @@ def test_stencil_avg_pool_padded() raises:
     var output_ptr: Pointer[output.T, output.origin] = output.unsafe_ptr()
 
     def map_fn(
-        point: IndexList[stencil_rank, ...],
-    ) -> Tuple[IndexList[stencil_rank], IndexList[stencil_rank]]:
-        var lower_bound = IndexList[stencil_rank](
-            point[0] - pad_h, point[1] - pad_w
-        )
-        var upper_bound = IndexList[stencil_rank](
+        point: StencilPoint,
+    ) -> Tuple[StencilPoint, StencilPoint]:
+        var lower_bound = StencilPoint(point[0] - pad_h, point[1] - pad_w)
+        var upper_bound = StencilPoint(
             point[0] + pool_window_h - pad_h, point[1] + pool_window_w - pad_w
         )
         return lower_bound, upper_bound
@@ -242,16 +240,14 @@ def test_stencil_avg_pool_padded() raises:
     def dilation_fn(dim: Int) -> Int:
         return 1
 
-    comptime stencil_axis = IndexList[stencil_rank](1, 2)
     stencil[
         rank,
         stencil_rank,
-        stencil_axis,
         simd_with,
         dtype,
     ](
-        output_shape,
-        input_shape,
+        Coord(output_shape),
+        Coord(input_shape),
         map_fn,
         dilation_fn,
         load_fn,
@@ -268,7 +264,7 @@ def test_stencil_avg_pool_padded() raises:
     for i in range(0, output_height):
         for j in range(0, output_width):
             var idx = _linear_index(Coord(0, i, j, 0), output_shape)
-            print(output_ptr[unsafe_offset=idx], "\t", end="")
+            print(output_ptr.unsafe_offset(idx)[], "\t", end="")
         print("")
 
 
@@ -277,6 +273,7 @@ def test_stencil_avg_pool_stride_2() raises:
     print("== test_stencil_avg_pool_stride_2")
     comptime rank = 4
     comptime stencil_rank = 2
+    comptime StencilPoint = DynamicCoord[DType.int, stencil_rank]
     comptime dtype = DType.float32
     comptime simd_with = 1
 
@@ -297,7 +294,7 @@ def test_stencil_avg_pool_stride_2() raises:
 
     var input_stack = Array[
         Scalar[dtype], Int(input_shape_dims.flattened_length())
-    ](fill_with=lambda (i: Int) -> Scalar[dtype]: Scalar[dtype](i) + 1)
+    ](fill_with=lambda i: Scalar[dtype](i) + 1)
     var input_shape = IndexList[rank](1, input_height, input_width, 1)
     var output_stack = Array[
         Scalar[dtype], Int(output_shape_dims.flattened_length())
@@ -307,12 +304,10 @@ def test_stencil_avg_pool_stride_2() raises:
     var output_ptr: Pointer[output.T, output.origin] = output.unsafe_ptr()
 
     def map_fn(
-        point: IndexList[stencil_rank, ...],
-    ) -> Tuple[IndexList[stencil_rank], IndexList[stencil_rank]]:
-        var lower_bound = IndexList[stencil_rank](
-            point[0] * stride, point[1] * stride
-        )
-        var upper_bound = IndexList[stencil_rank](
+        point: StencilPoint,
+    ) -> Tuple[StencilPoint, StencilPoint]:
+        var lower_bound = StencilPoint(point[0] * stride, point[1] * stride)
+        var upper_bound = StencilPoint(
             (point[0] * stride + pool_window_h),
             (point[1] * stride + pool_window_w),
         )
@@ -362,16 +357,14 @@ def test_stencil_avg_pool_stride_2() raises:
     def dilation_fn(dim: Int) -> Int:
         return 1
 
-    comptime stencil_axis = IndexList[stencil_rank](1, 2)
     stencil[
         rank,
         stencil_rank,
-        stencil_axis,
         simd_with,
         dtype,
     ](
-        output_shape,
-        input_shape,
+        Coord(output_shape),
+        Coord(input_shape),
         map_fn,
         dilation_fn,
         load_fn,
@@ -386,7 +379,7 @@ def test_stencil_avg_pool_stride_2() raises:
     for i in range(0, output_height):
         for j in range(0, output_width):
             var idx = _linear_index(Coord(0, i, j, 0), output_shape)
-            print(output_ptr[unsafe_offset=idx], "\t", end="")
+            print(output_ptr.unsafe_offset(idx)[], "\t", end="")
         print("")
 
 
@@ -395,6 +388,7 @@ def test_stencil_max_pool_dilation_2() raises:
     print("== test_stencil_max_pool_dilation_2")
     comptime rank = 4
     comptime stencil_rank = 2
+    comptime StencilPoint = DynamicCoord[DType.int, stencil_rank]
     comptime dtype = DType.float32
     comptime simd_with = 1
 
@@ -419,7 +413,7 @@ def test_stencil_max_pool_dilation_2() raises:
 
     var input_stack = Array[
         Scalar[dtype], Int(input_shape_dims.flattened_length())
-    ](fill_with=lambda (i: Int) -> Scalar[dtype]: Scalar[dtype](i) + 1)
+    ](fill_with=lambda i: Scalar[dtype](i) + 1)
     var input_shape = IndexList[rank](1, input_height, input_width, 1)
     var output_stack = Array[
         Scalar[dtype], Int(output_shape_dims.flattened_length())
@@ -429,12 +423,10 @@ def test_stencil_max_pool_dilation_2() raises:
     var output_ptr: Pointer[output.T, output.origin] = output.unsafe_ptr()
 
     def map_fn(
-        point: IndexList[stencil_rank, ...],
-    ) -> Tuple[IndexList[stencil_rank], IndexList[stencil_rank]]:
-        var lower_bound = IndexList[stencil_rank](
-            point[0] * stride, point[1] * stride
-        )
-        var upper_bound = IndexList[stencil_rank](
+        point: StencilPoint,
+    ) -> Tuple[StencilPoint, StencilPoint]:
+        var lower_bound = StencilPoint(point[0] * stride, point[1] * stride)
+        var upper_bound = StencilPoint(
             (point[0] * stride + pool_window_h * dilation),
             (point[1] * stride + pool_window_w * dilation),
         )
@@ -484,16 +476,14 @@ def test_stencil_max_pool_dilation_2() raises:
     def dilation_fn(dim: Int) -> Int:
         return dilation
 
-    comptime stencil_axis = IndexList[stencil_rank](1, 2)
     stencil[
         rank,
         stencil_rank,
-        stencil_axis,
         simd_with,
         dtype,
     ](
-        output_shape,
-        input_shape,
+        Coord(output_shape),
+        Coord(input_shape),
         map_fn,
         dilation_fn,
         load_fn,
@@ -508,7 +498,7 @@ def test_stencil_max_pool_dilation_2() raises:
     for i in range(0, output_height):
         for j in range(0, output_width):
             var idx = _linear_index(Coord(0, i, j, 0), output_shape)
-            print(output_ptr[unsafe_offset=idx], "\t", end="")
+            print(output_ptr.unsafe_offset(idx)[], "\t", end="")
         print("")
 
 
@@ -516,15 +506,16 @@ def test_stencil_max_pool_dilation_2() raises:
 def test_stencil_size_0() raises:
     comptime rank = 4
     comptime stencil_rank = 2
+    comptime StencilPoint = DynamicCoord[DType.int, stencil_rank]
 
     # An output shape whose last dimension is 0 means we should do zero work.
     var output_shape = IndexList[rank](1, 1, 1, 0)
     var input_shape = IndexList[rank](1, 1, 1, 1)
 
     def map_fn(
-        point: IndexList[stencil_rank, ...],
-    ) -> Tuple[IndexList[stencil_rank], IndexList[stencil_rank]]:
-        return IndexList[stencil_rank](0, 0), IndexList[stencil_rank](1, 1)
+        point: StencilPoint,
+    ) -> Tuple[StencilPoint, StencilPoint]:
+        return StencilPoint(0, 0), StencilPoint(1, 1)
 
     def map_strides(dim: Int) -> Int:
         return 1
@@ -551,16 +542,14 @@ def test_stencil_size_0() raises:
     ](point: Coord, val: SIMD[.float32, simd_width],):
         pass
 
-    comptime stencil_axis = IndexList[stencil_rank](1, 2)
     stencil[
         rank,
         stencil_rank,
-        stencil_axis,
         1,
         DType.float32,
     ](
-        output_shape,
-        input_shape,
+        Coord(output_shape),
+        Coord(input_shape),
         map_fn,
         map_strides,
         load_fn,

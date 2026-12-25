@@ -23,4 +23,9 @@ paths, navigating directories, checking file existence, or performing
 path-related queries in a platform-independent way.
 """
 
-from .path import DIR_SEPARATOR, Path, _dir_of_current_file, cwd
+from .path import (
+    Path,
+    _dir_of_current_file,
+    cwd,
+    dir_separator,
+)

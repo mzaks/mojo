@@ -29,6 +29,7 @@
 #include "AsyncRT/Runtime/Globals/VirtualDeviceGlobals.h"
 #include "CompilationDevice.h"
 #include "ErrorMacros.h"
+#include "HostRegisterFlags.h"
 #include "Support/AlignedAlloc.h"
 #include "Support/ErrorOr.h"
 #include "Support/RCRef.h"
@@ -43,6 +44,7 @@
 #include "llvm/ADT/Twine.h"
 #include <dlpack/dlpack.h>
 
+#include <array>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -57,8 +59,8 @@
 #include <vector>
 
 // Opaque handles to the heap allocated wrapped Mojo values the MojoHAL_*
-// exports create and release. The Mojo side types the same handles as
-// `_DeviceContextBoxPtr` etc. in hal_device_context_exports.mojo.
+// exports create and release; the exports are declared in
+// MLRT/lib/Driver/DeviceContext/HAL/MojoHALExports.h.
 struct MojoHALContextBox;
 struct MojoHALBufferBox;
 struct MojoHALScopeBox;
@@ -151,7 +153,7 @@ public:
   API api() const { return api_; }
   int id() const { return id_; }
   /// Whether this is a virtual (compile-only) device.
-  bool isVirtual() const { return compilationDevice_ != nullptr; }
+  bool isVirtual() const { return virtualArch_.has_value(); }
   ErrorOr<const char *> getArchName() const;
   const std::string &name() const { return name_; }
   ErrorOrSuccess isCompatible() const;
@@ -159,13 +161,18 @@ public:
   /// Queries a numeric device attribute. `attr` is forwarded to the plugin as
   /// a CUDA-style `CUdevice_attribute` code; non-CUDA plugins translate it.
   ErrorOr<int> getAttribute(Attribute attr) const;
+  /// Returns the PCI address in the legacy backend's form. CUDA and HIP only.
+  ErrorOr<std::string> getPciBusId() const;
+  /// Returns the vendor UUID, or no value when the device has none.
+  ErrorOr<std::optional<std::array<uint8_t, 16>>> getUuid() const;
   /// Memory held by device-graph pools. The HAL backend does not support
   /// device graphs, so no graph pool ever exists and both counters are zero.
   ErrorOr<GraphMemInfo> getGraphMemoryInfo() const { return GraphMemInfo(); }
   /// The plugin's `max_allocation_size` property, else total device memory.
   ErrorOr<size_t> maxSingleAllocationSize() const;
   /// Mirrors `M::Driver::Device::AllocationRange`. The HAL plugin ABI has no
-  /// allocation-range query, so `allocationRange` always errors.
+  /// query by address, so `allocationRange` always errors; see
+  /// `DeviceContext::bytesToAllocationEnd`.
   struct AllocationRange {
     void *base;
     size_t size;
@@ -178,7 +185,9 @@ public:
   /// report false.
   ErrorOr<bool> isHostUnified() const;
 
-  /// Creates a new context (with its own stream) on this device.
+  /// Creates a new context (with its own stream) on this device. A device
+  /// whose plugin reports `max_contexts_per_device` of 1 shares this Device's
+  /// own context instead.
   ErrorOr<DeviceContextRef> createContext();
 
   /// DLPack device descriptor for this device. Mirrors the legacy
@@ -197,26 +206,22 @@ public:
 
 private:
   friend class DeviceContext;
-  Device(MojoHALContextBox *mojoCtx, API api, std::string apiStr, int id,
-         std::string name)
-      : mojoCtx_(mojoCtx), api_(api), apiStr_(std::move(apiStr)), id_(id),
-        name_(std::move(name)) {}
+  Device(MojoHALContextBox *mojoCtx, API api, int id, std::string name)
+      : mojoCtx_(mojoCtx), api_(api), id_(id), name_(std::move(name)) {}
 
   /// Virtual (compile-only) device: no Mojo HAL box, every device query
-  /// answered from `compilationDevice` or a constant.
-  Device(std::unique_ptr<CompilationDevice> compilationDevice, API api,
-         std::string apiStr, int id, std::string name)
-      : mojoCtx_(nullptr), api_(api), apiStr_(std::move(apiStr)), id_(id),
-        name_(std::move(name)),
-        compilationDevice_(std::move(compilationDevice)) {}
+  /// answered from `virtualArch` or a constant.
+  Device(std::string virtualArch, API api, int id, std::string name)
+      : mojoCtx_(nullptr), api_(api), id_(id), name_(std::move(name)),
+        virtualArch_(std::move(virtualArch)) {}
 
   MojoHALContextBox *mojoCtx_; // DeviceContext owned by this Device.
   API api_;
-  std::string apiStr_; // Plugin api string as passed to create().
   int id_;
   std::string name_;
   mutable std::string archName_;
-  std::unique_ptr<CompilationDevice> compilationDevice_;
+  /// The target arch of a virtual device; empty for a real one.
+  std::optional<std::string> virtualArch_;
 };
 
 // Numeric device attributes, by CUDA-style `CUdevice_attribute` code. Mirrors
@@ -290,7 +295,8 @@ public:
 
   void *ptr() const { return ptr_; }
   /// Relinquishes ownership of the underlying allocation to the caller and
-  /// returns its pointer; destroying the buffer then frees nothing.
+  /// returns its pointer; destroying the buffer then frees nothing. Returns
+  /// null, and keeps ownership, if the driver plugin refuses to release it.
   void *releasePtr();
 
   /// Wraps a heap-boxed Mojo `DeviceBuffer` surrendered by the Mojo side (the
@@ -351,7 +357,12 @@ private:
   friend class DeviceContext;
 
   /// Which MojoHAL_*_release entry frees `mojoBox_`.
-  enum class BoxKind : uint8_t { Device, Host, Mmap };
+  enum class BoxKind : uint8_t { Device, Host, Mmap, HostRegister };
+
+  /// Delays a registered range's unregister until `ctx`'s work on it drains.
+  void recordUsedOnContext(DeviceContext &ctx);
+
+  void *hostSidePtr() const { return hostPtr_ ? hostPtr_ : ptr_; }
 
   DeviceBuffer(MojoHALBufferBox *mojoBox, void *ptr, size_t byteSize,
                bool isHost, BoxKind kind, DeviceContextRef context,
@@ -362,6 +373,8 @@ private:
   MojoHALBufferBox
       *mojoBox_; // Heap-boxed Mojo buffer (DeviceBuffer/HostBuffer/mmap).
   void *ptr_;
+  /// CPU address of a registered range; `ptr_` is its device address.
+  void *hostPtr_ = nullptr;
   size_t byteSize_;
   bool isHost_;
   BoxKind kind_;
@@ -374,6 +387,9 @@ private:
   /// non-owning: frees through the driver on destruction unless a destructor
   /// was set or the pointer was released.
   bool freeOnDestroy_ = false;
+  /// Other contexts that copied a registered range; its unregister waits.
+  std::mutex usedContextsMu_;
+  llvm::SmallVector<DeviceContextRef, 1> usedContexts_;
 };
 
 /// RAII guard that makes a context's driver context current on the calling
@@ -638,6 +654,8 @@ public:
   // ===-- Streams / events ---------------------------------------------=== //
 
   ErrorOr<DeviceStreamRef> stream() const;
+  ErrorOrSuccess streamPriorityRange(int *leastPriority,
+                                     int *greatestPriority) const;
   ErrorOr<DeviceStreamRef> createStream(int priority = 0);
   /// Wraps a foreign driver stream. Not supported by the HAL backend; fails.
   ErrorOr<DeviceStreamRef> createExternalStream(void *externalStream);
@@ -791,11 +809,21 @@ public:
     return Error("getHostAccessiblePointer is not supported on this device");
   }
 
-  /// Grants the device access to a host range. The HAL API has no host-wrap
-  /// primitive yet, so this reports the legacy "unsupported" default.
-  ErrorOr<DeviceBufferRef> wrapHostMemory(void *ptr, size_t byteSize) {
-    return Error("wrapHostMemory is not supported on this device");
-  }
+  /// Registers a host range. Use the returned `ptr()` for device copies.
+  /// `IoMemory` needs a plugin that reports it (CUDA, HIP).
+  ErrorOr<DeviceBufferRef>
+  wrapHostMemory(void *ptr, size_t byteSize,
+                 HostRegisterFlags flags = HostRegisterFlags::None);
+
+  /// Returns the bytes from `offset` in `buffer` to the end of the vendor
+  /// allocation that holds that byte, or nothing where the device cannot
+  /// answer. The count can pass the end of `buffer`.
+  ErrorOr<std::optional<size_t>>
+  bytesToAllocationEnd(const DeviceBuffer &buffer, size_t offset);
+
+  /// Returns a dma-buf fd the caller owns, or nothing where the device cannot
+  /// export. `buffer` is page-aligned device memory that outlives every import.
+  ErrorOr<std::optional<int>> exportDmaBuf(const DeviceBuffer &buffer);
 
   /// Runs `handler` on a later poll, once the work enqueued so far completes.
   ErrorOrSuccess enqueueEventHandler(std::function<void()> handler);
@@ -819,13 +847,6 @@ public:
       reportNoMojoHandle();
     return mojoCtx_;
   }
-
-  /// Adopts a heap-boxed Mojo `DeviceContext` produced by the Mojo
-  /// a boxed Mojo `DeviceContext` (the reverse of `mojoHandle()`): the returned
-  /// C++ context takes ownership of `mojoBox` and releases it when its
-  /// refcount reaches zero. Used by the graph runtime to materialize a C++
-  /// `DeviceContext` from the opaque handle a kernel hands back.
-  static ErrorOr<DeviceContextRef> adoptMojoBox(void *mojoBox);
 
 private:
   friend class Device;

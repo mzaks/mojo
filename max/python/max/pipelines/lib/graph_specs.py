@@ -22,14 +22,14 @@ role.
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from functools import cached_property
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from max import tree
 from max._artifact.value_types import ArtifactError, treedef_to_json
@@ -38,14 +38,41 @@ from max.engine import CompiledModel, InferenceSession, Model
 from max.graph import Graph, Type
 from max.graph import Module as GraphModule
 from max.nn import Module as ModuleV3
-from max.nn.legacy import Module
 from max.nn.legacy.graph_groups import HiddenStates, Logits, TPSignals
 from max.nn.module import InputType
 from max.pipelines.modeling.eager_validation import eager_validator
 from max.tensor import Tensor
-from max.tensor.compilation import CompiledCallable, StagedGraph
+from max.tensor.compilation import (
+    CompiledCallable,
+    LayoutTree,
+    Signature,
+    StagedGraph,
+)
 from max.tensor.sharding import BufferLayout, TensorLayout
 from max.tensor.sharding.types import as_layout
+
+
+class _GraphTracer(Protocol):
+    """Traces a graph that is not a module's.
+
+    :class:`~max.nn.ep.init.EPInitGraph` is one, and so is a
+    :class:`~max.nn.legacy.Module`.
+    """
+
+    def trace(
+        self,
+        *input_types: Type[Any],
+        name: str | None = None,
+        module: GraphModule | None = None,
+        custom_extensions: Iterable[Path] = (),
+        is_device_graph: bool = False,
+    ) -> Graph:
+        """Traces the graph over ``input_types``."""
+        ...
+
+    def state_dict(self) -> Mapping[str, DLPackArray]:
+        """Returns the graph's weights, keyed by name."""
+        ...
 
 
 class GraphRole(str, Enum):
@@ -90,8 +117,17 @@ class GraphRole(str, Enum):
     A registration that adds it serves through
     :class:`~max.pipelines.lib.pipeline_variants.block_diffusion_text_generation.BlockDiffusionTextGenerationPipeline`."""
 
+    STATIC_INIT = "static_init"
+    """Initializes immutable deployment buffers once before any decoder step."""
+
     EP_INIT = "ep_init"
     """The one-time expert-parallel setup graph run at engine startup."""
+
+    COLLECTIVE_INIT = "collective_init"
+    """Sets up a collective group once at engine startup and returns each
+    device's region addresses and sizes, which the engine binds as the
+    decoder's :class:`~max.nn.legacy.graph_groups.CollectiveRegions`
+    inputs."""
 
     SPEC_DECODER = "spec_decoder"
     """One speculative-decoding step, the target and draft models fused:
@@ -109,7 +145,8 @@ class GraphSpec:
 
     Args:
         module: The module whose ``__call__`` (``forward`` for a ModuleV3
-            module) the graph traces.
+            module) the graph traces, or an object with a ``trace`` method,
+            such as :class:`~max.nn.ep.init.EPInitGraph`.
         name: The graph's name. Graphs in one group need distinct names.
         input_types: The graph's input types: a sequence, or a named tree
             such as a module's ``input_tree`` whose leaves are the inputs in
@@ -131,7 +168,7 @@ class GraphSpec:
             a graph that runs on several devices.
     """
 
-    module: Module | ModuleV3[..., Any]
+    module: _GraphTracer | ModuleV3[..., Any]
     name: str
     input_types: Sequence[tree.Tree[InputType]] | Mapping[str, object]
     weights: Mapping[str, DLPackArray] | None = None
@@ -198,7 +235,7 @@ _compile_roles_separately: ContextVar[bool] = ContextVar(
 
 
 @contextmanager
-def compile_roles_separately() -> Iterator[None]:
+def compile_roles_separately() -> Generator[None]:
     """Compiles each role's graph on its own while active, ignoring groups.
 
     A pipeline artifact stores one MEF per role, so ``max export`` builds
@@ -211,8 +248,24 @@ def compile_roles_separately() -> Iterator[None]:
         _compile_roles_separately.reset(token)
 
 
+def roles_compile_separately() -> bool:
+    """Whether groups are being ignored, so every role compiles on its own.
+
+    A caller that names a group needs this to know whether the group will
+    actually form, since a name only has to be unique inside one that does.
+
+    Returns:
+        True while :func:`compile_roles_separately` is active.
+    """
+    return _compile_roles_separately.get()
+
+
 def compile_and_init_graphs(
-    session: InferenceSession, specs: Mapping[str, GraphSpec]
+    session: InferenceSession,
+    specs: Mapping[str, GraphSpec],
+    *,
+    tile_based_fusion: bool = False,
+    k_major_matmul_weights: bool = True,
 ) -> dict[str, CompiledCallable[..., Any]]:
     """Compiles and initializes each role's graph.
 
@@ -236,6 +289,12 @@ def compile_and_init_graphs(
     Args:
         session: The session that compiles and initializes the graphs.
         specs: The graphs to compile, keyed by role.
+        tile_based_fusion: Whether to compile under the tile-based
+            programming model, for backends whose elementwise kernels lower
+            only under it. Defaults to ``False``.
+        k_major_matmul_weights: Whether fusion may store constant matmul
+            weights on accelerators as ``[N, K]``. Set ``False`` for backends
+            whose matmul kernels read ``[K, N]`` faster. Defaults to ``True``.
 
     Returns:
         Each role's compiled, initialized graph.
@@ -272,18 +331,26 @@ def compile_and_init_graphs(
             traced_graph = GraphModule()
             graphs = {role: specs[role].trace(traced_graph) for role in members}
             # A graph carries its own extensions; a module of graphs does not.
-            extensions = [
-                path
-                for role in members
-                for path in specs[role].custom_extensions
-            ]
+            # Deduplicated because members commonly share one: the compile and
+            # the digest taken for it both read this list, and neither drops a
+            # repeat.
+            extensions = list(
+                dict.fromkeys(
+                    path
+                    for role in members
+                    for path in specs[role].custom_extensions
+                )
+            )
         output_trees = {
             role: graph.output_tree for role, graph in graphs.items()
         }
         # Not session.load_all, which drops the compiled model a callable
         # keeps to export its MEF.
         compiled = session.compile_reusing_mefs(
-            traced_graph, custom_extensions=extensions
+            traced_graph,
+            custom_extensions=extensions,
+            tile_based_fusion=tile_based_fusion,
+            k_major_matmul_weights=k_major_matmul_weights,
         )
 
         weights: dict[str, DLPackArray] = {}
@@ -307,8 +374,12 @@ def compile_and_init_graphs(
                 # The trace's own signature, so the callable takes and
                 # returns what ``forward`` does and adds any signal buffers.
                 staged, registry = spec._staged
-                callables[role] = CompiledCallable.from_engine_model(
-                    staged, compiled, model, registry, signals_group=tp_signals
+                callables[role] = CompiledCallable(
+                    staged.signature,
+                    compiled,
+                    model,
+                    registry,
+                    signals_group=tp_signals,
                 )
             else:
                 callables[role] = graph_callable(
@@ -371,6 +442,17 @@ class _EagerCallable:
                 )
         self.module = spec.module
         _, self.in_tree = _input_signature(spec.input_types)
+        # The module's parameters now hold the weights, so a trace reads
+        # them instead of the checkpoint.
+        self._spec = replace(spec, weights=None)
+
+    @cached_property
+    def signature(self) -> Signature:
+        """The calling convention the role's compiled graph would have.
+
+        Reading it traces the module once, without compiling it.
+        """
+        return self._spec._staged[0].signature
 
     def __call__(self, *buffers: Buffer) -> Any:
         """Runs the module on one buffer per graph input, in graph order."""
@@ -524,6 +606,8 @@ def graph_callable(
     out_layouts, out_tree = tree.flatten(
         tree.map(as_layout, output_types), leaf=TensorLayout
     )
-    return CompiledCallable.from_compiled(
-        compiled, model, in_layouts, in_tree, out_layouts, out_tree
+    signature = Signature(
+        LayoutTree(tuple(in_layouts), in_tree),
+        LayoutTree(tuple(out_layouts), out_tree),
     )
+    return CompiledCallable(signature, compiled, model)

@@ -24,7 +24,9 @@
 //===----------------------------------------------------------------------===//
 
 #include "MLRT/Driver/DeviceContext/DeviceContext.h"
-#include "MLRT/lib/Driver/DeviceContext/MemoryManager.h"
+#include "MLRT/lib/Driver/DeviceContext/DeviceAllocator.h"
+#include "MLRT/lib/Driver/DeviceContext/DeviceContextInternal.h"
+#include "MLRT/lib/Driver/MemoryManager/MemoryManager.h"
 #include "TestUtils.h"
 
 #include "gtest/gtest.h"
@@ -66,9 +68,9 @@ protected:
     ErrorOr<Device::MemInfo> memInfo = device.getMemoryInfo();
     if (memInfo.isError())
       return nullptr;
-    return std::unique_ptr<MemoryManager>(MemoryManager::onDevice(
+    return createDeviceMemoryManager(
         device, *memInfo, device.allocationAlignment(),
-        /*memoryLimit=*/static_cast<int64_t>(budgetBytes)));
+        /*memoryLimit=*/static_cast<int64_t>(budgetBytes));
   }
 };
 
@@ -110,8 +112,9 @@ TEST_F(MemoryManagerVMMTest, Phase0ChunkIsVmmBacked) {
   MemoryManagerFreeList &freeList = *cache->freeList();
   ASSIGN_NO_ERR(DeviceContextRef, ctx, DeviceContext::create(Device::gpuAPI));
 
-  ASSIGN_NO_ERR(void *, ptr,
-                freeList.allocate(256 * kMiB, Device::AllocMode::SYNC));
+  ASSIGN_NO_ERR(
+      void *, ptr,
+      freeList.allocate(256 * kMiB, AllocatorContext::AllocMode::SYNC));
   EXPECT_NE(ptr, nullptr);
   EXPECT_NO_ERR(writeAndVerify(*ctx, ptr, 256 * kMiB, 256 * kMiB));
   EXPECT_NO_ERR(freeList.free(ptr));
@@ -124,7 +127,7 @@ TEST_F(MemoryManagerVMMTest, Phase0ChunkIsVmmBacked) {
 // request can succeed is VMM defrag assembling it from scattered free granules.
 TEST_F(MemoryManagerVMMTest,
        DefragSatisfiesRequestExceedingLargestContiguousBlock) {
-  const Device::AllocMode mode = Device::AllocMode::SYNC;
+  const AllocatorContext::AllocMode mode = AllocatorContext::AllocMode::SYNC;
   const size_t kBudget = 4 * kGiB;  // pool == 4 chunks of chunk_percent=25
   const size_t kChunk = 1 * kGiB;   // 1 GiB chunks (largest contiguous block)
   const size_t kBig = 3 * kGiB / 2; // 1.5 GiB > any single chunk
@@ -164,7 +167,7 @@ TEST_F(MemoryManagerVMMTest,
 // surviving record would have it reach through a dangling pointer on the next
 // allocation miss.
 TEST_F(MemoryManagerVMMTest, PendingFreeCancelledWhenFreeListDestroyed) {
-  const Device::AllocMode mode = Device::AllocMode::SYNC;
+  const AllocatorContext::AllocMode mode = AllocatorContext::AllocMode::SYNC;
   ASSIGN_NO_ERR(DeviceRef, device, dev());
   std::unique_ptr<MemoryManager> cache = makeCache(*device, 4 * kGiB);
   ASSERT_NE(cache, nullptr);
@@ -172,11 +175,13 @@ TEST_F(MemoryManagerVMMTest, PendingFreeCancelledWhenFreeListDestroyed) {
 
   {
     // Deferral is on, so freeing through this child parks a record.
-    MemoryManagerFreeList child(ctx.getPointer(), *cache, cache->freeList(),
-                                /*disableFlush=*/false, /*label=*/"cancel");
-    ASSIGN_NO_ERR(void *, ptr, child.allocate(256 * kMiB, mode));
+    std::unique_ptr<MemoryManagerFreeList> child =
+        createFreeListForContext(*ctx, *cache, cache->freeList(),
+                                 /*disableFlush=*/false,
+                                 /*label=*/"cancel");
+    ASSIGN_NO_ERR(void *, ptr, child->allocate(256 * kMiB, mode));
     EXPECT_NE(ptr, nullptr);
-    EXPECT_NO_ERR(child.free(ptr));
+    EXPECT_NO_ERR(child->free(ptr));
     // `child` is destroyed here with its record still queued.
   }
 
@@ -198,16 +203,18 @@ TEST_F(MemoryManagerVMMTest, PendingFreeCancelledWhenFreeListDestroyed) {
 // created during capture and the block stays put until a later free or
 // teardown.
 TEST_F(MemoryManagerVMMTest, NoDeferredFreeRecordedDuringGraphCapture) {
-  const Device::AllocMode mode = Device::AllocMode::SYNC;
+  const AllocatorContext::AllocMode mode = AllocatorContext::AllocMode::SYNC;
   ASSIGN_NO_ERR(DeviceRef, device, dev());
   std::unique_ptr<MemoryManager> cache = makeCache(*device, 4 * kGiB);
   ASSERT_NE(cache, nullptr);
   ASSIGN_NO_ERR(DeviceContextRef, ctx, DeviceContext::create(Device::gpuAPI));
 
   {
-    MemoryManagerFreeList child(ctx.getPointer(), *cache, cache->freeList(),
-                                /*disableFlush=*/false, /*label=*/"capture");
-    ASSIGN_NO_ERR(void *, ptr, child.allocate(256 * kMiB, mode));
+    std::unique_ptr<MemoryManagerFreeList> child =
+        createFreeListForContext(*ctx, *cache, cache->freeList(),
+                                 /*disableFlush=*/false,
+                                 /*label=*/"capture");
+    ASSIGN_NO_ERR(void *, ptr, child->allocate(256 * kMiB, mode));
     EXPECT_NE(ptr, nullptr);
 
     // Capture on the context's own stream, which is what isGraphCapturing()
@@ -215,14 +222,14 @@ TEST_F(MemoryManagerVMMTest, NoDeferredFreeRecordedDuringGraphCapture) {
     ASSIGN_NO_ERR(DeviceStreamRef, stream, ctx->stream());
     EXPECT_NO_ERR(stream->beginCapture());
     ASSERT_TRUE(ctx->isGraphCapturing());
-    EXPECT_NO_ERR(child.free(ptr));
+    EXPECT_NO_ERR(child->free(ptr));
     ErrorOr<DeviceGraphRef> graph = stream->endCapture();
     EXPECT_FALSE(graph.isError()) << graph.getError();
 
     // With a record, the drain would migrate the block to the parent and leave
     // this freelist empty.
     EXPECT_NO_ERR(cache->drainCompletedFrees());
-    EXPECT_FALSE(child.empty());
+    EXPECT_FALSE(child->empty());
   }
   cache->clear();
 }
@@ -233,7 +240,7 @@ TEST_F(MemoryManagerVMMTest, NoDeferredFreeRecordedDuringGraphCapture) {
 // of `recoverable_by_sync`: counting them there made DRIV-690 read as
 // `avoidable` and offer a synchronize against ~50 GB no wait could free.
 TEST_F(MemoryManagerVMMTest, GraphPoolFreesAreRetainedNotSyncRecoverable) {
-  const Device::AllocMode mode = Device::AllocMode::SYNC;
+  const AllocatorContext::AllocMode mode = AllocatorContext::AllocMode::SYNC;
   const size_t kBudget = 4 * kGiB;
   ASSIGN_NO_ERR(DeviceRef, device, dev());
   std::unique_ptr<MemoryManager> cache = makeCache(*device, kBudget);
@@ -241,15 +248,17 @@ TEST_F(MemoryManagerVMMTest, GraphPoolFreesAreRetainedNotSyncRecoverable) {
   ASSIGN_NO_ERR(DeviceContextRef, ctx, DeviceContext::create(Device::gpuAPI));
 
   {
-    MemoryManagerFreeList pool(ctx.getPointer(), *cache, cache->freeList(),
-                               /*disableFlush=*/true, /*label=*/"graphPool");
+    std::unique_ptr<MemoryManagerFreeList> pool =
+        createFreeListForContext(*ctx, *cache, cache->freeList(),
+                                 /*disableFlush=*/true,
+                                 /*label=*/"graphPool");
     std::vector<void *> bufs;
     for (int i = 0; i < 3; ++i) {
-      ASSIGN_NO_ERR(void *, p, pool.allocate(1 * kGiB, mode));
+      ASSIGN_NO_ERR(void *, p, pool->allocate(1 * kGiB, mode));
       bufs.push_back(p);
     }
     for (void *p : bufs)
-      EXPECT_NO_ERR(pool.free(p));
+      EXPECT_NO_ERR(pool->free(p));
     // Everything a wait could do has been done, so what remains held is held
     // for good.
     EXPECT_NO_ERR(ctx->synchronize());
@@ -284,10 +293,10 @@ TEST_F(MemoryManagerVMMTest, GraphPoolFreesAreRetainedNotSyncRecoverable) {
 // DeviceContextRef. Were it to hold one, a context whose gating event cannot
 // fire -- a trapped kernel, say -- would never be destroyed.
 TEST_F(MemoryManagerVMMTest, PendingFreeDoesNotKeepContextAlive) {
-  const Device::AllocMode mode = Device::AllocMode::SYNC;
+  const AllocatorContext::AllocMode mode = AllocatorContext::AllocMode::SYNC;
 
   ASSIGN_NO_ERR(DeviceContextRef, ctx, DeviceContext::create(Device::gpuAPI));
-  MemoryManagerFreeList &fl = ctx->freeList();
+  MemoryManagerFreeList &fl = DeviceContextInternal::freeList(*ctx);
 
   // Freeing rotates the ring and queues a record gated on a fresh event.
   ASSIGN_NO_ERR(void *, ptr, fl.allocate(4 * kMiB, mode));
@@ -304,7 +313,7 @@ TEST_F(MemoryManagerVMMTest, PendingFreeDoesNotKeepContextAlive) {
 // view's free list, but it must stay out of the reclaim set until the base
 // stream has run past that read, or defrag remaps the granules under it.
 TEST_F(MemoryManagerVMMTest, ViewFreeStaysUnreclaimableWhileBaseReadQueued) {
-  const Device::AllocMode mode = Device::AllocMode::SYNC;
+  const AllocatorContext::AllocMode mode = AllocatorContext::AllocMode::SYNC;
   ASSIGN_NO_ERR(DeviceRef, device, dev());
   std::unique_ptr<MemoryManager> cache = makeCache(*device, 4 * kGiB);
   ASSERT_NE(cache, nullptr);
@@ -317,15 +326,17 @@ TEST_F(MemoryManagerVMMTest, ViewFreeStaysUnreclaimableWhileBaseReadQueued) {
   ASSIGN_NO_ERR(DeviceBufferRef, readback, base->createHostBuffer(64));
 
   {
-    MemoryManagerFreeList sideList(side.getPointer(), *cache, cache->freeList(),
-                                   /*disableFlush=*/false, /*label=*/"side");
-    ASSIGN_NO_ERR(void *, result, sideList.allocate(1 * kGiB, mode));
+    std::unique_ptr<MemoryManagerFreeList> sideList =
+        createFreeListForContext(*side, *cache, cache->freeList(),
+                                 /*disableFlush=*/false,
+                                 /*label=*/"side");
+    ASSIGN_NO_ERR(void *, result, sideList->allocate(1 * kGiB, mode));
 
     flag->reset();
     EXPECT_NO_ERR(stream->enqueueWaitOnFlag(*flag, 1));
     EXPECT_NO_ERR(base->enqueueCopyFromDevice(readback->ptr(), result, 64));
 
-    EXPECT_NO_ERR(sideList.free(result));
+    EXPECT_NO_ERR(sideList->free(result));
     EXPECT_NO_ERR(side->synchronize());
     EXPECT_NO_ERR(cache->drainCompletedFrees());
     EXPECT_EQ(cache->oomSnapshotForTesting(0).reclaimableGranules, 0u)
@@ -341,7 +352,7 @@ TEST_F(MemoryManagerVMMTest, ViewFreeStaysUnreclaimableWhileBaseReadQueued) {
 // A capturing base stream cannot gate a view's free either, so the free is not
 // deferred, as when the view's own stream captures.
 TEST_F(MemoryManagerVMMTest, NoDeferredViewFreeWhileBaseCaptures) {
-  const Device::AllocMode mode = Device::AllocMode::SYNC;
+  const AllocatorContext::AllocMode mode = AllocatorContext::AllocMode::SYNC;
   ASSIGN_NO_ERR(DeviceRef, device, dev());
   std::unique_ptr<MemoryManager> cache = makeCache(*device, 4 * kGiB);
   ASSERT_NE(cache, nullptr);
@@ -352,17 +363,19 @@ TEST_F(MemoryManagerVMMTest, NoDeferredViewFreeWhileBaseCaptures) {
   ASSIGN_NO_ERR(DeviceStreamRef, stream, base->stream());
 
   {
-    MemoryManagerFreeList sideList(side.getPointer(), *cache, cache->freeList(),
-                                   /*disableFlush=*/false, /*label=*/"side");
-    ASSIGN_NO_ERR(void *, ptr, sideList.allocate(256 * kMiB, mode));
+    std::unique_ptr<MemoryManagerFreeList> sideList =
+        createFreeListForContext(*side, *cache, cache->freeList(),
+                                 /*disableFlush=*/false,
+                                 /*label=*/"side");
+    ASSIGN_NO_ERR(void *, ptr, sideList->allocate(256 * kMiB, mode));
     EXPECT_NO_ERR(stream->beginCapture());
-    EXPECT_NO_ERR(sideList.free(ptr));
+    EXPECT_NO_ERR(sideList->free(ptr));
     ErrorOr<DeviceGraphRef> graph = stream->endCapture();
     EXPECT_FALSE(graph.isError()) << graph.getError();
 
     EXPECT_NO_ERR(side->synchronize());
     EXPECT_NO_ERR(cache->drainCompletedFrees());
-    EXPECT_FALSE(sideList.empty());
+    EXPECT_FALSE(sideList->empty());
   }
   cache->clear();
 }
@@ -376,7 +389,7 @@ TEST_F(MemoryManagerVMMTest, NoDeferredViewFreeWhileBaseCaptures) {
 // returning while the flag is still shut is the proof. The old range retires
 // on the regular drain once the stream has run past it.
 TEST_F(MemoryManagerVMMTest, LargerRequestRemapsTheStreamsOwnFreePages) {
-  const Device::AllocMode mode = Device::AllocMode::SYNC;
+  const AllocatorContext::AllocMode mode = AllocatorContext::AllocMode::SYNC;
   const size_t kPage = 256 * kMiB; // the target's VMM page
   const size_t kSmall = 2 * kPage; // A
   const size_t kLarge = 3 * kPage; // B > A; A + the budget's rest covers it
@@ -389,21 +402,23 @@ TEST_F(MemoryManagerVMMTest, LargerRequestRemapsTheStreamsOwnFreePages) {
   gate->reset();
 
   {
-    MemoryManagerFreeList child(ctx.getPointer(), *cache, cache->freeList(),
-                                /*disableFlush=*/false, /*label=*/"remap");
-    ASSIGN_NO_ERR(void *, small, child.allocate(kSmall, mode));
+    std::unique_ptr<MemoryManagerFreeList> child =
+        createFreeListForContext(*ctx, *cache, cache->freeList(),
+                                 /*disableFlush=*/false,
+                                 /*label=*/"remap");
+    ASSIGN_NO_ERR(void *, small, child->allocate(kSmall, mode));
     EXPECT_EQ(cache->createdPhysicalBytesForTesting(), kSmall);
     EXPECT_EQ(cache->getAllocationStats().liveBytes, kSmall);
 
     // Shut the gate, then free: the free's event is ordered behind the gate,
     // so A stays on this stream's free list and never reaches the root.
     EXPECT_NO_ERR(stream->enqueueWaitOnFlag(*gate, 1));
-    EXPECT_NO_ERR(child.free(small));
+    EXPECT_NO_ERR(child->free(small));
     EXPECT_EQ(cache->getAllocationStats().liveBytes, 0u);
 
     // Only 2 pages are left to create, so B needs A's 2 pages. It must come
     // back with the gate still shut.
-    ASSIGN_NO_ERR(void *, large, child.allocate(kLarge, mode));
+    ASSIGN_NO_ERR(void *, large, child->allocate(kLarge, mode));
     EXPECT_NE(large, nullptr);
     EXPECT_EQ(cache->streamRemaps(), 1u);
     EXPECT_EQ(cache->streamRemapReusedBytes(), kSmall);
@@ -426,7 +441,7 @@ TEST_F(MemoryManagerVMMTest, LargerRequestRemapsTheStreamsOwnFreePages) {
     EXPECT_EQ(cache->createdPhysicalBytesForTesting(), kLarge);
     EXPECT_NO_ERR(writeAndVerify(*ctx, large, kLarge, kPage));
 
-    EXPECT_NO_ERR(child.free(large));
+    EXPECT_NO_ERR(child->free(large));
     const MemoryManager::AllocationStats stats = cache->getAllocationStats();
     EXPECT_EQ(stats.liveBytes, 0u);
     EXPECT_EQ(stats.peakLiveBytes, kLarge);
@@ -438,20 +453,22 @@ TEST_F(MemoryManagerVMMTest, LargerRequestRemapsTheStreamsOwnFreePages) {
 // Steady state does not remap: a request that fits a block the stream freed
 // reuses it in place.
 TEST_F(MemoryManagerVMMTest, RequestThatFitsTheStreamsFreeBlockDoesNotRemap) {
-  const Device::AllocMode mode = Device::AllocMode::SYNC;
+  const AllocatorContext::AllocMode mode = AllocatorContext::AllocMode::SYNC;
   const size_t kPage = 256 * kMiB;
   ASSIGN_NO_ERR(DeviceRef, device, dev());
   std::unique_ptr<MemoryManager> cache = makeCache(*device, 4 * kPage);
   ASSERT_NE(cache, nullptr);
   ASSIGN_NO_ERR(DeviceContextRef, ctx, DeviceContext::create(Device::gpuAPI));
   {
-    MemoryManagerFreeList child(ctx.getPointer(), *cache, cache->freeList(),
-                                /*disableFlush=*/false, /*label=*/"steady");
+    std::unique_ptr<MemoryManagerFreeList> child =
+        createFreeListForContext(*ctx, *cache, cache->freeList(),
+                                 /*disableFlush=*/false,
+                                 /*label=*/"steady");
     for (int i = 0; i < 4; ++i) {
-      ASSIGN_NO_ERR(void *, big, child.allocate(3 * kPage, mode));
-      EXPECT_NO_ERR(child.free(big));
-      ASSIGN_NO_ERR(void *, smaller, child.allocate(2 * kPage, mode));
-      EXPECT_NO_ERR(child.free(smaller));
+      ASSIGN_NO_ERR(void *, big, child->allocate(3 * kPage, mode));
+      EXPECT_NO_ERR(child->free(big));
+      ASSIGN_NO_ERR(void *, smaller, child->allocate(2 * kPage, mode));
+      EXPECT_NO_ERR(child->free(smaller));
     }
     EXPECT_EQ(cache->streamRemaps(), 0u);
     EXPECT_NO_ERR(ctx->synchronize());
@@ -463,24 +480,26 @@ TEST_F(MemoryManagerVMMTest, RequestThatFitsTheStreamsFreeBlockDoesNotRemap) {
 // live and peak bytes, the largest request and the distinct large request
 // sizes, all restartable.
 TEST_F(MemoryManagerVMMTest, AllocationStatsTrackPeaksAndLargeRequests) {
-  const Device::AllocMode mode = Device::AllocMode::SYNC;
+  const AllocatorContext::AllocMode mode = AllocatorContext::AllocMode::SYNC;
   const size_t kPage = 256 * kMiB;
   ASSIGN_NO_ERR(DeviceRef, device, dev());
   std::unique_ptr<MemoryManager> cache = makeCache(*device, 4 * kGiB);
   ASSERT_NE(cache, nullptr);
   ASSIGN_NO_ERR(DeviceContextRef, ctx, DeviceContext::create(Device::gpuAPI));
   {
-    MemoryManagerFreeList child(ctx.getPointer(), *cache, cache->freeList(),
-                                /*disableFlush=*/false, /*label=*/"stats");
-    ASSIGN_NO_ERR(void *, small, child.allocate(kPage, mode));
-    ASSIGN_NO_ERR(void *, large, child.allocate(kGiB + kPage, mode));
+    std::unique_ptr<MemoryManagerFreeList> child =
+        createFreeListForContext(*ctx, *cache, cache->freeList(),
+                                 /*disableFlush=*/false,
+                                 /*label=*/"stats");
+    ASSIGN_NO_ERR(void *, small, child->allocate(kPage, mode));
+    ASSIGN_NO_ERR(void *, large, child->allocate(kGiB + kPage, mode));
     MemoryManager::AllocationStats s = cache->getAllocationStats();
     EXPECT_EQ(s.liveBytes, kGiB + 2 * kPage);
     EXPECT_EQ(s.peakLiveBytes, kGiB + 2 * kPage);
     EXPECT_EQ(s.maxRequestBytes, kGiB + kPage);
     EXPECT_EQ(s.requestSizes, (std::vector<uint64_t>{kPage, kGiB + kPage}));
 
-    EXPECT_NO_ERR(child.free(large));
+    EXPECT_NO_ERR(child->free(large));
     s = cache->getAllocationStats();
     EXPECT_EQ(s.liveBytes, kPage);
     EXPECT_EQ(s.peakLiveBytes, kGiB + 2 * kPage) << "a free keeps the peak";
@@ -491,7 +510,7 @@ TEST_F(MemoryManagerVMMTest, AllocationStatsTrackPeaksAndLargeRequests) {
     EXPECT_EQ(s.maxRequestBytes, 0u);
     EXPECT_TRUE(s.requestSizes.empty());
 
-    EXPECT_NO_ERR(child.free(small));
+    EXPECT_NO_ERR(child->free(small));
     EXPECT_NO_ERR(ctx->synchronize());
   }
   cache->clear();

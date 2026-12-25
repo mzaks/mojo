@@ -11,6 +11,7 @@
 // limitations under the License.
 //===----------------------------------------------------------------------===//
 // Driver module: exports Buffer class (renamed from Tensor)
+#include "MLRT/Driver/CAPI/DriverCAPIHandles.h"
 #include "MLRT/Driver/DeviceContext/LaunchTraceRegistry.h"
 #include "Support/Nanobind/TypeCasters.h" // IWYU pragma: keep (type casters)
 #include "_core/DLPack/Utils.h"
@@ -40,10 +41,7 @@ using namespace nanobind::literals;
 using namespace M;
 using namespace Driver;
 
-#if MODULAR_HAL_DEVICE_CONTEXT
-extern "C" const char *MojoHAL_DeviceContext_enableAllPeerAccess();
-extern "C" void MojoHAL_strfree(const char *s);
-#else
+#if !MODULAR_HAL_DEVICE_CONTEXT
 extern "C" const char *AsyncRT_DeviceContext_enableAllPeerAccess();
 #endif
 
@@ -1068,12 +1066,9 @@ void M::Graph::Python::bindDriverModule(nb::module_ m) {
       "enable_all_peer_access",
       []() {
 #if MODULAR_HAL_DEVICE_CONTEXT
-        const char *err = MojoHAL_DeviceContext_enableAllPeerAccess();
-        if (err) {
-          std::string message(err);
-          MojoHAL_strfree(err);
-          throw std::runtime_error(message);
-        }
+        M::ErrorOrSuccess enabled = M::Driver::Device::enableAllPeerAccess();
+        if (enabled.isError())
+          throw std::runtime_error(std::string(enabled.getError()));
 #else
         const char *err = AsyncRT_DeviceContext_enableAllPeerAccess();
         if (err)
@@ -1670,6 +1665,53 @@ void M::Graph::Python::bindDriverModule(nb::module_ m) {
             return reinterpret_cast<uintptr_t>(self.data());
           },
           "Gets the memory address of the buffer data. Internal use only.")
+      .def(
+          "_driver_buffer_handle",
+          [](Python::Buffer &self) {
+            if (!self.isContiguous())
+              throw std::invalid_argument(
+                  "a driver buffer handle names contiguous memory, and this "
+                  "buffer is strided");
+            if (!self.isByteAligned())
+              throw std::invalid_argument(
+                  "a driver buffer handle names whole bytes, and this "
+                  "sub-byte slice starts or ends mid-byte");
+            if (self.isHostHazardTracked())
+              throw std::invalid_argument(
+                  "a host-hazard tracked buffer has no driver buffer handle: "
+                  "copies through the handle would not wait for pending host "
+                  "access");
+            ErrorOr<std::shared_ptr<Python::BufferStorage>> storage =
+                self.getInputStorage();
+            if (storage.isError())
+              throw std::runtime_error(storage.takeError().get());
+            if (storage.get()->borrowed)
+              throw std::invalid_argument(
+                  "a borrowed buffer has no driver buffer handle: it does not "
+                  "own its memory, so a handle could outlive it");
+            const DeviceBufferRef &buffer = storage.get()->buf;
+            if (!buffer || buffer->byteSize() == 0)
+              throw std::invalid_argument(
+                  "an empty buffer has no driver buffer handle");
+            return reinterpret_cast<uintptr_t>(wrapDriverBuffer(buffer));
+          },
+          R"nbdoc(
+          Returns a new driver C API handle to this buffer's memory.
+
+          The result is an ``M_DriverBuffer *`` address. Internal use only.
+          The handle holds its own reference to the memory, so the memory
+          stays allocated until both the buffer and the handle are gone. The
+          caller owns the handle and releases it with ``M_DriverBufferDestroy``
+          from this same library; another copy of the driver cannot use it.
+
+          Raises:
+              ValueError: If the buffer is strided, empty, a sub-byte slice
+                  that is not byte-aligned, borrowed, or host-hazard tracked.
+                  A borrowed buffer, such as a graph-capture output, does not
+                  own its memory, so no handle could keep it alive. A tracked
+                  buffer is refused because a copy through the handle is not
+                  ordered after pending host access to it.
+          )nbdoc")
       .def("_stamp_read", &Python::Buffer::stampRead, "completion"_a, R"nbdoc(
           Add a read completion to the buffer. Internal use only.
       )nbdoc")
@@ -1715,11 +1757,15 @@ void M::Graph::Python::bindDriverModule(nb::module_ m) {
               "Sequence[Buffer], dst_rows: Sequence[int], src_rows: "
               "Sequence[int]) -> None"),
       R"nbdoc(
-      Batched copy of ``srcs[i][src_rows[i]]`` into ``dsts[i][dst_rows[i]]``.
+      Copies one row of each source buffer into its destination buffer.
 
-      Same as :func:`_batch_inplace_copy` over those row views, without
-      building a buffer per row. A row is one index of the leading axis.
-      Buffers must be contiguous and not host-hazard tracked.
+      Pair ``i`` copies row ``src_rows[i]`` of ``srcs[i]`` into row
+      ``dst_rows[i]`` of ``dsts[i]``. The four sequences must have the same
+      length. Every buffer must be contiguous, untracked and of rank at least
+      one. Row indices must be in bounds for the leading axis. Each pair's rows
+      must have the same byte size. Zero-byte rows and pairs naming the same
+      memory are skipped. Destinations are grouped by device and submitted one
+      batch per device.
   )nbdoc");
 
   nb::class_<Python::ChunkedStagingRegion>(m, "_ChunkedStagingRegion",

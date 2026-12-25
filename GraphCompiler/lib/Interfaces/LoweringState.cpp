@@ -100,14 +100,6 @@ MOGraphLoweringState::lowerElementsAttr(ElementsAttr elementsAttr) {
       "missing case for implementation of HasAlignedBytesInterface");
 }
 
-TypedValue<MGP::TensorSpecType>
-MOGraphLoweringState::getShape(Location loc, Value loweredTensor,
-                               DeviceRefAttr device) {
-  OpBuilder &builder = getExecuteOpBuilder();
-  return getBufferBuilder(device).tensorExtractTensorSpec(builder, loc,
-                                                          loweredTensor);
-}
-
 Value MOGraphLoweringState::joinControlFlowChains(Location loc) {
   if (execute.controlFlowChains.empty())
     return execute.currentChain;
@@ -117,10 +109,11 @@ Value MOGraphLoweringState::joinControlFlowChains(Location loc) {
     chains.push_back(execute.currentChain);
   llvm::append_range(chains, execute.controlFlowChains);
   execute.controlFlowChains.clear();
-  Value joined = chains.size() == 1
-                     ? chains.front()
-                     : GRT::ChainCreateOp::create(execute.builder, loc, chains)
-                           .getResult();
+  Value joined =
+      chains.size() == 1
+          ? chains.front()
+          : MLRT::GRT::ChainCreateOp::create(execute.builder, loc, chains)
+                .getResult();
   setCurrentExecuteChain(joined);
   return joined;
 }
@@ -196,14 +189,6 @@ MOGraphLoweringState::lowerArg(Region *parentRegion, BlockArgument inArg,
     DeviceRefAttr argDevice = MO::getDeviceOrDefault(argType);
     if (argType.hasStaticShape()) {
       // No parameters to deal with.
-    } else if (auto inShapeParam =
-                   dyn_cast<KGEN::ParamDeclRefAttr>(argType.getShape())) {
-      // A whole-shape parameter maps to the runtime MGP shape (a tensor_spec
-      // of unknown dtype), on its first occurrence only.
-      hasParams = true;
-      if (!params.lookupLowered(parentRegion, inShapeParam))
-        params.emplaceLowered(parentRegion, inShapeParam,
-                              getShape(loc, outArg, argDevice));
     } else {
       // Map each dim parameter to its runtime dimension on first occurrence.
       // Dims are extracted as a group regardless; DCE cleans up if all were
@@ -242,7 +227,7 @@ MOGraphLoweringState::lowerArg(Region *parentRegion, BlockArgument inArg,
 
       if (!assertChains.empty()) {
         auto consolidatedChains =
-            GRT::ChainCreateOp::create(builder, loc, assertChains);
+            MLRT::GRT::ChainCreateOp::create(builder, loc, assertChains);
 
         auto guarded =
             MGP::GuardOp::create(builder, loc, consolidatedChains, outArg);
@@ -564,12 +549,25 @@ ErrorOr<Value> MOGraphLoweringState::lowerExpressionImpl(
   } else if (auto opAttr = dyn_cast<KGEN::ParamOperatorAttr>(attr)) {
     return lowerParamOperator(builder, loc, opAttr, operands);
   } else if (auto identical = dyn_cast<KGEN::ParamIdenticalAttr>(attr)) {
-    // Scalar int-like `eq` canonicalizes to `identical`, which lowers the same
-    // way: a compare of the two operands.
-    ASSERT_STREAM(identical.getNumOperands() == 2,
-                  "expected binary identity from scalar eq");
-    return pocToMopInteger(KGEN::POC::EQ, builder, loc, operands,
-                           identical.getType());
+    // Scalar int-like `eq` canonicalizes to `identical`, and a conjunction of
+    // equalities merges into one class: identical(a, b, c) lowers to
+    // and(eq(a, b), eq(a, c)).
+    Type boolType = identical.getType();
+    SmallVector<Value> equalities;
+    for (Value operand : operands.drop_front())
+      equalities.push_back(KGEN::POP::CmpOp::create(builder, loc, boolType,
+                                                    KGEN::CmpPredicate::EQ,
+                                                    operands.front(), operand));
+    return buildVariadicOp<KGEN::POP::SIMDAndOp>(builder, loc, equalities,
+                                                 boolType);
+  } else if (auto chain = dyn_cast<KGEN::PropositionChainAttr>(attr)) {
+    // Graph selects evaluate both arms, so chains derived from them
+    // need no short-circuiting.
+    if (chain.getKind() == KGEN::PropositionChainKind::And)
+      return buildVariadicOp<KGEN::POP::SIMDAndOp>(builder, loc, operands,
+                                                   chain.getType());
+    return buildVariadicOp<KGEN::POP::SIMDOrOp>(builder, loc, operands,
+                                                chain.getType());
   } else if (auto opAttr = dyn_cast<KGEN::MLIROpAttr>(attr)) {
     StringAttr opName = opAttr.getName();
     if (opName != MO::AssertOp::getOperationName()) {
@@ -578,7 +576,7 @@ ErrorOr<Value> MOGraphLoweringState::lowerExpressionImpl(
     }
 
     auto [cond, maybeParentAssert] = [&]() -> std::pair<Value, Operation *> {
-      bool hasChain = isa<MEF::ChainType>(operands[0].getType());
+      bool hasChain = isa<MLRT::MEF::ChainType>(operands[0].getType());
 
       if (hasChain) {
         Value chain = operands[0];
@@ -694,7 +692,7 @@ void MOGraphLoweringState::lowerMOGGABI(MOGG::AsyncRoutineOp kernel) {
 
   // Chain inputs should never be used; replace them with a dummy chain.
   for (BlockArgument arg : kernel.getBodyBlock().getArguments()) {
-    if (isa<MEF::ChainType>(getAsyncElementOrSelf(arg.getType()))) {
+    if (isa<MLRT::MEF::ChainType>(getAsyncElementOrSelf(arg.getType()))) {
       arg.replaceAllUsesWith(
           MOGG::ChainDummyOp::create(builder, loc).getResult());
     }
@@ -704,7 +702,7 @@ void MOGraphLoweringState::lowerMOGGABI(MOGG::AsyncRoutineOp kernel) {
   // operands.
   builder.setInsertionPointToStart(&kernel.getBody().front());
   for (auto v : kernel.getBody().getArguments()) {
-    if (isa<MEF::ChainType>(getAsyncElementOrSelf(v.getType())))
+    if (isa<MLRT::MEF::ChainType>(getAsyncElementOrSelf(v.getType())))
       continue;
 
     auto unpackOp = MOGG::AsyncUnpackOp::create(builder, loc, v);
@@ -717,7 +715,7 @@ void MOGraphLoweringState::lowerMOGGABI(MOGG::AsyncRoutineOp kernel) {
   SmallVector<std::pair<size_t, Value>> deferredChainOps;
 
   for (auto [i, value] : llvm::enumerate(terminator->getOperands())) {
-    if (isa<MEF::ChainType>(value.getType())) {
+    if (isa<MLRT::MEF::ChainType>(value.getType())) {
       deferredChainOps.emplace_back(i, value);
       continue;
     }
@@ -731,7 +729,7 @@ void MOGraphLoweringState::lowerMOGGABI(MOGG::AsyncRoutineOp kernel) {
         newValue, [&](OpOperand &use) { return use.getOwner() == terminator; });
 
     // Sink chains so a sole chain output isn't DCE-ed.
-    if (isa<MEF::ChainType>(value.getType()) &&
+    if (isa<MLRT::MEF::ChainType>(value.getType()) &&
         !isa<MOGG::AsyncReadyOp>(value.getDefiningOp()))
       MOGG::ChainSinkOp::create(builder, loc, value);
   }
@@ -775,7 +773,7 @@ Value MOOpLoweringState::getGuardChain(Value chain) {
   }
   if (!inputChains.empty()) {
     inputChains.push_back(chain);
-    chain = create<GRT::ChainCreateOp>(inputChains).getResult();
+    chain = create<MLRT::GRT::ChainCreateOp>(inputChains).getResult();
   }
   return chain;
 }
@@ -800,7 +798,7 @@ FailureOr<SmallVector<MOOutputStorage>> MOOpLoweringState::createOutputStorage(
   SmallVector<Value> results;
   for (auto [idx, res] : llvm::enumerate(opBeingLowered->getResults())) {
     if (!inplaceAllocIndicesSet.contains(idx) &&
-        !isa<MO::ChainType, MO::OpaqueType>(res.getType()))
+        !isa<MO::ChainType>(res.getType()))
       results.push_back(opBeingLowered->getResult(idx));
   }
 
@@ -871,7 +869,7 @@ MOOpLoweringState::createOutputTensorSpecs() {
       continue;
 
     // The kernel lowering handles these separately.
-    if (isa<MO::ChainType, MO::OpaqueType, MOGG::ShapeFuncResultType>(type))
+    if (isa<MO::ChainType, MOGG::ShapeFuncResultType>(type))
       continue;
 
     auto moTensorType = dyn_cast<MO::TensorType>(type);

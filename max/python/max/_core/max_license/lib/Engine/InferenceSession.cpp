@@ -14,13 +14,14 @@
 #include "_core/Engine/InferenceSession.h"
 #include "AsyncRT/Runtime/Algorithms.h"
 #include "AsyncRT/Runtime/AnyAsyncValueRef.h"
+#include "AsyncRT/Runtime/CPUDevice.h"
 #include "GraphCompiler/Driver/Device/DeviceExecution.h"
 #include "GraphCompiler/Support/Telemetry.h"
 #include "Init/DevelopmentSignalHandler.h"
 #include "Kernels/max_license/WeightsRegistry.h"
 #include "Support/Filesystem/Paths.h"
 #include "Support/Profiling/Ranges.h"
-#include "Support/max_license/Tracy/Tracy.h"
+#include "Support/max_license/Profiling/ProfileRange.h"
 #include "_core/DLPack/Utils.h"
 #include "_core/Driver/Buffer.h"
 #include "_core/Engine/DebugConfig.h"
@@ -451,7 +452,7 @@ static void validateInputSpecList(
 // Entrypoint for executing Python DeviceTensors.
 std::vector<Driver::Python::Buffer> M::Core::ModelHandle::executeDeviceTensors(
     std::vector<Driver::Python::Buffer *> &inputTensors) {
-  TRACY_ZONE_SCOPED_NC("ModelHandle::executeDeviceTensors", TRACY_COLOR_YELLOW);
+  M_PROFILE_RANGE("ModelHandle::executeDeviceTensors", M_PROFILE_COLOR_YELLOW);
 
   if (!loadedModel)
     return {};
@@ -541,14 +542,31 @@ std::vector<Driver::Python::Buffer> ModelHandle::executePreparedDeviceTensors(
 M::Core::InferenceSession::InferenceSession(
     std::vector<Driver::Python::PyDeviceTy> &&devices,
     std::vector<std::filesystem::path> &&customExtensions, size_t numThreads) {
+  if (numThreads != 0) {
+    size_t configured = AsyncRT::CPUDeviceOptions::getConfiguredNumThreads();
+    if (numThreads != configured)
+      throw std::invalid_argument(
+          "num_threads=" + std::to_string(numThreads) +
+          " does not match runtime.num_threads=" + std::to_string(configured) +
+          ". Set MODULAR_RUNTIME_NUM_THREADS before starting the process.");
+  }
+
+  auto maxContextOr = Engine::Context::getOrCreateMaxContext(runtimeConfig);
+  if (maxContextOr.isError()) {
+    throw std::invalid_argument(maxContextOr.takeError().get());
+  }
+  runtimeConfig.setMaxContext(maxContextOr->getPointer());
+
   // Ideally this does direct initialization, populateCompileConfig reads
   // the current value.
   sessionCompileConfig = populateCompileConfig(std::move(customExtensions));
 
-  // Defaults to 0 (use all threads)
-  runtimeConfig.setNumThreads(numThreads);
-
   this->devices = std::move(devices);
+  auto hostCPU = Driver::Python::getCpuDevice(0);
+  if (llvm::none_of(this->devices,
+                    [&](const auto &device) { return *device == *hostCPU; })) {
+    this->devices.push_back(std::move(hostCPU));
+  }
   for (const auto &device : this->devices)
     runtimeConfig.addDevice(
         {std::make_shared<const M::DeviceSpec>(device->deviceSpec),
@@ -640,6 +658,26 @@ compileModel(const M::Engine::Context &runtimeContext,
   return compiledModels;
 }
 
+std::string M::Core::InferenceSession::computeContentDigest(
+    const nb::capsule &model,
+    std::vector<std::filesystem::path> &&customExtensions, bool tileBasedFusion,
+    bool kMajorMatmulWeights) {
+  CompilationRequest compileConfig =
+      populateCompileConfig(std::move(customExtensions));
+  compileConfig.setTileBasedFusion(tileBasedFusion);
+  compileConfig.setKMajorMatmulWeights(kMajorMatmulWeights);
+  // The compile adds these before it names its artifact; a digest has to see
+  // the same options or the two would disagree about one graph.
+  compileConfig.setDevices(runtimeContext->getConfig().getDevices());
+
+  auto digestOr = CompiledModels::computeContentDigest(
+      runtimeContext->maxContext, compileConfig, model.data(),
+      frameworkToFileFormat());
+  if (digestOr.isError())
+    throw std::invalid_argument(digestOr.takeError().get());
+  return digestOr.takeValue();
+}
+
 AsyncRT::AsyncValueRef<CompiledModels> M::Core::InferenceSession::compile(
     std::filesystem::path modelPath,
     std::vector<std::filesystem::path> &&customExtensions) {
@@ -654,13 +692,15 @@ AsyncRT::AsyncValueRef<CompiledModels> M::Core::InferenceSession::compile(
 AsyncRT::AsyncValueRef<CompiledModels> M::Core::InferenceSession::compile(
     const nb::capsule &model,
     std::vector<std::filesystem::path> &&customExtensions,
-    std::string &&pipelineName, bool tileBasedFusion) {
+    std::string &&pipelineName, bool tileBasedFusion,
+    bool kMajorMatmulWeights) {
   CompilationRequest compileConfig =
       populateCompileConfig(std::move(customExtensions));
   // Set pipeline name. Tracked for telemetry.
   compileConfig.setPipelineName(std::move(pipelineName));
   // Opt into the tile-based programming model if requested.
   compileConfig.setTileBasedFusion(tileBasedFusion);
+  compileConfig.setKMajorMatmulWeights(kMajorMatmulWeights);
   // When the format is Max Graph, model is a opaque pointer of graph.
   // So we cast it to a pointer representation and pass it along.
   // The C API will open appropriate dylib for the format and pass the

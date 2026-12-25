@@ -57,7 +57,14 @@ from max.benchmark.benchmark_shared.result_groups import (
     SummaryGroup,
     ThroughputStatsGroup,
 )
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    model_validator,
+)
+from typing_extensions import Self
 
 __all__ = [
     "ConfidenceInfo",
@@ -1000,6 +1007,15 @@ class PixelGenAggregates(_CompletedRunBase):
 BenchmarkType = Literal["text", "pixel"]
 
 
+@dataclass(frozen=True)
+class RunTokenRates:
+    """Server-reported tokens per minute over a whole run."""
+
+    # Prompt tokens the prefix cache did not serve.
+    uncached_input: float
+    output: float
+
+
 class BenchmarkResult(BaseModel):
     """Per-iteration benchmark result for text- and pixel-generation tasks."""
 
@@ -1054,6 +1070,35 @@ class BenchmarkResult(BaseModel):
     text_data: TextGenAggregates | None = None
     pixel_data: PixelGenAggregates | None = None
 
+    # Share of the run's prompt tokens the server served from its prefix
+    # cache, over every completed request. Kept out of the serialized
+    # result: ``text_data.global_cached_token_rate`` is 0.0 both for a cold
+    # cache and for a server that reports none, and covers only the
+    # requests left after trimming.
+    _run_cache_hit_rate: float | None = PrivateAttr(default=None)
+
+    @property
+    def run_cache_hit_rate(self) -> float | None:
+        """Prefix-cache hit rate over the whole run; None when not reported."""
+        return self._run_cache_hit_rate
+
+    def record_run_cache_hit_rate(self, rate: float | None) -> None:
+        """Records the run's prefix-cache hit rate."""
+        self._run_cache_hit_rate = rate
+
+    # Covers the same requests as ``_run_cache_hit_rate``, and is kept out
+    # of the serialized result for the same reason.
+    _run_token_rates: RunTokenRates | None = PrivateAttr(default=None)
+
+    @property
+    def run_token_rates(self) -> RunTokenRates | None:
+        """Token rates over the whole run; None when not reported."""
+        return self._run_token_rates
+
+    def record_run_token_rates(self, rates: RunTokenRates | None) -> None:
+        """Records the run's token rates."""
+        self._run_token_rates = rates
+
     # Text-generation-only fields. Stay ``None`` for pixel workloads.
     spec_decode_stats: SpecDecodeStats | None = None
     session_server_stats: dict[str, list[ServerTokenStats]] | None = None
@@ -1067,9 +1112,42 @@ class BenchmarkResult(BaseModel):
     steady_state_window_count: int | None = None
     steady_state_mode: str | None = None
     steady_state_warning: str | None = None
-    # Per-request TTFT outliers rejected in the steady-state window
-    # (bounded by the request count). See build_text_generation_result.
-    num_outliers_rejected: int | None = None
+
+    # Client-side reads behind the ITL series, pooled over the iteration:
+    # how many socket reads carried generated text, how many of those carried
+    # several such events, and the distribution of those events per read. The
+    # ``events_per_read_*`` figures count generated text events only, not the
+    # role, finish-reason and usage events that share the same reads. A read
+    # carrying several text events has its ITLs split evenly. All five stay
+    # ``None`` when no request streamed text.
+    stream_reads: int | None = None
+    stream_reads_bunched: int | None = None
+    events_per_read_max: int | None = None
+    events_per_read_p99: float | None = None
+    events_per_read_mean: float | None = None
+    # Text events whose gap the socket read could not measure, pooled over the
+    # iteration. A request's first text read gives its other text events no
+    # gap, so ``len(itl) + itl_unresolved`` is one sample per text event after
+    # the first; this count is what the client fell short of, not what it
+    # lost. ``None`` when no request streamed text.
+    itl_unresolved: int | None = None
+    # The benchmark client's own event loop over the measured window. The two
+    # percentile fields are ``csv_mode=opaque`` so the type-driven CSV keeps
+    # one cell each rather than a dozen per-stat columns. Lag is milliseconds
+    # and the busy share is percent; ``client_loop_lag_max_ms`` is the worst
+    # single wakeup, so a process pause sets it.
+    client_loop_lag_ms: StandardPercentileMetrics | None = Field(
+        default=None, json_schema_extra={"csv_mode": "opaque"}
+    )
+    client_loop_lag_max_ms: float | None = None
+    client_loop_busy: RatePercentileMetrics | None = Field(
+        default=None, json_schema_extra={"csv_mode": "opaque"}
+    )
+    client_warning: str | None = None
+    # The load generator that produced the result, as a pip requirement such
+    # as ``agentx-harness==1.0.15``. ``None`` for MAX's own load generator,
+    # which the result's git commit pins.
+    client_version: str | None = None
 
     # Namespaced presentation groups (summary / gpu / latency / …). Part of
     # the stored result — console, local JSON, and BigQuery all serialize
@@ -1096,7 +1174,12 @@ class BenchmarkResult(BaseModel):
             self.steady_state_window_count,
             self.steady_state_mode,
             self.steady_state_warning,
-            self.num_outliers_rejected,
+            self.stream_reads,
+            self.stream_reads_bunched,
+            self.events_per_read_max,
+            self.events_per_read_p99,
+            self.events_per_read_mean,
+            self.itl_unresolved,
         )
         if self.task_type != "text" and any(
             field is not None for field in text_only_fields
@@ -1175,6 +1258,24 @@ class BenchmarkResult(BaseModel):
             self.result_groups = build_result_groups(self)
         return self
 
+    def updated(self, **fields: object) -> Self:
+        """Returns a copy with ``fields`` replaced and the groups rebuilt.
+
+        ``model_copy`` skips validation and the after-validators, so a bare
+        copy keeps the pre-update ``result_groups``. A name that is not a
+        model field would be stored nowhere and read as the old value: fail
+        here instead, and raise rather than assert so the check survives
+        ``python -O``.
+        """
+        unknown = sorted(set(fields) - set(type(self).model_fields))
+        if unknown:
+            raise ValueError(
+                f"updated() got fields that are not model fields: {unknown}"
+            )
+        copy = self.model_copy(update=fields)
+        copy.result_groups = build_result_groups(copy)
+        return copy
+
     @property
     def aggregates(self) -> _CompletedRunBase | None:
         """Return whichever workload-specific aggregates are populated."""
@@ -1223,6 +1324,14 @@ class BenchmarkResult(BaseModel):
         hist = self._find_batch_histogram(
             BatchType.TG,
             HistogramMetric.MAXSERVE_BATCH_EXECUTION_TIME_MILLISECONDS,
+        )
+        return hist.mean if hist else None
+
+    @property
+    def mean_decode_batch_size(self) -> float | None:
+        """Mean number of requests per decode (token generation) batch."""
+        hist = self._find_batch_histogram(
+            BatchType.TG, HistogramMetric.BATCH_SIZE
         )
         return hist.mean if hist else None
 
@@ -1309,7 +1418,24 @@ class BenchmarkResult(BaseModel):
             d["steady_state_window_count"] = self.steady_state_window_count
             d["steady_state_mode"] = self.steady_state_mode
             d["steady_state_warning"] = self.steady_state_warning
-            d["num_outliers_rejected"] = self.num_outliers_rejected
+        for name, pm in [
+            ("client_loop_lag_ms", self.client_loop_lag_ms),
+            ("client_loop_busy", self.client_loop_busy),
+        ]:
+            if pm is not None:
+                d.update(pm.to_flat_dict(name))
+                d.update(pm.confidence_to_flat_dict(name))
+        if self.client_loop_lag_max_ms is not None:
+            d["client_loop_lag_max_ms"] = self.client_loop_lag_max_ms
+        if self.client_warning is not None:
+            d["client_warning"] = self.client_warning
+        if self.stream_reads is not None:
+            d["stream_reads"] = self.stream_reads
+            d["stream_reads_bunched"] = self.stream_reads_bunched
+            d["events_per_read_max"] = self.events_per_read_max
+            d["events_per_read_p99"] = self.events_per_read_p99
+            d["events_per_read_mean"] = self.events_per_read_mean
+            d["itl_unresolved"] = self.itl_unresolved
         if self.spec_decode_stats is not None:
             d.update(self.spec_decode_stats.to_result_dict())
         if self.session_server_stats is not None:
@@ -1469,7 +1595,11 @@ def build_result_groups(result: BenchmarkResult) -> BenchmarkResultGroups:
         or result.steady_state_window_count is not None
         or result.steady_state_mode is not None
         or result.steady_state_warning is not None
-        or result.num_outliers_rejected is not None
+        or result.stream_reads is not None
+        or result.client_loop_lag_ms is not None
+        or result.client_loop_lag_max_ms is not None
+        or result.client_loop_busy is not None
+        or result.client_warning is not None
         or real_errors
     ):
         diagnostics = DiagnosticsGroup(
@@ -1478,8 +1608,16 @@ def build_result_groups(result: BenchmarkResult) -> BenchmarkResultGroups:
             steady_state_window_count=result.steady_state_window_count,
             steady_state_mode=result.steady_state_mode,
             steady_state_warning=result.steady_state_warning,
-            num_outliers_rejected=result.num_outliers_rejected,
+            client_loop_lag_ms=result.client_loop_lag_ms,
+            client_loop_lag_max_ms=result.client_loop_lag_max_ms,
+            client_loop_busy=result.client_loop_busy,
+            client_warning=result.client_warning,
             errors=real_errors,
+            stream_reads=result.stream_reads,
+            stream_reads_bunched=result.stream_reads_bunched,
+            events_per_read_max=result.events_per_read_max,
+            events_per_read_p99=result.events_per_read_p99,
+            events_per_read_mean=result.events_per_read_mean,
         )
 
     return BenchmarkResultGroups(

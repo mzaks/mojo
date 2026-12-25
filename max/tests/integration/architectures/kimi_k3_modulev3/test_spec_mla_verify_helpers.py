@@ -21,6 +21,8 @@ defect.
 
 from __future__ import annotations
 
+import dataclasses
+
 import numpy as np
 import pytest
 from _tp_model_test_utils import spec_decode_context
@@ -31,13 +33,16 @@ from max.pipelines.architectures.kimi_k3_modulev3.dspark.config import (
     K3_BLOCK_SIZE,
 )
 from max.pipelines.architectures.kimi_k3_modulev3.dspark.mla_extent import (
-    spec_block_extent_bound,
-    spec_verify_extent,
+    k3_spec_draft_allowance,
 )
 from max.pipelines.architectures.kimi_k3_modulev3.spec_mla import (
     kimi_k3_mla_buffer_size,
     kimi_k3_mla_table_rows,
     kimi_k3_spec_num_draft_tokens,
+)
+from max.pipelines.architectures.kimi_k3_modulev3.state_cache import (
+    indexer_cache_params,
+    sparse_mla_cache,
 )
 from max.pipelines.context import TextContext, TokenBuffer
 from max.pipelines.kv_cache import KVCacheConfig
@@ -53,6 +58,11 @@ _PAGE_SIZE = 128
 _NUM_DRAFT_TOKENS = 7
 _VERIFY_ROWS = 8
 _MAX_SEQ_LEN = 16384
+_INDEX_TOPK = 2048
+_INDEX_HEAD_DIM = 128
+_INDEXER_CACHE_DTYPES = (DType.float8_e4m3fn, DType.float32)
+"""The indexer K cache's ``(values, scales)`` dtypes, which
+``KimiDSAConfig.indexer_cache_dtypes`` resolves for this checkpoint."""
 _EXTENT_RNG = np.random.default_rng(20261118)
 """One draw shared by the extent tests, so failures reproduce."""
 
@@ -268,6 +278,98 @@ def test_dspark_leaf_covers_verify_window_across_page() -> None:
     )
 
 
+def _k31_leaves(
+    draft_width: int,
+) -> tuple[MLAKVCacheParams, MLAKVCacheParams]:
+    """A K3.1 build's two attention leaves, as its config builds them.
+
+    ``KimiK3Config.construct_kv_params`` keys the MLA latent leaf for sparse
+    attention and derives the indexer's K leaf from it, in that order, so the
+    indexer inherits every pool-wide field rather than restating it.
+    """
+    mla = KVCacheConfig().to_params(
+        dtype=DType.bfloat16,
+        n_kv_heads=1,
+        head_dim=576,
+        num_layers=24,
+        devices=[DeviceRef.CPU()],
+        data_parallel_degree=1,
+        is_mla=True,
+        num_q_heads=96,
+        speculative_method="dspark" if draft_width else None,
+        num_draft_tokens=draft_width,
+    )
+    assert isinstance(mla, MLAKVCacheParams)
+    attn = sparse_mla_cache(mla, index_topk=_INDEX_TOPK)
+    indexer = indexer_cache_params(
+        attn,
+        num_layers=24,
+        index_head_dim=_INDEX_HEAD_DIM,
+        dtypes=_INDEXER_CACHE_DTYPES,
+    )
+    return attn, indexer
+
+
+def test_indexer_leaf_reserves_the_verify_rows() -> None:
+    """The indexer K leaf must be page-sized for the drafts a verify writes.
+
+    A verify writes ``1 + K`` indexer K rows per request, one per query row,
+    exactly as it writes the MLA latent. The leaf is derived from the MLA one
+    rather than sized on its own, and an undersized leaf writes past a
+    request's last page -- onto the null page, silently, which reads back as
+    the zeros it never held.
+    """
+    committed = 125
+    context = _mid_decode_context(committed)
+    verify_window = committed + _VERIFY_ROWS
+
+    attn, indexer = _k31_leaves(_NUM_DRAFT_TOKENS)
+    # The two leaves of one step must agree on the draft width, which is what
+    # lets the tree hold them at all.
+    assert attn.num_draft_tokens == _NUM_DRAFT_TOKENS
+    assert indexer.num_draft_tokens == _NUM_DRAFT_TOKENS
+    assert indexer.num_draft_tokens_per_step == _NUM_DRAFT_TOKENS
+    # ... and on the sparse dispatch identity the MLA leaf captured.
+    assert indexer.sparse_indices_stride == attn.sparse_indices_stride
+    assert indexer.resolved_sparse_physical_indices
+    # The leaf stores what the config resolved, and quantizes each key as one
+    # block so it holds exactly one scale per token.
+    assert (
+        indexer.dtype,
+        indexer.kv_cache_scale_dtype,
+    ) == _INDEXER_CACHE_DTYPES
+    assert indexer.kvcache_quant_config is not None
+    assert (
+        indexer.kvcache_quant_config.quantization_granularity == _INDEX_HEAD_DIM
+    )
+
+    verify_pages = ceildiv(verify_window, _PAGE_SIZE)
+    for name, leaf in (("attn", attn), ("indexer", indexer)):
+        length = _compute_seq_len(
+            context, leaf.num_draft_tokens, leaf.num_draft_tokens_per_step
+        )
+        assert ceildiv(length, _PAGE_SIZE) >= verify_pages, (
+            f"the {name} leaf reserved {length} slots, short of the"
+            f" {verify_window}-row verify window"
+        )
+
+    # The decode-assumption leaf is one page short: what an indexer leaf
+    # rebuilt without the draft width would reserve.
+    decode_assumed = dataclasses.replace(
+        indexer, num_draft_tokens=0, speculative_method=None
+    )
+    short = _compute_seq_len(
+        context,
+        decode_assumed.num_draft_tokens,
+        decode_assumed.num_draft_tokens_per_step,
+    )
+    assert ceildiv(short, _PAGE_SIZE) < verify_pages, (
+        f"an indexer leaf with no draft width reserved {short} slots and was"
+        " NOT one page short of the verify window; the RED case no longer"
+        " reproduces the defect"
+    )
+
+
 def _random_batch(
     count: int, *, max_drafts: int, maybe_accepted: bool
 ) -> list[TextContext]:
@@ -291,39 +393,14 @@ def _align_up(length: int, page: int) -> int:
     return ceildiv(length, page) * page
 
 
-def test_spec_verify_extent_is_the_plans_own_extent() -> None:
-    """The helper computes what the plan kernel computes, term for term.
-
-    The plan sums each request's ``align_up(cache + merged rows, page)``
-    over the same runtime tensors; the helper must read the same terms off
-    the context -- committed and maybe-accepted rows, this step's active
-    rows, the drafts merged after scheduling -- or the host extent drifts
-    from what the device plan builds.
-    """
-    lengths = [125, 128, 129, 3, 200, 260, 512, 0]
-    contexts = [
-        spec_decode_context(
-            cached=lengths[i],
-            active=1 + (i % 2),
-            drafts=_NUM_DRAFT_TOKENS - (i % 3),
-            maybe_accepted=(i % 5),
-        )
-        for i in range(len(lengths))
-    ]
-    expected = sum(
+def _plan_extent(contexts: list[TextContext], num_draft_tokens: int) -> int:
+    """The extent a plan reads: each request's window, page-aligned."""
+    return sum(
         _align_up(
-            ctx.tokens.processed_length
-            + len(ctx.spec_decoding_state.maybe_accepted_draft_tokens)
-            + ctx.tokens.active_length
-            + len(ctx.spec_decoding_state.draft_tokens_to_verify),
-            _PAGE_SIZE,
+            cache_valid_length_for_context(ctx, num_draft_tokens), _PAGE_SIZE
         )
         for ctx in contexts
     )
-    assert spec_verify_extent(contexts, _PAGE_SIZE) == expected
-
-    # Edge: an empty prompt-chunk batch still plans zero rows' extent.
-    assert spec_verify_extent([], _PAGE_SIZE) == 0
 
 
 def _mla_leaf(num_q_heads: int) -> MLAKVCacheParams:
@@ -393,10 +470,8 @@ def test_capture_bound_covers_both_extents() -> None:
         captured_max = _max_cache_length(captured)
         bound = count * _align_up(captured_max, _PAGE_SIZE)
         for contexts in (captured, replayed):
-            verify = spec_verify_extent(contexts, _PAGE_SIZE)
-            block = spec_block_extent_bound(
-                contexts, _PAGE_SIZE, _NUM_DRAFT_TOKENS
-            )
+            verify = _plan_extent(contexts, 0)
+            block = _plan_extent(contexts, _NUM_DRAFT_TOKENS)
             assert bound >= verify, (
                 f"capture bound {bound} below the verify extent {verify}"
                 f" for {count} requests at max cache length {captured_max}"
@@ -407,57 +482,43 @@ def test_capture_bound_covers_both_extents() -> None:
             )
 
 
-def test_block_extent_bound_covers_the_drivers_block_windows() -> None:
-    """The block bound covers the block driver's real block windows.
+def test_exact_arm_covers_both_plans() -> None:
+    """The context length plus the draft allowance covers each plan.
 
-    The block cache's length after a verify is the pre-iteration length
-    plus the commit, and the block queries its own rows on top. ``pre``
-    and the window are read off the context's raw fields -- the driver's
-    own quantities, not the helper's term function -- and the commit is
-    drawn anywhere in the merged window the verify can accept, so every
-    partial acceptance is covered, not just the full one; at a full
-    accept the bound is tight, not merely safe.
+    MAX stages ``sum(align_up(processed + active, page))``, which leaves out
+    the drafts each request carries -- lazily committed and under
+    verification. The exact arm adds :func:`k3_spec_draft_allowance` per
+    request, and must cover each call's own window: the verify's at no
+    reach, the drafter block's at the draft width. Batches mix decode rows,
+    full accepts and a long prompt row, across page boundaries.
     """
-    assert K3_BLOCK_SIZE == _NUM_DRAFT_TOKENS, (
-        "the block bound charges the pairing's draft width; a drafter whose"
-        " block ran wider would need its own bound"
+    prompt_row = spec_decode_context(
+        cached=70, active=200, drafts=_NUM_DRAFT_TOKENS
     )
-    for _ in range(64):
-        contexts = _random_batch(
-            int(_EXTENT_RNG.integers(1, 9)),
-            max_drafts=_NUM_DRAFT_TOKENS,
-            maybe_accepted=True,
+    for reach in (0, _NUM_DRAFT_TOKENS):
+        allowance = k3_spec_draft_allowance(
+            num_draft_tokens=_NUM_DRAFT_TOKENS,
+            reach=reach,
+            page_size=_PAGE_SIZE,
         )
-        pre = [
-            ctx.tokens.processed_length
-            + len(ctx.spec_decoding_state.maybe_accepted_draft_tokens)
-            for ctx in contexts
-        ]
-        windows = [
-            ctx.tokens.active_length
-            + len(ctx.spec_decoding_state.draft_tokens_to_verify)
-            for ctx in contexts
-        ]
-        commits = [
-            int(_EXTENT_RNG.integers(0, window + 1)) for window in windows
-        ]
-        real = sum(
-            _align_up(p + commit + K3_BLOCK_SIZE, _PAGE_SIZE)
-            for p, commit in zip(pre, commits, strict=True)
-        )
-        bound = spec_block_extent_bound(contexts, _PAGE_SIZE, _NUM_DRAFT_TOKENS)
-        assert bound >= real, (
-            f"block bound {bound} below the block window {real} at commits"
-            f" {commits} over pre-iteration lengths {pre}"
-        )
-        # At a full accept -- commit the whole merged window -- the bound
-        # is tight, since the drafter's block width is the pairing's draft
-        # width.
-        full = sum(
-            _align_up(p + window + K3_BLOCK_SIZE, _PAGE_SIZE)
-            for p, window in zip(pre, windows, strict=True)
-        )
-        assert bound == full
+        for i in range(64):
+            contexts = _random_batch(
+                int(_EXTENT_RNG.integers(1, 9)),
+                max_drafts=_NUM_DRAFT_TOKENS,
+                maybe_accepted=True,
+            )
+            if i % 2:
+                contexts.append(prompt_row)
+            staged = sum(
+                _align_up(ctx.tokens.current_position, _PAGE_SIZE)
+                for ctx in contexts
+            )
+            exact = staged + len(contexts) * allowance
+            window = _plan_extent(contexts, reach)
+            assert exact >= window, (
+                f"the exact arm {exact} is below the plan window {window}"
+                f" at reach {reach}"
+            )
 
 
 def test_dspark_leaf_covers_the_committed_block_window() -> None:

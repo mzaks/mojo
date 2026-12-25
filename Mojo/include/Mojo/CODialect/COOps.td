@@ -62,18 +62,32 @@ def CO_SuspendOp : COOp<"suspend", [
     must resume the coroutine at some point. This operation can only be used
     inside an async function.
 
+    `state` is the value the coroutine's state field holds while it is
+    suspended here. The async lowering assigns it once, before it builds any
+    ramp or resume function, so every ramp, the resume function and the final
+    `llvm.switch` agree without having to re-derive the ordering. State 0 is
+    reserved for the initial entry.
+
     Example:
 
     ```mlir
     co.suspend (%hdl) {
-      co.resume %hdl
+      %fn = co.resume %hdl : <(!co.routine) -> ()>
+      kgen.call_indirect %fn(%hdl) : (!co.routine) -> ()
       co.suspend.end
-    }
+    } <state = 1>
     ```
   }];
 
+  let arguments = (ins OptionalAttr<I32Attr>:$state);
   let regions = (region AnyRegion:$body);
-  let assemblyFormat = "custom<SuspendBody>($body) attr-dict";
+  let assemblyFormat = "custom<SuspendBody>($body) prop-dict attr-dict";
+  let builders = [
+    // Suspension points are created before the lowering numbers them.
+    OpBuilder<(ins), [{
+      build($_builder, $_state, /*state=*/::mlir::IntegerAttr());
+    }]>
+  ];
   let hasVerifier = 1;
 }
 
@@ -110,7 +124,7 @@ def CO_InvokeOp : COOp<"invoke", [
     Example:
 
     ```mlir
-    %coro = co.invoke[:() -> index: @foo]()
+    %coro = co.invoke[() async -> index: @foo]()
     ```
   }];
 
@@ -327,7 +341,7 @@ def CO_SetByRefErrorAndResultOp : COOp<"set_byref_error_result"> {
 
     ```mlir
     co.set_byref_error_result %hdl(%0, %1) :
-      !kgen.pointer<index>, !kgen.pointer<index>
+      !co.routine, !kgen.pointer<index>, !kgen.pointer<index>
     ```
   }];
 

@@ -14,8 +14,7 @@
 
 Each kernel writes the decoded shape, the decoded strides, and a trailing
 argument back to device memory. The trailing argument catches a launch whose
-argument count or order is wrong, which a multi-dynamic-leaf `Coord` passed
-bare causes (MOCO-4307).
+argument count or order is wrong.
 """
 
 from layout import Idx
@@ -30,9 +29,9 @@ def _read_back_kernel[
     L: TensorLayout, dst_origin: MutOrigin
 ](layout: L, tag: Int64, dst: Pointer[Int64, dst_origin]):
     comptime for i in range(L.rank):
-        dst[unsafe_offset=i] = Int64(layout.shape[i]().value())
-        dst[unsafe_offset=L.rank + i] = Int64(layout.stride[i]().value())
-    dst[unsafe_offset=2 * L.rank] = tag
+        dst.unsafe_offset(i)[] = Int64(layout.shape[i]().value())
+        dst.unsafe_offset(L.rank + i)[] = Int64(layout.stride[i]().value())
+    dst.unsafe_offset(2 * L.rank)[] = tag
 
 
 def _check_launch(layout: Some[TensorLayout], expected: List[Int]) raises:

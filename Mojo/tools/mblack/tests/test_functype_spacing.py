@@ -11,7 +11,7 @@
 # limitations under the License.
 # ===----------------------------------------------------------------------=== #
 
-from tests.util import assert_mojo_format
+from tests.util import assert_mojo_format, mojo_format_str
 
 
 def test_functype_no_space_before_parens():
@@ -54,3 +54,85 @@ def test_named_effect_no_space_already_correct():
     source = 'def foo() abi("C"):\n    pass\n'
     expected = 'def foo() abi("C"):\n    pass\n'
     assert_mojo_format(source, expected)
+
+
+def test_named_effect_enum_operand():
+    """Formats `abi()` with a `CallingConvention` operand."""
+    source = (
+        "def foo() abi (.c) -> Int: pass\n"
+        "def bar() abi(CallingConvention.mojo): pass\n"
+        "comptime F = def(Int) thin abi( .c ) -> Int\n"
+    )
+    expected = (
+        "def foo() abi(.c) -> Int:\n"
+        "    pass\n"
+        "\n"
+        "\n"
+        "def bar() abi(CallingConvention.mojo):\n"
+        "    pass\n"
+        "\n"
+        "\n"
+        "comptime F = def(Int) thin abi(.c) -> Int\n"
+    )
+    assert_mojo_format(source, expected)
+
+
+def test_accesses_clause():
+    """Formats the experimental accesses clause."""
+    source = (
+        'def foo(x: Int) -> Int __accesses ('
+        '"__unsafe_nested_origins_read_only"): pass\n'
+    )
+    expected = (
+        'def foo(x: Int) -> Int __accesses('
+        '"__unsafe_nested_origins_read_only"):\n'
+        '    pass\n'
+    )
+    assert_mojo_format(source, expected)
+
+
+def test_structured_accesses_clause():
+    """Formats origin access specifiers."""
+    source = (
+        "def foo(mut x: Int) __accesses (imm x,mut x.field,none x.other):"
+        " pass\n"
+    )
+    expected = (
+        "def foo(mut x: Int) __accesses(imm x, mut x.field, none x.other):\n"
+        "    pass\n"
+    )
+    assert_mojo_format(source, expected)
+
+
+def test_accesses_clause_on_function_type():
+    """Formats accesses clauses on function type annotations."""
+    source = (
+        'def takes(f: def(Int) -> Int __accesses ('
+        '"__unsafe_nested_origins_read_only")): pass\n'
+    )
+    expected = (
+        'def takes(f: def(Int) -> Int __accesses('
+        '"__unsafe_nested_origins_read_only")):\n'
+        '    pass\n'
+    )
+    assert_mojo_format(source, expected)
+
+
+def test_nested_origin_access_mode():
+    """Formats enum-valued access specifiers in signatures and types."""
+    source = (
+        "def f(mut x: Int) __accesses(imm x,nested_origins = .read_none): pass\n"
+        "comptime F[T: Sized] = def() thin __accesses("
+        "nested_origins = T.len_nested_access)\n"
+    )
+    expected = (
+        "def f(mut x: Int) __accesses(imm x, nested_origins=.read_none):\n"
+        "    pass\n"
+        "\n"
+        "\n"
+        "comptime F[T: Sized] = def() thin __accesses("
+        "nested_origins=T.len_nested_access)\n"
+    )
+    # NestedOriginAccess is only available in the parser test stubs.
+    assert mojo_format_str(source) == expected
+    assert mojo_format_str(expected) == expected

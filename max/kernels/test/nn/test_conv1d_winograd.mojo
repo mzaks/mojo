@@ -16,7 +16,7 @@ from std.random import rand
 
 from nn.conv.conv import Naive2dConvolution
 
-from std.utils.index import Index
+from layout import Coord
 
 
 def winograd_1d_convolution_3[
@@ -34,22 +34,34 @@ def winograd_1d_convolution_3[
     # internal conv seems not to do that
     var N = input_len - filter_len + 1
 
-    var b0 = filter[0] + filter[2]
-    var b1 = 0.5 * (b0 + filter[1])
-    var b2 = 0.5 * (b0 - filter[1])
+    var b0 = filter[] + filter.unsafe_offset(2)[]
+    var b1 = 0.5 * (b0 + filter.unsafe_offset(1)[])
+    var b2 = 0.5 * (b0 - filter.unsafe_offset(1)[])
 
     for i in range(0, N - 1, 2):
-        var a0 = (input[i + 1] + input[i + 2]) * b1
-        var a1 = (input[i + 2] - input[i + 1]) * b2
+        var a0 = (
+            input.unsafe_offset(i + 1)[] + input.unsafe_offset(i + 2)[]
+        ) * b1
+        var a1 = (
+            input.unsafe_offset(i + 2)[] - input.unsafe_offset(i + 1)[]
+        ) * b2
 
-        output[i + 0] = a0 + (a1 + (input[i + 0] - input[i + 2]) * filter[0])
-        output[i + 1] = a0 - (a1 + (input[i + 1] - input[i + 3]) * filter[2])
+        output.unsafe_offset(i + 0)[] = a0 + (
+            a1
+            + (input.unsafe_offset(i + 0)[] - input.unsafe_offset(i + 2)[])
+            * filter[]
+        )
+        output.unsafe_offset(i + 1)[] = a0 - (
+            a1
+            + (input.unsafe_offset(i + 1)[] - input.unsafe_offset(i + 3)[])
+            * filter.unsafe_offset(2)[]
+        )
 
     if N % 2 != 0:
-        output[N - 1] = (
-            filter[0] * input[N - 1]
-            + filter[1] * input[N + 0]
-            + filter[2] * input[N + 1]
+        output.unsafe_offset(N - 1)[] = (
+            filter[] * input.unsafe_offset(N - 1)[]
+            + filter.unsafe_offset(1)[] * input.unsafe_offset(N + 0)[]
+            + filter.unsafe_offset(2)[] * input.unsafe_offset(N + 1)[]
         )
 
 
@@ -73,11 +85,11 @@ def test[dtype: DType](C: Int):  # Input Len
     var output_shape = (1, 1, 1, O, 1)
     var input_shape = (1, 1, 1, C, 1)
     comptime filter_shape = (1, 1, S, 1, 1)
-    comptime pad_d = Index(0, 0)
-    comptime pad_h = Index(0, 0)
-    comptime pad_w = Index(0, 0)
-    comptime stride = Index(1, 1, 1)
-    comptime dilation = Index(1, 1, 1)
+    comptime pad_d = Coord(0, 0)
+    comptime pad_h = Coord(0, 0)
+    comptime pad_w = Coord(0, 0)
+    comptime stride = Coord(1, 1, 1)
+    comptime dilation = Coord(1, 1, 1)
     comptime num_groups = 1
 
     Naive2dConvolution[

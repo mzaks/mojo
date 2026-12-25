@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -31,7 +32,12 @@ from max.nn import module_dataclass
 from max.nn.legacy import Module
 from max.nn.legacy.graph_groups import HiddenStates, Logits, RaggedBatch
 from max.nn.legacy.transformer import DecoderOutputs
-from max.pipelines.lib import GraphRole, GraphSpec, compile_and_init_graphs
+from max.pipelines.lib import (
+    GraphRole,
+    GraphSpec,
+    PipelineModel,
+    compile_and_init_graphs,
+)
 from max.pipelines.lib.graph_specs import _EagerCallable
 from max.tensor import Tensor
 from max.tensor.compilation import CompiledCallable
@@ -97,6 +103,13 @@ class Identity(ModuleV3[[Tensor], Tensor]):
 
     def forward(self, x: Tensor) -> Tensor:
         return x
+
+
+class ToBFloat16(ModuleV3[[Tensor], Tensor]):
+    """Returns its input in bfloat16, as a bfloat16 LM head returns logits."""
+
+    def forward(self, x: Tensor) -> Tensor:
+        return x.cast(DType.bfloat16)
 
 
 def _v3_spec(name: str, value: float, group: str | None = None) -> GraphSpec:
@@ -321,6 +334,31 @@ def test_a_modulev3_graph_runs_as_its_forward(
     assert set(run.weights) == {"weight"}
 
 
+@pytest.mark.parametrize(
+    ("kwargs", "expected"), [({}, False), ({"tile_based_fusion": True}, True)]
+)
+def test_a_compile_passes_tile_based_fusion_through(
+    session: InferenceSession,
+    monkeypatch: pytest.MonkeyPatch,
+    kwargs: dict[str, bool],
+    expected: bool,
+) -> None:
+    seen: list[bool] = []
+    compile_ = session.compile_reusing_mefs
+
+    def spy(model: Any, **spied: Any) -> Any:
+        seen.append(spied["tile_based_fusion"])
+        # The CPU has no tile-based lowering, so compile without it.
+        return compile_(model, custom_extensions=spied["custom_extensions"])
+
+    monkeypatch.setattr(session, "compile_reusing_mefs", spy)
+    graphs = compile_and_init_graphs(
+        session, {GraphRole.DECODER: _v3_spec("scale_tile", 3.0)}, **kwargs
+    )
+    assert seen == [expected]
+    assert _run(graphs[GraphRole.DECODER].engine_model) == [3.0, 3.0]
+
+
 def test_a_modulev3_graph_takes_no_group(session: InferenceSession) -> None:
     with pytest.raises(ValueError, match="no group"):
         compile_and_init_graphs(
@@ -358,3 +396,27 @@ def test_an_eager_role_runs_forward_on_real_tensors() -> None:
     # It also runs on flat buffers, as a compiled callable does.
     assert run.execute_raw(buffer) == [buffer]
     assert len(run.out_layouts) == 1
+
+
+def _logits_dtype(compiled_modules: Mapping[str, object]) -> DType:
+    """Reads :attr:`PipelineModel.logits_dtype` off a model that holds only
+    ``compiled_modules``, the one attribute the property reads."""
+    prop = vars(PipelineModel)["logits_dtype"]
+    assert isinstance(prop, property) and prop.fget is not None
+    return prop.fget(SimpleNamespace(compiled_modules=compiled_modules))
+
+
+def test_logits_dtype_reads_an_eager_decoder_without_compiling() -> None:
+    eager = _EagerCallable(GraphSpec(ToBFloat16(), "decoder", [X]))
+    assert _logits_dtype({GraphRole.DECODER: eager}) == DType.bfloat16
+
+
+def test_logits_dtype_reads_a_compiled_decoder(
+    graphs: dict[str, CompiledCallable[..., Any]],
+) -> None:
+    assert _logits_dtype(graphs) == DType.float32
+
+
+def test_logits_dtype_needs_a_decoder() -> None:
+    with pytest.raises(ValueError, match="registers no decoder graph"):
+        _logits_dtype({GraphRole.VISION: object()})

@@ -10,11 +10,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ===----------------------------------------------------------------------=== #
-"""Backend-dispatching wrapper for `DevicePointer`.
+"""`DevicePointer`: a host-side pointer into a `DeviceBuffer`.
 
-A `DevicePointer` borrows a `DeviceBuffer` and an offset into it. The wrapper
-holds the backend's pointer and forwards to it, so each backend keeps its own
-notion of buffer identity for comparisons.
+A `DevicePointer` borrows a `DeviceBuffer` and an offset into it. The pointer
+logic is shared by both backends; buffer identity comes from
+`DeviceBuffer._identity()`, and only the Metal buffer handle differs.
 """
 
 from std.builtin.device_passable import (
@@ -23,35 +23,14 @@ from std.builtin.device_passable import (
     DeviceTypeEncoder,
 )
 from std.format import Writer
+from std.memory import MutOpaquePointer, OpaquePointer
 from std.sys.info import CompilationTarget
 
 from max._driver.max_license.device_context_dispatch.device_buffer import (
     DeviceBuffer,
 )
 from .device_context import use_legacy_backend
-from max.gpu.host._legacy.device_context import LegacyDevicePointer
 from max.gpu.host.info import default_accelerator
-
-
-@fieldwise_init
-struct _HALDevicePointer[
-    mut: Bool,
-    //,
-    dtype: DType,
-    origin: Origin[mut=mut],
-](ImplicitlyCopyable, TrivialRegisterPassable):
-    """The state of a `DevicePointer` on the HAL backend.
-
-    Parameters:
-        mut: Whether the borrow of the underlying `DeviceBuffer` is mutable
-            (inferred from `origin`).
-        dtype: Data dtype to be stored in the pointer.
-        origin: The origin of the borrowed `DeviceBuffer`.
-    """
-
-    var _buffer: Pointer[DeviceBuffer[Self.dtype], Self.origin]
-    var _offset: Int
-    var _size: Int
 
 
 struct DevicePointer[
@@ -81,11 +60,8 @@ struct DevicePointer[
     - Does not support load/store operations.
 
     At the device function execution boundary a `DevicePointer` is transformed
-    into an `Pointer` on the device at the point of being handed over to
+    into a `Pointer` on the device at the point of being handed over to
     the device driver.
-
-    The wrapper holds the backend's pointer, so each backend keeps its own
-    notion of buffer identity for comparisons.
 
     Parameters:
         mut: Whether the borrow of the underlying `DeviceBuffer` is mutable
@@ -94,11 +70,9 @@ struct DevicePointer[
         origin: The origin of the borrowed `DeviceBuffer`.
     """
 
-    comptime _Legacy = LegacyDevicePointer[Self.dtype, Self.origin]
-    comptime _HAL = _HALDevicePointer[Self.dtype, Self.origin]
-    comptime _Impl = Self._Legacy if use_legacy_backend() else Self._HAL
-
-    var _impl: Self._Impl
+    var _buffer: Pointer[DeviceBuffer[Self.dtype], Self.origin]
+    var _offset: Int
+    var _size: Int
 
     comptime PointeeType: AnyType = Scalar[Self.dtype]
     """The type this pointer points to."""
@@ -124,16 +98,12 @@ struct DevicePointer[
         Raises:
             If `buffer` has size 0.
         """
-        comptime __guard case False = use_legacy_backend() else:
-            comptime assert use_legacy_backend()  # TODO(MOCO-5393)
-            self._impl = Self._Legacy(buffer._legacy_buffer())
-            return
-        comptime assert not use_legacy_backend()  # TODO(MOCO-5393)
-
         var size = len(buffer)
         if size == 0:
             raise Error("DevicePointer: size of DeviceBuffer must not be 0")
-        self._impl = Self._HAL(Pointer(to=buffer), 0, size)
+        self._buffer = Pointer(to=buffer)
+        self._offset = 0
+        self._size = size
 
     def __init__(
         out self,
@@ -151,12 +121,6 @@ struct DevicePointer[
             If `buffer` has size 0, or if `offset` is outside the half-open
             range `[0, len(buffer))`.
         """
-        comptime __guard case False = use_legacy_backend() else:
-            comptime assert use_legacy_backend()  # TODO(MOCO-5393)
-            self._impl = Self._Legacy(buffer._legacy_buffer(), offset)
-            return
-        comptime assert not use_legacy_backend()  # TODO(MOCO-5393)
-
         var size = len(buffer)
         if size == 0:
             raise Error("DevicePointer: invalid DeviceBuffer of size '0'")
@@ -165,16 +129,9 @@ struct DevicePointer[
                 t"DevicePointer: invalid offset '{offset}' for DeviceBuffer of"
                 t" size '{size}'"
             )
-        self._impl = Self._HAL(Pointer(to=buffer), offset, size)
-
-    @doc_hidden
-    def __init__(out self, *, var _impl: Self._Impl):
-        """Wraps an already-constructed backend pointer.
-
-        Args:
-            _impl: The backend pointer to wrap.
-        """
-        self._impl = _impl
+        self._buffer = Pointer(to=buffer)
+        self._offset = offset
+        self._size = size
 
     # ===-------------------------------------------------------------------===#
     # Accessors
@@ -189,14 +146,7 @@ struct DevicePointer[
         Returns:
             A reference to the referenced `DeviceBuffer`.
         """
-        comptime __guard case False = use_legacy_backend() else:
-            comptime assert use_legacy_backend()  # TODO(MOCO-5393)
-            return rebind[Pointer[DeviceBuffer[Self.dtype], Self.origin]](
-                Pointer(to=self._impl.buffer())
-            )[]
-        comptime assert not use_legacy_backend()  # TODO(MOCO-5393)
-
-        return self._impl._buffer[]
+        return self._buffer[]
 
     def offset(self) -> Int:
         """Returns the element offset from the start of the owning buffer.
@@ -204,12 +154,7 @@ struct DevicePointer[
         Returns:
             The element offset.
         """
-        comptime __guard case False = use_legacy_backend() else:
-            comptime assert use_legacy_backend()  # TODO(MOCO-5393)
-            return self._impl.offset()
-        comptime assert not use_legacy_backend()  # TODO(MOCO-5393)
-
-        return self._impl._offset
+        return self._offset
 
     @doc_hidden
     def unsafe_ptr(
@@ -224,29 +169,31 @@ struct DevicePointer[
         Returns:
             The raw device pointer.
         """
-        comptime __guard case False = use_legacy_backend() else:
-            comptime assert use_legacy_backend()  # TODO(MOCO-5393)
-            return self._impl.unsafe_ptr()
-        comptime assert not use_legacy_backend()  # TODO(MOCO-5393)
-
         # TODO: GEX-3693: Assert/raise when target doesn't support raw device
         # pointer access
-        # `DeviceBuffer.unsafe_ptr()` now ties its mutability to the borrow of
-        # the buffer; force mutable to preserve this helper's `MutAnyOrigin`
+        # `DeviceBuffer.unsafe_ptr()` ties its mutability to the borrow of the
+        # buffer; force mutable to preserve this helper's `MutAnyOrigin`
         # contract.
         return (
-            self._impl._buffer[]
-            ._impl._device_ptr.unsafe_offset(self._impl._offset)
+            self._buffer[]
+            .unsafe_ptr()
+            .unsafe_offset(self._offset)
+            .unsafe_mut_cast[True]()
             .as_unsafe_any_origin()
         )
 
     def _buffer_handle(
         ref self,
-    ) -> Optional[OpaquePointer[MutUntrackedOrigin]]:
-        comptime __guard case False = use_legacy_backend() else:
-            comptime assert use_legacy_backend()  # TODO(MOCO-5393)
-            return self._impl._buffer_handle()
-        comptime assert not use_legacy_backend()  # TODO(MOCO-5393)
+    ) -> Optional[OpaquePointer[MutUnsafeUntrackedOrigin]]:
+        # Metal's argument encoder binds each buffer by its C++ handle. HAL
+        # buffers have none.
+        comptime guard not use_legacy_backend() else:
+            return Optional(
+                self._buffer[]
+                ._legacy_buffer()
+                ._handle.value()
+                .unsafe_bitcast[NoneType]()
+            )
 
         return None
 
@@ -326,20 +273,9 @@ struct DevicePointer[
             If the resulting offset is outside the bounds of the owning
             `DeviceBuffer`.
         """
-        comptime __guard case False = use_legacy_backend() else:
-            comptime assert use_legacy_backend()  # TODO(MOCO-5393)
-            return Self(_impl=self._impl + n)
-        comptime assert not use_legacy_backend()  # TODO(MOCO-5393)
-
-        var offset = self._impl._offset + n
-        if offset < 0 or offset >= self._impl._size:
-            raise Error(
-                t"DevicePointer: addition of '{n}' results in invalid offset of"
-                t" '{offset}' for DeviceBuffer of size {self._impl._size}"
-            )
-        return Self(
-            _impl=Self._HAL(self._impl._buffer, offset, self._impl._size)
-        )
+        var result = self
+        result += n
+        return result
 
     def __sub__(self, n: Int) raises -> Self:
         """Returns a new `DevicePointer` offset backward by `n` elements.
@@ -355,20 +291,9 @@ struct DevicePointer[
             If the resulting offset is outside the bounds of the owning
             `DeviceBuffer`.
         """
-        comptime __guard case False = use_legacy_backend() else:
-            comptime assert use_legacy_backend()  # TODO(MOCO-5393)
-            return Self(_impl=self._impl - n)
-        comptime assert not use_legacy_backend()  # TODO(MOCO-5393)
-
-        var offset = self._impl._offset - n
-        if offset < 0 or offset >= self._impl._size:
-            raise Error(
-                t"DevicePointer: subtraction of '{n}' results in invalid offset"
-                t" of '{offset}' for DeviceBuffer of size {self._impl._size}"
-            )
-        return Self(
-            _impl=Self._HAL(self._impl._buffer, offset, self._impl._size)
-        )
+        var result = self
+        result -= n
+        return result
 
     def __iadd__(mut self, n: Int) raises:
         """Offsets this `DevicePointer` forward by `n` elements in place.
@@ -380,21 +305,13 @@ struct DevicePointer[
             If the resulting offset is outside the bounds of the owning
             `DeviceBuffer`.
         """
-        comptime __guard case False = use_legacy_backend() else:
-            comptime assert use_legacy_backend()  # TODO(MOCO-5393)
-            var impl = self._impl
-            impl.__iadd__(n)
-            self._impl = impl
-            return
-        comptime assert not use_legacy_backend()  # TODO(MOCO-5393)
-
-        var offset = self._impl._offset + n
-        if offset < 0 or offset >= self._impl._size:
+        var offset = self._offset + n
+        if offset < 0 or offset >= self._size:
             raise Error(
                 t"DevicePointer: addition of '{n}' results in invalid offset of"
-                t" '{offset}' for DeviceBuffer of size {self._impl._size}"
+                t" '{offset}' for DeviceBuffer of size {self._size}"
             )
-        self._impl._offset = offset
+        self._offset = offset
 
     def __isub__(mut self, n: Int) raises:
         """Offsets this `DevicePointer` backward by `n` elements in place.
@@ -406,28 +323,19 @@ struct DevicePointer[
             If the resulting offset is outside the bounds of the owning
             `DeviceBuffer`.
         """
-        comptime __guard case False = use_legacy_backend() else:
-            comptime assert use_legacy_backend()  # TODO(MOCO-5393)
-            var impl = self._impl
-            impl.__isub__(n)
-            self._impl = impl
-            return
-        comptime assert not use_legacy_backend()  # TODO(MOCO-5393)
-
-        var offset = self._impl._offset - n
-        if offset < 0 or offset >= self._impl._size:
+        var offset = self._offset - n
+        if offset < 0 or offset >= self._size:
             raise Error(
                 t"DevicePointer: subtraction of '{n}' results in invalid offset"
-                t" of '{offset}' for DeviceBuffer of size {self._impl._size}"
+                t" of '{offset}' for DeviceBuffer of size {self._size}"
             )
-        self._impl._offset = offset
+        self._offset = offset
 
     # ===-------------------------------------------------------------------===#
     # Comparison
     # ===-------------------------------------------------------------------===#
 
-    @__unsafe_nested_origins_read_only
-    def __eq__(self, other: Self) -> Bool:
+    def __eq__(self, other: Self) -> Bool __accesses(imm Self.origin):
         """Returns whether both pointers refer to the same element.
 
         Args:
@@ -436,23 +344,14 @@ struct DevicePointer[
         Returns:
             Whether the pointers are equal.
         """
-        comptime __guard case False = use_legacy_backend() else:
-            comptime assert use_legacy_backend()  # TODO(MOCO-5393)
-            var lhs = self._impl
-            var rhs = other._impl
-            return lhs == rhs
-        comptime assert not use_legacy_backend()  # TODO(MOCO-5393)
-
-        # Buffer identity = base device address (HAL buffers have no C++
-        # handle).
         return (
-            self._impl._buffer[]._impl._device_ptr
-            == other._impl._buffer[]._impl._device_ptr
-            and self._impl._offset == other._impl._offset
+            self._buffer[]._identity() == other._buffer[]._identity()
+            and self._offset == other._offset
         )
 
-    @__unsafe_nested_origins_read_only
-    def __eq__(self, other: DevicePointer[Self.dtype, _]) -> Bool:
+    def __eq__(
+        self, other: DevicePointer[Self.dtype, _]
+    ) -> Bool __accesses(imm Self.origin, imm other.origin):
         """Returns whether both pointers refer to the same element.
 
         Args:
@@ -461,23 +360,12 @@ struct DevicePointer[
         Returns:
             Whether the pointers are equal.
         """
-        comptime __guard case False = use_legacy_backend() else:
-            comptime assert use_legacy_backend()  # TODO(MOCO-5393)
-            var lhs = self._impl
-            var rhs = other._impl
-            return lhs == rhs
-        comptime assert not use_legacy_backend()  # TODO(MOCO-5393)
-
-        # Buffer identity = base device address (HAL buffers have no C++
-        # handle).
         return (
-            self._impl._buffer[]._impl._device_ptr
-            == other._impl._buffer[]._impl._device_ptr
-            and self._impl._offset == other._impl._offset
+            self._buffer[]._identity() == other._buffer[]._identity()
+            and self._offset == other._offset
         )
 
-    @__unsafe_nested_origins_read_only
-    def __ne__(self, other: Self) -> Bool:
+    def __ne__(self, other: Self) -> Bool __accesses(imm Self.origin):
         """Returns whether the pointers refer to different elements.
 
         Args:
@@ -488,8 +376,9 @@ struct DevicePointer[
         """
         return not (self == other)
 
-    @__unsafe_nested_origins_read_only
-    def __ne__(self, other: DevicePointer[Self.dtype, _]) -> Bool:
+    def __ne__(
+        self, other: DevicePointer[Self.dtype, _]
+    ) -> Bool __accesses(imm Self.origin, imm other.origin):
         """Returns whether the pointers refer to different elements.
 
         Args:
@@ -500,8 +389,9 @@ struct DevicePointer[
         """
         return not (self == other)
 
-    @__unsafe_nested_origins_read_only
-    def __lt__(self, other: DevicePointer[Self.dtype, _]) raises -> Bool:
+    def __lt__(
+        self, other: DevicePointer[Self.dtype, _]
+    ) raises -> Bool __accesses(imm Self.origin, imm other.origin):
         """Returns whether this pointer is before `other` in the same buffer.
 
         Args:
@@ -513,25 +403,16 @@ struct DevicePointer[
         Raises:
             If the pointers are into different buffers.
         """
-        comptime __guard case False = use_legacy_backend() else:
-            comptime assert use_legacy_backend()  # TODO(MOCO-5393)
-            var lhs = self._impl
-            var rhs = other._impl
-            return lhs < rhs
-        comptime assert not use_legacy_backend()  # TODO(MOCO-5393)
-
-        if (
-            self._impl._buffer[]._impl._device_ptr
-            != other._impl._buffer[]._impl._device_ptr
-        ):
+        if self._buffer[]._identity() != other._buffer[]._identity():
             raise Error(
                 "DevicePointer: less than comparison not supported when the"
                 " underlying DeviceBuffer does not match"
             )
-        return self._impl._offset < other._impl._offset
+        return self._offset < other._offset
 
-    @__unsafe_nested_origins_read_only
-    def __le__(self, other: DevicePointer[Self.dtype, _]) raises -> Bool:
+    def __le__(
+        self, other: DevicePointer[Self.dtype, _]
+    ) raises -> Bool __accesses(imm Self.origin, imm other.origin):
         """Returns whether this pointer is at or before `other`.
 
         Args:
@@ -543,25 +424,16 @@ struct DevicePointer[
         Raises:
             If the pointers are into different buffers.
         """
-        comptime __guard case False = use_legacy_backend() else:
-            comptime assert use_legacy_backend()  # TODO(MOCO-5393)
-            var lhs = self._impl
-            var rhs = other._impl
-            return lhs <= rhs
-        comptime assert not use_legacy_backend()  # TODO(MOCO-5393)
-
-        if (
-            self._impl._buffer[]._impl._device_ptr
-            != other._impl._buffer[]._impl._device_ptr
-        ):
+        if self._buffer[]._identity() != other._buffer[]._identity():
             raise Error(
                 "DevicePointer: less than or equal comparison not supported"
                 " when the underlying DeviceBuffer does not match"
             )
-        return self._impl._offset <= other._impl._offset
+        return self._offset <= other._offset
 
-    @__unsafe_nested_origins_read_only
-    def __gt__(self, other: DevicePointer[Self.dtype, _]) raises -> Bool:
+    def __gt__(
+        self, other: DevicePointer[Self.dtype, _]
+    ) raises -> Bool __accesses(imm Self.origin, imm other.origin):
         """Returns whether this pointer is after `other` in the same buffer.
 
         Args:
@@ -573,25 +445,16 @@ struct DevicePointer[
         Raises:
             If the pointers are into different buffers.
         """
-        comptime __guard case False = use_legacy_backend() else:
-            comptime assert use_legacy_backend()  # TODO(MOCO-5393)
-            var lhs = self._impl
-            var rhs = other._impl
-            return lhs > rhs
-        comptime assert not use_legacy_backend()  # TODO(MOCO-5393)
-
-        if (
-            self._impl._buffer[]._impl._device_ptr
-            != other._impl._buffer[]._impl._device_ptr
-        ):
+        if self._buffer[]._identity() != other._buffer[]._identity():
             raise Error(
                 "DevicePointer: greater than comparison not supported when the"
                 " underlying DeviceBuffer does not match"
             )
-        return self._impl._offset > other._impl._offset
+        return self._offset > other._offset
 
-    @__unsafe_nested_origins_read_only
-    def __ge__(self, other: DevicePointer[Self.dtype, _]) raises -> Bool:
+    def __ge__(
+        self, other: DevicePointer[Self.dtype, _]
+    ) raises -> Bool __accesses(imm Self.origin, imm other.origin):
         """Returns whether this pointer is at or after `other`.
 
         Args:
@@ -603,22 +466,12 @@ struct DevicePointer[
         Raises:
             If the pointers are into different buffers.
         """
-        comptime __guard case False = use_legacy_backend() else:
-            comptime assert use_legacy_backend()  # TODO(MOCO-5393)
-            var lhs = self._impl
-            var rhs = other._impl
-            return lhs >= rhs
-        comptime assert not use_legacy_backend()  # TODO(MOCO-5393)
-
-        if (
-            self._impl._buffer[]._impl._device_ptr
-            != other._impl._buffer[]._impl._device_ptr
-        ):
+        if self._buffer[]._identity() != other._buffer[]._identity():
             raise Error(
                 "DevicePointer: greater than or equal comparison not supported"
                 " when the underlying DeviceBuffer does not match"
             )
-        return self._impl._offset >= other._impl._offset
+        return self._offset >= other._offset
 
     # ===-------------------------------------------------------------------===#
     # Writable and DevicePassable
@@ -630,16 +483,10 @@ struct DevicePointer[
         Args:
             writer: The writer to write to.
         """
-        comptime __guard case False = use_legacy_backend() else:
-            comptime assert use_legacy_backend()  # TODO(MOCO-5393)
-            self._impl.write_to(writer)
-            return
-        comptime assert not use_legacy_backend()  # TODO(MOCO-5393)
-
         writer.write(
             t"DevicePointer[{Self.dtype}]("
-            t"buffer=DeviceBuffer(size={len(self._impl._buffer[])}), "
-            t"offset={self._impl._offset})"
+            t"buffer=DeviceBuffer(size={len(self._buffer[])}), "
+            t"offset={self._offset})"
         )
 
     def _to_device_type(

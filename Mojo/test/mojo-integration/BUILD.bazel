@@ -22,6 +22,13 @@ filegroup(
     ),
 )
 
+filegroup(
+    name = "enum_many_cases_fixture",
+    testonly = True,
+    srcs = ["enum_many_cases.mojo"],
+    visibility = ["//Mojo/test/mojo-integration/extern-c-abi:__pkg__"],
+)
+
 # Crash tests that time out in external CI after the crash handler prints its
 # trace. Temporary, until crash-test slowness is fixed.
 _SKIP_EXTERNAL_CI = [
@@ -58,7 +65,16 @@ _TEST_SRCS = glob(
 lit_tests(
     name = "test",
     srcs = [src for src in _TEST_SRCS if src not in _SKIP_EXTERNAL_CI],
-    data = [":fixtures"],
+    # The NVIDIA tests here run on every host. The toolchain provides the
+    # plugin only to NVIDIA builds.
+    data = [
+        "name-mangling/max_license/check_ptx_entry_names.py",
+        ":fixtures",
+        "//Mojo:mojo-compiler-nvptx-plugin",
+    ],
+    env = {
+        "MODULAR_COMPILER_PLUGINS": "$(rootpath //Mojo:mojo-compiler-nvptx-plugin)",
+    },
     mojo_deps = _TEST_MOJO_DEPS,
     tags = ["gpu"],
     target_compatible_with = select({
@@ -94,7 +110,7 @@ lit_tests(
         "@mojo//:std_srcs",
     ],
     env = {
-        "MODULAR_MOJO_IMPORT_SRCS": "$(locations @mojo//:std_srcs)",
+        "MODULAR_MOJO_IMPORT_SRCS": "$(execpaths @mojo//:std_srcs)",
     },
     mojo_deps = [
         "@mojo//:std",

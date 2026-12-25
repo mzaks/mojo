@@ -60,13 +60,20 @@ bmojo /path/to/file.mojo
 bd //Mojo/tools/mojo -- /path/to/file.mojo
 ```
 
+A standalone run is only worth it while iterating on kernel sources under
+`max/kernels/src`. With nothing changed, or only the test file changed,
+`./bazelw test` is within a second or two of it, and a bazel pass is the only
+one you may report (see the root `AGENTS.md`). If `mojo` itself is missing or a
+dangling symlink, re-run the install.
+
 For kernel development (editing `max/kernels/src`), run
 `./bazelw run //:install-kernel-dev` so that `mojo file.mojo` picks up live
 source edits. It ships the same compiler, runtime, and standard library as
-`//:install` but omits the prebuilt kernel packages, which otherwise shadow
-`max/kernels/src` on the import path — so a plain `mojo file.mojo` under the
-default `//:install` silently imports the prebuilt kernel and ignores your
-source edits. With `//:install-kernel-dev`, kernel imports resolve from source,
+`//:install` but omits the prebuilt kernel packages (`.mojoc` files in
+`.derived/lib/mojo`), which otherwise shadow `max/kernels/src` on the import
+path — so a plain `mojo file.mojo` under the default `//:install` silently
+imports the prebuilt kernel and ignores your source edits. With
+`//:install-kernel-dev`, kernel imports resolve from source,
 so there is no need to rebuild a kernel package after each edit (PR #87956).
 To confirm an edit reached codegen, round-trip a visible asm marker (for
 example an `s_sleep`/`s_setprio` instruction); comments and scheduler hints
@@ -77,7 +84,17 @@ Two things about that mode cost a lane real time:
 - **Invoke mojo as `mojo -I $PWD/max/mojo file.mojo`.** `//:install-kernel-dev`
   strips the prebuilt `max` package without adding `max/mojo` to the import
   path, so a plain `mojo file.mojo` fails with `unable to locate module 'max'`
-  and nothing compiles at all.
+  and nothing compiles at all. Nearly every GPU test imports `max.*`, directly
+  or through `layout`. The `MODULAR_MOJO_MAX_IMPORT_PATH` environment variable
+  does the same job, but it *replaces* the configured import path rather than
+  extending it, so pass the whole list:
+
+  ```bash
+  export MODULAR_MOJO_MAX_IMPORT_PATH="$(sed -n 's/^import_path = //p' \
+    .derived/modular.cfg | tr -d ';'),$PWD/max/mojo"
+  mojo max/kernels/test/gpu/linalg/test_matmul_sm100_blockwise_fp8_smoke.mojo
+  ```
+
 - **The two install modes do not compose.** Running `//:install` again
   mid-session re-arms the shadowing this mode exists to avoid: the next `mojo`
   run reads the freshly built `nn.mojoc` and can pass against pre-edit code.
@@ -236,6 +253,34 @@ bd --vscode //max/kernels/benchmarks:gpu/linalg/bench_matmul
 - Use `print()` for debugging values
 - Enable assertions with `--enable_assertions`
 - Use `--test_output=streamed` for immediate test output
+
+### Dumping compiled kernels
+
+Three `-D` defines dump a kernel's compiled forms, such as its assembly. Read
+them before you claim that a change alters codegen.
+
+- `DUMP_ACCEL`: `TRUE` turns on each `dump_kernel[kernel](path)` call, and
+  `ALL` also dumps each kernel a `DeviceContext` launches.
+- `DUMP_ACCEL_FORMS`: a comma list of forms to dump. Besides the shared `asm`,
+  `vendor_ir` and `llvm`, check the target's plugin for the forms it adds.
+- `DUMP_ACCEL_PATH`: where to write the dumps. It needs a `%`, which becomes
+  the kernel's name and a short hash, plus a hash of the compile and link
+  options when they are not the target's defaults. Without a path, each kernel
+  prints to stdout.
+
+To dump every kernel a test launches, with no source edit:
+
+```bash
+./bazelw test //max/kernels/test/gpu/basics:test_add_constant.mojo.test \
+  --mojocopt=-D --mojocopt=DUMP_ACCEL=ALL \
+  --mojocopt=-D --mojocopt=DUMP_ACCEL_FORMS=asm \
+  --test_output=all --nocache_test_results
+```
+
+To dump one kernel, call `dump_kernel[kernel]("./dumps/%")` from `max.gpu.host`
+before its launch. Do not commit a `dump_kernel` call unless you are told to.
+From Python, `InferenceSession._dump_accel(forms, path)` dumps each kernel a
+session's models launch.
 
 ## Performance Optimization
 

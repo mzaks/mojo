@@ -8,9 +8,9 @@
 kgen.func @requires(%arg0: !kgen.scalar<index>) -> !kgen.scalar<index> {
   %line = kgen.param.constant = <1>
   %col = kgen.param.constant = <2>
-  %file = kgen.param.constant: string = <"a.mojo">
+  %file = kgen.param.constant: pointer<scalar<si8>> = <#interp.pointer<0>>
   %zero = kgen.param.constant: scalar<index> = <0>
-  kgen.requires(%arg0 : !kgen.scalar<index>) at(%line, %col, %file) : !kgen.string {
+  kgen.requires(%arg0 : !kgen.scalar<index>) at(%line, %col, %file) : !kgen.pointer<scalar<si8>> {
   ^bb0(%a: !kgen.scalar<index>):
     %c = pop.cmp ge(%a, %zero) : <1, index>
     kgen.contract.yield %c : !kgen.scalar<bool>
@@ -28,9 +28,9 @@ kgen.func @requires(%arg0: !kgen.scalar<index>) -> !kgen.scalar<index> {
 kgen.func @ensures(%arg0: !kgen.scalar<index>) -> !kgen.scalar<index> {
   %line = kgen.param.constant = <1>
   %col = kgen.param.constant = <2>
-  %file = kgen.param.constant: string = <"a.mojo">
+  %file = kgen.param.constant: pointer<scalar<si8>> = <#interp.pointer<0>>
   %entry = kgen.contract.entry
-  kgen.ensures(%arg0 : !kgen.scalar<index>) at(%line, %col, %file) : !kgen.string {
+  kgen.ensures(%arg0 : !kgen.scalar<index>) at(%line, %col, %file) : !kgen.pointer<scalar<si8>> {
   ^bb0(%a: !kgen.scalar<index>):
     %before = kgen.old(%entry, %a : !kgen.scalar<index>) -> !kgen.scalar<index> {
     ^bb0(%b: !kgen.scalar<index>):

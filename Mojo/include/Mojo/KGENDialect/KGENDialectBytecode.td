@@ -72,11 +72,12 @@ def TargetType : DialectType<(type)>;
 
 def BuildInfoType : DialectType<(type)>;
 
+def AnyFnPtrType : DialectType<(type)>;
+
 def StructType : DialectType<(type
   TypedAttr:$elementTypesVariadic,
   TypedAttr:$isMemoryOnly,
   TypedAttr:$minAlignment,
-  Bool:$isParamPack,
   EnumAttr<"::M::KGEN::StructDomain">:$domain
 )>;
 
@@ -91,6 +92,10 @@ def StructInstanceType : DialectType<(type
 }
 
 def WrappedVariantType : DialectType<(type
+  TypedAttr:$variadic
+)>;
+
+def WrappedUntaggedUnionType : DialectType<(type
   TypedAttr:$variadic
 )>;
 
@@ -132,6 +137,8 @@ def KGENDialectTypes : DialectTypes<"kgen"> {
     MLIRDeferredType,
     NeverType,
     SIMDType,
+    WrappedUntaggedUnionType,
+    AnyFnPtrType,
   ];
 }
 
@@ -191,6 +198,13 @@ def ParamListTabulateAttr : DialectAttribute<(attr
   TypedAttr:$generator
 )>;
 
+def TypeTreeRecAttr : DialectAttribute<(attr
+  Type:$type,
+  TypedAttr:$trait,
+  TypedAttr:$step,
+  TypedAttr:$node
+)>;
+
 def ParamListSizeAttr : DialectAttribute<(attr
   ConcreteType<"IndexType">:$type,
   TypedAttr:$paramList
@@ -217,12 +231,6 @@ def SingletonAttr : DialectAttribute<(attr
   Type:$type
 )>;
 
-def UnboundAttr : DialectAttribute<(attr
-  Type:$type
-)> {
-  let cBuilder = "get<$_resultType>(context, $_args)";
-}
-
 def NoneAttr : DialectAttribute<(attr)>;
 
 def ParamDeclRefAttr : DialectAttribute<(attr
@@ -246,11 +254,17 @@ def WrappedTypeParamAttr : DialectAttribute<(attr
 
 def BindParamsAttr : DialectAttribute<(attr
   ConcreteAttribute<"TypedAttr">:$generator,
-  TypedAttrArray:$paramValues,
-  ConcreteOptionalAttribute<"DenseBoolArrayAttr">:$discharged
+  ConcreteAttribute<"ParamsBindingArrayAttr">:$params,
+  ConcreteOptionalAttribute<"DenseBoolArrayAttr">:$discharged,
+  Type:$type
 )> {
   let cBuilder = "BindParamsAttr::getFromBytecode($_args)";
 }
+
+def ParamsBindingArrayAttr : DialectAttribute<(attr
+  ConcreteAttribute<"DenseBoolArrayAttr">:$boundMask,
+  TypedAttrArray:$boundValues
+)>;
 
 def TypeGeneratorRefAttr : DialectAttribute<(attr
   ConcreteAttribute<"SymbolRefAttr">:$symbol,
@@ -311,6 +325,11 @@ def WrappedParamOperatorAttr : DialectAttribute<(attr
 )>;
 
 def ParamIdenticalAttr : DialectAttribute<(attr
+  TypedAttrArray:$operands
+)>;
+
+def PropositionChainAttr : DialectAttribute<(attr
+  EnumAttr<"PropositionChainKind">:$kind,
   TypedAttrArray:$operands
 )>;
 
@@ -377,6 +396,11 @@ def VariantAttr : DialectAttribute<(attr
 )> {
   let cBuilder = "get<$_resultType>(context, $_args)";
 }
+
+def UntaggedUnionAttr : DialectAttribute<(attr
+  TypedAttrArray:$fragments,
+  ConcreteType<"UntaggedUnionType">:$type
+)>;
 
 def LinkDependencyArrayAttr : DialectAttribute<(attr
   ConcreteAttrArray<"SymbolRefAttr">:$value
@@ -600,6 +624,15 @@ def SIMDSplatAttr : DialectAttribute<(attr
   TypedAttr:$arg, ConcreteType<"SIMDType">:$type
 )>;
 
+def StructFieldDefaultAttr : DialectAttribute<(attr
+  TypedAttr:$typeValue, TypedAttr:$fieldIndex, Type:$type
+)>;
+
+def StructFieldHasDefaultAttr : DialectAttribute<(attr
+  TypedAttr:$typeValue, TypedAttr:$fieldIndex,
+  ConcreteType<"IntegerType">:$type
+)>;
+
 def KGENDialectAttributes : DialectAttributes<"kgen"> {
   let elems = [
     ConstraintAttr,
@@ -613,7 +646,6 @@ def KGENDialectAttributes : DialectAttributes<"kgen"> {
     ParamListGetAttr,
     ParamListConcatAttr,
     UnknownAttr,
-    UnboundAttr,
     NoneAttr,
     ParamDeclRefAttr,
     ParamIndexRefAttr,
@@ -684,7 +716,13 @@ def KGENDialectAttributes : DialectAttributes<"kgen"> {
     AnnotationAttr,
     GetNumAnnotationsAttr,
     GetAnnotationValueAttr,
-    GetAnnotationTypeAttr
+    GetAnnotationTypeAttr,
+    UntaggedUnionAttr,
+    ParamsBindingArrayAttr,
+    TypeTreeRecAttr,
+    PropositionChainAttr,
+    StructFieldDefaultAttr,
+    StructFieldHasDefaultAttr
   ];
 }
 

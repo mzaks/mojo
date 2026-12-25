@@ -72,7 +72,7 @@ def POP_NegOp : POP_ArithmeticUnaryOp<"neg"> {
   let description = [{
     The `pop.neg` operation takes a `!kgen.simd` value and returns its negated
     value. The operand and result types are the same. The operand type must be
-    an index, signed integer, or float dtype.
+    an index, integer, or float dtype.
 
     Example:
 
@@ -383,14 +383,16 @@ def POP_FloorDivOp : POP_ArithmeticBinaryOp<"floordiv", [NoMemoryEffect,
 // MaxOp
 //===----------------------------------------------------------------------===//
 
-def POP_MaxOp : POPOp<"max", [Commutative, Pure, SameOperandsAndResultType]> {
+def POP_MaxOp : POPOp<"max", [Commutative, Pure, SameOperandsAndResultType,
+                UnifiedFolding, InterpreterOpInterface]> {
+  let hasFolder = 0;
   let summary = "max";
   let description = [{
     The `pop.max` operation takes two `!kgen.simd` values and returns their
     elementwise max. The operand and result types must be the same. This
-    operation is only valid on integer, index, and floating point dtypes. The
-    signedness of the integer maximum is determined by the dtype. Index is
-    always treated as signed.
+    operation is only valid on boolean, integer, index, and floating point
+    dtypes. The signedness of the integer maximum is determined by the dtype.
+    Index is always treated as signed.
 
     Example:
 
@@ -404,21 +406,22 @@ def POP_MaxOp : POPOp<"max", [Commutative, Pure, SameOperandsAndResultType]> {
   let results = (outs UnboundOrBoolOrIndexOrArithmeticSIMD:$result);
 
   let assemblyFormat = "$lhs `,` $rhs attr-dict `:` qualified(type($result))";
-  let hasFolder = 1;
 }
 
 //===----------------------------------------------------------------------===//
 // MinOp
 //===----------------------------------------------------------------------===//
 
-def POP_MinOp : POPOp<"min", [Commutative, Pure, SameOperandsAndResultType]> {
+def POP_MinOp : POPOp<"min", [Commutative, Pure, SameOperandsAndResultType,
+                UnifiedFolding, InterpreterOpInterface]> {
+  let hasFolder = 0;
   let summary = "min";
   let description = [{
     The `pop.min` operation takes two `!kgen.simd` values and returns their
     elementwise min. The operand and result types must be the same. This
-    operation is only valid on integer, index, and floating point dtypes. The
-    signedness of the integer minimum is determined by the dtype. Index is
-    always treated as signed.
+    operation is only valid on boolean, integer, index, and floating point
+    dtypes. The signedness of the integer minimum is determined by the dtype.
+    Index is always treated as signed.
 
     Example:
 
@@ -432,7 +435,6 @@ def POP_MinOp : POPOp<"min", [Commutative, Pure, SameOperandsAndResultType]> {
   let results = (outs UnboundOrBoolOrIndexOrArithmeticSIMD:$result);
 
   let assemblyFormat = "$lhs `,` $rhs attr-dict `:` qualified(type($result))";
-  let hasFolder = 1;
 }
 
 //===----------------------------------------------------------------------===//
@@ -748,7 +750,8 @@ def POP_CastOp : POPOp<"cast", [Pure,
   let description = [{
     Perform an element-wise cast between SIMD vectors types or between scalar
     types. SIMD vectors must have the same size. The cast semantics are the same
-    as C casts. Only bool, integer, and floating point dtypes are supported.
+    as C casts. Only bool, index, integer, and floating point dtypes are
+    supported.
 
     The `fast` fastmath flag indicates that lowering may generate an efficient
     sequence of instructions/assembly, but result may differ from using LLVM's
@@ -818,7 +821,7 @@ def POP_SIMDInsertElementOp : POPOp<"simd.insertelement", [Pure,
     SIMDSizeOneOfSameDType<"vector", "value">,
     DeclareOpInterfaceMethods<InterpreterOpInterface>,
     AllTypesMatch<["result", "vector"]>]> {
-  let summary = "extractelement operation";
+  let summary = "insertelement operation";
   let description = [{
     Takes a source value, SIMD vector, and an index position and inserts the
     source value into the vector at the proper position. The position must be
@@ -829,7 +832,7 @@ def POP_SIMDInsertElementOp : POPOp<"simd.insertelement", [Pure,
     Example:
 
     ```mlir
-    %0 = pop.simd.extractelement %val, %vec[%position]: !kgen.simd<16, f32>
+    %0 = pop.simd.insertelement %val, %vec[%position]: !kgen.simd<16, f32>
     ```
   }];
 
@@ -860,7 +863,7 @@ def POP_SIMDShuffleOp : POPOp<"simd.shuffle", [Pure,
     Example:
 
     ```mlir
-    %0 = pop.simd.shuffle <2, f32> %lhs, %rhs -> <4, f32> [0, 1, 2, 3]
+    %0 = pop.simd.shuffle <2, f32> %lhs, %rhs -> <4, f32> :array<4, index> [0, 1, 2, 3]
     ```
   }];
 
@@ -888,12 +891,12 @@ def POP_SIMDSelectOp : POPOp<"simd.select", [Pure,
   let summary = "SIMD select";
   let description = [{
     The `pop.simd.select` operation takes a SIMD condition predicate and two
-    `!kgen.scalar` or `!kgen.simd` types (`then` and `else`) and chooses one value
-    based on a condition, without IR-level branching.
+    `!kgen.scalar` or `!kgen.simd` types (`trueValue` and `falseValue`) and
+    chooses one value based on a condition, without IR-level branching.
 
     When the condition is a SIMD vector, then the result is a SIMD vector
-    where the value of each element is chosen (aka blended) from the `trueVal`
-    and `falseVal` operands based on the condition's element value.
+    where the value of each element is chosen (aka blended) from the `trueValue`
+    and `falseValue` operands based on the condition's element value.
 
     Example:
 
@@ -959,8 +962,8 @@ def POP_LoadOp : POPOp<"load", [
     in the program where the memory location is dereferenceable.
 
     When using atomic ordering (`atomic` keyword), valid orderings are:
-    `unordered`, `monotonic`, `acquire`, and `sequentially_consistent`.
-    `release` and `acquire_release` orderings are invalid for load operations.
+    `unordered`, `monotonic`, `acquire`, and `seq_cst`.
+    `release` and `acq_rel` orderings are invalid for load operations.
     `volatile` or `invariant` loads cannot be atomic. An optional `syncscope`
     can be provided for atomic loads.
 
@@ -1050,8 +1053,8 @@ def POP_StoreOp : POPOp<"store", [PointerElementType<"ptr", "arg">,
     store volatile.
 
     When using atomic ordering (`atomic` keyword), valid orderings are:
-    `unordered`, `monotonic`, `release`, and `sequentially_consistent`.
-    `acquire` and `acquire_release` orderings are invalid for store operations.
+    `unordered`, `monotonic`, `release`, and `seq_cst`.
+    `acquire` and `acq_rel` orderings are invalid for store operations.
     `volatile` stores cannot be atomic. An optional `syncscope` can be
     provided for atomic stores.
 
@@ -1060,8 +1063,8 @@ def POP_StoreOp : POPOp<"store", [PointerElementType<"ptr", "arg">,
     ```mlir
     pop.store %0, %ptr0 : !kgen.pointer<scalar<f32>>
     pop.store %1, %ptr1 : !kgen.pointer<simd<4, type>>
-    pop.store %1, %ptr1 align 8 : !kgen.pointer<simd<4, type>>
-    pop.store volatile<1> %1, %ptr1 align 8: !kgen.pointer<simd<4, type>>
+    pop.store %1, %ptr1 align<8> : !kgen.pointer<simd<4, type>>
+    pop.store volatile<1> %1, %ptr1 align<8>: !kgen.pointer<simd<4, type>>
     pop.store atomic release %1, %ptr1 : !kgen.pointer<simd<4, type>>
     pop.store atomic syncscope("agent") release %1, %ptr1 : !kgen.pointer<simd<4, type>>
     ```
@@ -1131,12 +1134,13 @@ def POP_MemcpyOp : POPOp<"memcpy", [
   let description = [{
     Performs an in-memory copy operation between the source pointer and
     destination pointer. The length is given in number of bytes to copy. The
-    two pointers may have differing address space qualifiers.
+    two pointers may have differing address space qualifiers, but must have the
+    same element type.
 
     Example:
 
     ```mlir
-    pop.memcpy %dst, %src, 4 : !kgen.pointer<scalar<f32>> -> !kgen.pointer<scalar<f32>>
+    pop.memcpy %dst, %src, %len : !kgen.pointer<scalar<f32>> -> !kgen.pointer<scalar<f32>>
     ```
   }];
 
@@ -1369,7 +1373,7 @@ def POP_ArrayRepeatOp : POPOp<"array.repeat", [Pure,
     %1 = pop.array.repeat [%arg2, %arg3] : !pop.array<9, T>
 
     // Repeat the triplet to populate the array.
-    %2 = pop.array.create [%a, %b, %c] : !pop.array<M, T>
+    %2 = pop.array.repeat [%a, %b, %c] : !pop.array<M, T>
     ```
   }];
 
@@ -1473,7 +1477,7 @@ def POP_ArrayGEPOp : POPOp<"array.gep", [Pure,
     Example:
 
     ```mlir
-    %arr = pop.stack_allocation 1 : !pop.array<4, i32>
+    %arr = pop.stack_allocation 1 x !pop.array<4, i32>
     %two = kgen.param.constant: scalar<index> = <2>
     %v2 = pop.array.gep %arr[%two] : <array<4, i32>>
     ```
@@ -1506,7 +1510,7 @@ def POP_StackAllocationOp : POPOp<"stack_allocation", [BytecodeOpInterface]> {
     %0 = pop.stack_allocation count x !kgen.simd<4, f32>
     %1 = pop.stack_allocation count x !kgen.scalar<ui64>
     %2 = pop.stack_allocation count x !kgen.scalar<ui64> align 8
-    %3 = pop.stack_allocation count x !kgen.scalar<ui64> align 8 address_space 5
+    %3 = pop.stack_allocation count x !kgen.scalar<ui64> address_space 5 align 8
     ```
 
     The allocated memory is automatically released when control transfers back
@@ -1595,6 +1599,58 @@ def POP_StackAllocationOp : POPOp<"stack_allocation", [BytecodeOpInterface]> {
 }
 
 //===----------------------------------------------------------------------===//
+// VarAllocOp
+//===----------------------------------------------------------------------===//
+
+def POP_VarAllocOp : POPOp<"var_alloc", [BytecodeOpInterface]> {
+  let summary = "storage for a variable in a non-default address space";
+  let description = [{
+    The `pop.var_alloc` operation allocates storage for a single instance of a
+    type in a certain address space. Both of these are inferred from the op's
+    result type.
+
+    The semantics of the address space storage depend on the target, and thus
+    the target is responsible for lowering the op to the appropriate series of
+    instructions. Typically this is either `pop.stack_allocation` or
+    `pop.global_alloc`.
+
+    The comptime interpreter, which has no threads, models it with a stack
+    slot.
+
+    Example:
+
+    ```mlir
+    %0 = pop.var_alloc "tile" !kgen.simd<4, f32> address_space 3
+    %1 = pop.var_alloc "x" index address_space 5 align 16
+    ```
+  }];
+
+  let arguments = (ins
+    StrAttr:$name,
+    OptionalAttr<AttrOfType<Index>>:$alignment
+  );
+  let results = (outs Res<PointerType, "", [MemAlloc]>:$result);
+
+  let assemblyFormat = [{
+    $name custom<PointerOf>(type($result))
+    (`align` custom<IndexParamValue>($alignment)^)? attr-dict
+  }];
+
+  let extraClassDeclaration = [{
+    struct Payload { int32_t size, align; };
+    ErrorOrSuccess compile(Payload &payload, TargetInfoAttr target);
+    ErrorOrSuccess parametric_compile(Payload &payload,
+      TargetInfoAttr target,
+      ArrayRef<Attribute> operands,
+      ParametricInterpreterState& state);
+    ErrorTreeOrSuccess interpret(ArrayRef<Attribute> operands,
+      const Payload &payload, InterpreterState &state);
+    ErrorTreeOrSuccess parametric_interpret(ArrayRef<Attribute> operands,
+      const Payload &payload, ParametricInterpreterState &state);
+  }];
+}
+
+//===----------------------------------------------------------------------===//
 // StackAllocLifetimeStartOp
 //===----------------------------------------------------------------------===//
 
@@ -1604,12 +1660,13 @@ def POP_StackAllocLifetimeStartOp : POPOp<"stack_alloc.lifetime.start", [
   let summary = "Marks the start of stack allocated values lifetimes";
   let description = [{
     The `pop.stack_alloc.lifetime.start` operation marks the beginning of
-    the origin of a stack allocated value.
+    the origin of a stack allocated value. Each operand must be a distinct
+    result of a `pop.stack_allocation` with `marked` lifetimes.
 
     Example:
 
     ```mlir
-    %2 = pop.stack_allocation 1 x index
+    %2 = pop.stack_allocation 1 x index marked
     pop.stack_alloc.lifetime.start(%2) : !kgen.pointer<index>
     ```
   }];
@@ -1631,12 +1688,13 @@ def POP_StackAllocLifetimeEndOp : POPOp<"stack_alloc.lifetime.end", [
   let summary = "Marks the end of stack allocated values lifetimes";
   let description = [{
     The `pop.stack_alloc.lifetime.end` operation marks the end of the
-    origin of a stack allocated value.
+    origin of a stack allocated value. Each operand must be a distinct result
+    of a `pop.stack_allocation` with `marked` lifetimes.
 
     Example:
 
     ```mlir
-    %2 = pop.stack_allocation 1 x index
+    %2 = pop.stack_allocation 1 x index marked
     pop.stack_alloc.lifetime.end(%2) : !kgen.pointer<index>
     ```
   }];
@@ -1759,6 +1817,26 @@ def POP_ExternalCallOp : POPOp<"external_call", [
       <numFixedArgs = 1 : index>
     ```
 
+    The `expandPackOperandIdx` attribute specifies the index of an operand of
+    `!kgen.struct` type that is to be expanded to its elements. This is the
+    equivalent of passing a variadic pack as `*args` to a function.
+    LowerArgConventions replaces this operand with its elements, one level
+    deep. Without this attribute, each operand is passed as one argument.
+    The attribute takes the place of the argument conventions of a function
+    signature: the op passes each other operand as one argument, by value, so
+    no other operand needs a convention.
+
+    `numFixedArgs` and `argAttrs` count the arguments after this expansion,
+    with one argument for each element of the pack. Thus the fixed arguments
+    can end inside the pack. In this example, the first element of `%pack` is
+    the only fixed argument, and its other two elements are variadic arguments:
+
+    ```mlir
+    pop.external_call @printf(%pack)
+      : (!kgen.struct<(pointer<scalar<si8>>, scalar<f32>, scalar<ui32>)>) -> ()
+      <numFixedArgs = 1 : index, expandPackOperandIdx = 0>
+    ```
+
     The `funcAttrs` attribute specifies LLVM function attributes on the external
     callee, such as `noinline` or `noreturn`. LLVM argument and result
     attributes can be attached to the operation through `argAttrs` and
@@ -1769,6 +1847,7 @@ def POP_ExternalCallOp : POPOp<"external_call", [
   let arguments = (ins
     AttrOfType<KGEN_StringType>:$func, Variadic<AnyType>:$operands,
     OptionalAttr<AttrOfType<Index>>:$numFixedArgs,
+    OptionalAttr<IndexAttr>:$expandPackOperandIdx,
     OptionalAttr<ArrayAttr>:$funcAttrs, OptionalAttr<DictArrayAttr>:$argAttrs,
     OptionalAttr<DictionaryAttr>:$resAttrs, OptionalAttr<AnyAttr>:$memory);
   let results = (outs Optional<AnyType>:$result);
@@ -1802,7 +1881,7 @@ def POP_ExternPointerSymbolOp : POPOp<"extern_ptr_symbol"> {
   let summary = "Gets a pointer to an external symbol with particular alignment";
 
   let description = [{
-    The `pop.external_ptr_symbol` returns a pointer to an opaque external symbol
+    The `pop.extern_ptr_symbol` returns a pointer to an opaque external symbol
 
     This operation is useful to model runtime allocation for backends that models
     this allocation as externalized symbols e.g NVPTX.
@@ -1846,7 +1925,7 @@ def POP_GlobalAllocOp : POPOp<"global_alloc", [Pure,
     Example:
 
     ```mlir
-    %ptr = pop.global_alloc "name" 2 x !kgen.scalar<si32> align 32 address_space 3
+    %ptr = pop.global_alloc "name" 2 x !kgen.scalar<si32> address_space 3 align 32
     %init = pop.global_alloc "val" 1 x !kgen.scalar<si32> = <42>
     ```
   }];
@@ -1932,8 +2011,8 @@ def POP_PointerToIndexOp : POPOp<"pointer_to_index", [Pure,
     DeclareOpInterfaceMethods<CastOpInterface>]> {
   let summary = "gets the address of the pointer as an index type.";
   let description = [{
-    The `pop.pointer_to_index` instruction takes a pointer or a simd value of
-    address dtype to cast and gets its address as a simd of index dtype.
+    The `pop.pointer_to_index` instruction takes a pointer to cast and gets its
+    address as a scalar of index dtype.
 
     Example:
 
@@ -1961,7 +2040,7 @@ def POP_CastToBuiltinOp : POPOp<"cast_to_builtin", [Pure]> {
     type. If the types have the same underlying implementation, then this
     operation is a no-op adaptor between two type systems. It can, for example,
     cast a `!kgen.scalar` to an MLIR builtin integer or float type, or a
-    `pop.simd` to a `vector.
+    `!kgen.simd` to a `vector`.
 
     Example:
 
@@ -2020,8 +2099,8 @@ def POP_CastFromBuiltinOp : POPOp<"cast_from_builtin", [Pure,
         -> !kgen.scalar<si32> {
       %N = kgen.param.constant: si32 = <N>
       %rhs = pop.cast_from_builtin %N : si32 to !kgen.scalar<si32>
-      %result = pop.add %arg0, %rhs : !kgen.scalar<f32>
-      hlcf.return %result : !kgen.scalar<f32>
+      %result = pop.add %arg0, %rhs : !kgen.scalar<si32>
+      hlcf.return %result : !kgen.scalar<si32>
     }
     ```
   }];
@@ -2054,14 +2133,24 @@ def POP_CallLLVMIntrinsicOp : POPOp<"call_llvm_intrinsic",[
 
     ```mlir
       %0 = pop.call_llvm_intrinsic "llvm.round", (%arg0) :
-        !kgen.scalar<f32> -> !kgen.scalar<f32>
+        (!kgen.scalar<f32>) -> !kgen.scalar<f32>
     ```
+
+    The `expandPackOperandIdx` attribute specifies the index of an operand of
+    `!kgen.struct` type that is to be expanded to its elements. This is the
+    equivalent of passing a variadic pack as `*args` to a function.
+    LowerArgConventions replaces this operand with its elements, one level
+    deep. Without this attribute, each operand is passed as one argument.
+    The attribute takes the place of the argument conventions of a function
+    signature: the op passes each other operand as one argument, by value, so
+    no other operand needs a convention.
   }];
   let arguments = (ins
     AttrOfType<KGEN_StringType>:$intrin, Variadic<AnyType>:$args,
     DefaultValuedAttr<POP_FastmathFlagsAttr,
                       "FastmathFlags::none">:$fastmathFlags,
-    AttrOfType<I1>:$hasSideEffects);
+    AttrOfType<I1>:$hasSideEffects,
+    OptionalAttr<IndexAttr>:$expandPackOperandIdx);
 
   let results = (outs Optional<AnyType>:$results);
   let assemblyFormat = [{
@@ -2069,6 +2158,8 @@ def POP_CallLLVMIntrinsicOp : POPOp<"call_llvm_intrinsic",[
     custom<ParamValue>($intrin, "StringType::get($_ctxt)") `,` `(` $args `)`
     `:` functional-type($args, $results) prop-dict attr-dict
   }];
+
+  let hasVerifier = 1;
 }
 
 //===----------------------------------------------------------------------===//
@@ -2083,6 +2174,16 @@ def POP_InlineAsmOp : POPOp<"inline_asm"> {
     written, or referenced.
     Attempting to define or reference any symbol or any global behavior is
     considered undefined behavior at this time.
+
+    The `expandPackOperandIdx` attribute specifies the index of an operand of
+    `!kgen.struct` type that is to be expanded to its elements. This is the
+    equivalent of passing a variadic pack as `*args` to a function.
+    LowerArgConventions replaces this operand with its elements, one level
+    deep. Without this attribute, each operand is passed as one argument.
+    The attribute takes the place of the argument conventions of a function
+    signature: the op passes each other operand as one argument, by value, so
+    no other operand needs a convention. `operandAttrs` applies to the
+    operands after this expansion.
   }];
   let arguments = (ins
     Variadic<AnyType>:$operands,
@@ -2090,7 +2191,8 @@ def POP_InlineAsmOp : POPOp<"inline_asm"> {
     AttrOfType<KGEN_StringType>:$constraints,
     AttrOfType<I1>:$hasSideEffects,
     AttrOfType<I1>:$isStackAligned,
-    OptionalAttr<ArrayAttr>:$operandAttrs
+    OptionalAttr<ArrayAttr>:$operandAttrs,
+    OptionalAttr<IndexAttr>:$expandPackOperandIdx
   );
 
   let results = (outs Variadic<AnyType>:$res);
@@ -2102,8 +2204,10 @@ def POP_InlineAsmOp : POPOp<"inline_asm"> {
     attr-dict
     custom<ParamValue>($assembly, "StringType::get($_ctxt)") `,`
     custom<ParamValue>($constraints, "StringType::get($_ctxt)") `,`
-    `(` operands `)` `:` functional-type(operands, results)
+    `(` operands `)` `:` functional-type(operands, results) prop-dict
    }];
+
+  let hasVerifier = 1;
 }
 
 //===----------------------------------------------------------------------===//
@@ -2142,10 +2246,10 @@ def POP_AtomicCmpXchgOp : POPOp<"atomic.cmpxchg", [
       - a value to compare to the value currently be at that address
       - a new value to place at that address if the compared values are equal.
 
-    The type of `cmp` must be an integer or pointer type whose bit width is a
+    The type of `cmp` must be an integer or index type whose bit width is a
     power of two greater than or equal to eight and less than or equal to a
     target-specific size limit. `cmp` and `val` must have the same type, and
-    the type of `pointer` must be a pointer to that type.
+    the type of `ptr` must be a pointer to that type.
 
     The success and failure ordering arguments specify how this cmpxchg
     synchronizes with other atomic operations. Both ordering parameters must be
@@ -2164,7 +2268,7 @@ def POP_AtomicCmpXchgOp : POPOp<"atomic.cmpxchg", [
     %b0 = pop.atomic.cmpxchg %ptr, %cmp, %val monotonic monotonic :
         !kgen.pointer<scalar<index>>
 
-    %b1 = pop.atomic.cmpxchg %ptr, %cmp, %val scyncscope("singlethread")
+    %b1 = pop.atomic.cmpxchg %ptr, %cmp, %val syncscope("singlethread")
         monotonic monotonic : !kgen.pointer<scalar<index>>
 
     %b2 = pop.atomic.cmpxchg weak %ptr, %cmp, %val acq_rel monotonic :
@@ -2225,7 +2329,7 @@ def POP_AtomicRMWOp : POPOp<"atomic.rmw", [
 
     ```mlir
     %0 = pop.atomic.rmw add(%ptr, %val) monotonic : !kgen.pointer<scalar<index>>
-    %0 = pop.atomic.rmw add(%ptr, %val) syncscope(singlethread") monotonic :
+    %0 = pop.atomic.rmw add(%ptr, %val) syncscope("singlethread") monotonic :
                                         !kgen.pointer<scalar<index>>
     ```
   }];
@@ -2276,52 +2380,6 @@ def POP_FenceOp : POPOp<"fence"> {
 }
 
 //===----------------------------------------------------------------------===//
-// StringAddressOp
-//===----------------------------------------------------------------------===//
-
-def POP_StringAddressOp : POPOp<"string.address", [Pure,
-    DeclareOpInterfaceMethods<InterpreterOpInterface>]> {
-  let summary = "Get the address of a string.";
-  let description = [{
-    The `pop.string.address` operation gets the pointer of the first byte of a
-    string.
-
-    Example:
-
-    ```mlir
-    %0 = kgen.param.constant: string = <"hello">
-    %1 = pop.string.address %0
-    ```
-  }];
-  let arguments = (ins KGEN_StringType:$str);
-  let results = (outs PointerOf<SI8Scalar>:$result);
-  let assemblyFormat = "$str attr-dict";
-}
-
-//===----------------------------------------------------------------------===//
-// StringSizeOp
-//===----------------------------------------------------------------------===//
-
-def POP_StringSizeOp : POPOp<"string.size", [Pure]> {
-  let summary = "Get the size of a string.";
-  let description = [{
-    The `pop.string.size` operation gets the size of string.
-
-    Example:
-
-    ```mlir
-    %0 = kgen.param.constant: string = <"hello">
-    %1 = pop.string.size %0  // size = 5
-    ```
-  }];
-
-  let arguments = (ins KGEN_StringType:$str);
-  let results = (outs IndexScalar:$result);
-  let assemblyFormat = "$str attr-dict";
-  let hasFolder = 1;
-}
-
-//===----------------------------------------------------------------------===//
 // DTypeToUI8
 //===----------------------------------------------------------------------===//
 
@@ -2353,14 +2411,14 @@ def POP_DTypeToUI8 : POPOp<"dtype.to_ui8", [Pure]> {
 def POP_DTypeFromUI8 : POPOp<"dtype.from_ui8", [Pure]> {
   let summary = "Converts a ui8 value to a !kgen.dtype.";
   let description = [{
-    The `pop.dtype.to_ui8` operation gets the `!kgen.dtype` type from the `ui8`
-    value.
+    The `pop.dtype.from_ui8` operation gets the `!kgen.dtype` type from the
+    `ui8` value.
 
     Example:
 
     ```mlir
     %0 = kgen.param.constant: ui8 = <1>
-    %1 = pop.dtype.from_ui8 1  // result = bool
+    %1 = pop.dtype.from_ui8 %0  // result = bool
     ```
   }];
 
@@ -2475,7 +2533,7 @@ def POP_UnionBitcastOp : POPOp<"union.bitcast", [Pure,
     Example:
 
     ```mlir
-    %0 = pop.union.bitcast %arg0 : <union<i32, i64>> to <i64>
+    %0 = pop.union.bitcast %arg0 : <union<i32, i64>> as <i64>
     ```
   }];
 
@@ -2551,7 +2609,7 @@ class POP_SIMDIntReduceOp<string name> : POPOp<"simd.reduce_" # !tolower(name),
     "\n",
     "```mlir\n",
     "%arg = ... : !kgen.simd<4, i32>\n",
-    "%x = pop.simd.reduce_" # !tolower(name) # " %arg : !kgen.scalar<i32>\n",
+    "%x = pop.simd.reduce_" # !tolower(name) # " %arg : !kgen.simd<4, i32>\n",
     "```"
   );
 

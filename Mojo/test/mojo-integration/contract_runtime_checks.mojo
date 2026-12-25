@@ -21,14 +21,14 @@
 # RUN: %mojo-no-debug-no-assert -D CASE=1 %s | FileCheck %s --check-prefix=OFF
 # RUN: %mojo-no-debug-no-assert -D CASE=2 %s | FileCheck %s --check-prefix=OFF
 
-# RUN: not %mojo -D CASE=1 %s 2>&1 | FileCheck %s --check-prefix=PRE
-# RUN: not %mojo -D CASE=2 %s 2>&1 | FileCheck %s --check-prefix=POST
-# RUN: not %mojo -D CASE=3 %s 2>&1 | FileCheck %s --check-prefix=MESSAGE
-# RUN: not %mojo -D CASE=4 %s 2>&1 | FileCheck %s --check-prefix=MEMORY
+# RUN: not --crash %mojo -D CASE=1 %s 2>&1 | FileCheck %s --check-prefix=PRE
+# RUN: not --crash %mojo -D CASE=2 %s 2>&1 | FileCheck %s --check-prefix=POST
+# RUN: not --crash %mojo -D CASE=3 %s 2>&1 | FileCheck %s --check-prefix=MESSAGE
+# RUN: not --crash %mojo -D CASE=4 %s 2>&1 | FileCheck %s --check-prefix=MEMORY
 # RUN: %mojo -D CASE=5 %s 2>&1 | FileCheck %s --check-prefix=PASS
-# RUN: not %mojo -D CASE=6 %s 2>&1 | FileCheck %s --check-prefix=INVARIANT
-# RUN: not %mojo -D CASE=7 %s 2>&1 | FileCheck %s --check-prefix=OTHER
-# RUN: not %mojo -D CASE=8 %s 2>&1 | FileCheck %s --check-prefix=FREE
+# RUN: not --crash %mojo -D CASE=6 %s 2>&1 | FileCheck %s --check-prefix=INVARIANT
+# RUN: not --crash %mojo -D CASE=7 %s 2>&1 | FileCheck %s --check-prefix=OTHER
+# RUN: not --crash %mojo -D CASE=8 %s 2>&1 | FileCheck %s --check-prefix=FREE
 
 from std.sys.defines import get_defined_int
 
@@ -58,8 +58,7 @@ def grow(mut xs: List[Int]) ensures len(xs) == old(len(xs)) + 2:
     xs.append(1)  # one short, but `old` clauses are not checked at run time
 
 
-struct Gauge(Movable)
-    invariant self.level >= 0:
+struct Gauge(Movable) invariant self.level >= 0:
     var level: Int
 
     def __init__(out self, level: Int) requires level >= 0:

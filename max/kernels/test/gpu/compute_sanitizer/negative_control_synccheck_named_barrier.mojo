@@ -63,7 +63,6 @@
 # Tagged `manual` so it is excluded from `//...` and
 # `//max/kernels/test/gpu/...` wildcard expansion.
 
-from std.memory import unsafe_stack_allocation
 from std.testing import assert_equal
 
 from max.gpu import thread_idx
@@ -93,15 +92,15 @@ def two_warpgroup_handoff[
     var wg = tid // WARPGROUP_SIZE
     var slot = tid % WARPGROUP_SIZE
 
-    var published = unsafe_stack_allocation[
-        WARPGROUP_SIZE, Int32, address_space=.SHARED
-    ]()
+    @__address_space(.shared)
+    var published_storage = Array[Int32, WARPGROUP_SIZE](uninitialized=True)
+    var published = published_storage.unsafe_ptr()
 
     if wg == 1:
-        published[unsafe_offset=slot] = Int32(slot + 1)
+        published.unsafe_offset(slot)[] = Int32(slot + 1)
         # Program point A.
         named_barrier[Int32(PAIR_THREADS)](PAIR_BAR)
-        dst[unsafe_offset=tid] = Int32(slot + 1)
+        dst.unsafe_offset(tid)[] = Int32(slot + 1)
         return
 
     # WG0 does work of its own before the rendezvous, so the two arrivals are
@@ -114,7 +113,7 @@ def two_warpgroup_handoff[
     named_barrier[Int32(PAIR_THREADS)](PAIR_BAR)
 
     # Only reachable after WG1's publish, which is the point of the barrier.
-    dst[unsafe_offset=tid] = published[unsafe_offset=slot] + acc
+    dst.unsafe_offset(tid)[] = published.unsafe_offset(slot)[] + acc
 
 
 def check_two_warpgroup_handoff() raises:
@@ -176,18 +175,20 @@ def partial_cta_handoff[
     var tid = Int(thread_idx.x)
     var wid = tid // WARP_SIZE
 
-    var staged = unsafe_stack_allocation[
-        CONS_THREADS, Int32, address_space=.SHARED
-    ]()
-    var ready = unsafe_stack_allocation[1, Int32, address_space=.SHARED]()
+    @__address_space(.shared)
+    var staged_storage = Array[Int32, CONS_THREADS](uninitialized=True)
+    var staged = staged_storage.unsafe_ptr()
+    @__address_space(.shared)
+    var ready_storage = Array[Int32, 1](uninitialized=True)
+    var ready = ready_storage.unsafe_ptr()
 
     if wid < CONS_WARPS:
-        staged[unsafe_offset=tid] = Int32(tid + 1)
+        staged.unsafe_offset(tid)[] = Int32(tid + 1)
         # Program point A: the consumers' side of the rendezvous.
         named_barrier[Int32(CONS_THREADS + WARP_SIZE)](PARTIAL_BAR)
         # Reading what the producer published makes the handoff bidirectional,
         # so neither side's pre-barrier store can be treated as dead.
-        dst[unsafe_offset=tid] = Int32(tid + 1) + ready[unsafe_offset=0]
+        dst.unsafe_offset(tid)[] = Int32(tid + 1) + ready.unsafe_offset(0)[]
         return
 
     if wid == MMA_WARP:
@@ -199,7 +200,7 @@ def partial_cta_handoff[
         # real kernel this mirrors allocates TMEM here, which is what keeps
         # its two arrivals distinct.
         if tid == MMA_WARP * WARP_SIZE:
-            ready[unsafe_offset=0] = Int32(CONS_THREADS)
+            ready.unsafe_offset(0)[] = Int32(CONS_THREADS)
 
         # Program point B: the producer's side, reached from a different arm.
         named_barrier[Int32(CONS_THREADS + WARP_SIZE)](PARTIAL_BAR)
@@ -208,12 +209,12 @@ def partial_cta_handoff[
         var lane = tid - MMA_WARP * WARP_SIZE
         var total = Int32(0)
         for i in range(lane, CONS_THREADS, WARP_SIZE):
-            total += staged[unsafe_offset=i]
-        dst[unsafe_offset=tid] = total
+            total += staged.unsafe_offset(i)[]
+        dst.unsafe_offset(tid)[] = total
         return
 
     # The TMA warp shares the CTA but not the barrier.
-    dst[unsafe_offset=tid] = Int32(-1)
+    dst.unsafe_offset(tid)[] = Int32(-1)
 
 
 def check_partial_cta_handoff() raises:

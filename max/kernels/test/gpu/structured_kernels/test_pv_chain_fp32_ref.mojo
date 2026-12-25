@@ -186,17 +186,19 @@ def kernel_pv_chain[
     comptime smem_layout_v = row_major[_V_SLOT_ROWS, _V_SUB_COLS]()
 
     # ---- V SMEM allocation + cooperative fill from gmem image -------------
-    var v_smem = tt_stack_allocation[T, address_space=.SHARED](smem_layout_v)
+    var v_smem = tt_stack_allocation[T, address_space=.shared](smem_layout_v)
     var tid = thread_idx.x
     comptime _smem_total = _V_SLOT_ROWS * _V_SUB_COLS
     var i = tid
     while i < _smem_total:
-        v_smem._storage[i] = src_v_subtile_ptr[i]
+        v_smem._storage.unsafe_offset(i)[] = src_v_subtile_ptr.unsafe_offset(
+            i
+        )[]
         i += 64
     barrier()
 
     # ---- V register tile + load_V (the unit under test) -------------------
-    var v_reg = tt_stack_allocation[T, address_space=.LOCAL](_Op.V_LAYOUT)
+    var v_reg = tt_stack_allocation[T, address_space=.local](_Op.V_LAYOUT)
     _Op.load_V(v_reg, v_smem)
 
     # ---- P register tile + per-lane fill from gmem ------------------------
@@ -208,7 +210,7 @@ def kernel_pv_chain[
     #     ]
     # where MMA_K // 2 == FRAG_ELTS (FP8: 32, BF16: 8 — the half-warp
     # stride). Validated by `test_mfma_fragment_lane_mapping`.
-    var p_reg = tt_stack_allocation[T, address_space=.LOCAL](
+    var p_reg = tt_stack_allocation[T, address_space=.local](
         _Op.ATT_BF16_FULL_LAYOUT
     )
     var lid = Int(lane_id())
@@ -225,11 +227,11 @@ def kernel_pv_chain[
                 var key = i_k * _MMA_K + key_half + f
                 var q = j_n * _MMA_N + q_lane
                 var src_idx = key * cfg.q_block_size + q
-                frag[f] = src_p_ptr[src_idx]
+                frag[f] = src_p_ptr.unsafe_offset(src_idx)[]
             p_v[i_k, j_n, 0] = rebind[p_v.ElementType](frag)
 
     # ---- Accumulator + mma_PV ---------------------------------------------
-    var o_reg = tt_stack_allocation[.float32, address_space=.LOCAL](
+    var o_reg = tt_stack_allocation[.float32, address_space=.local](
         _Op.O_LAYOUT
     )
     comptime _OH = _Op.O_LAYOUT.static_shape[0]
@@ -248,7 +250,7 @@ def kernel_pv_chain[
             var frag = o_v[n, m, 0]
             comptime for k_local in range(16):
                 var idx = lid * _per_lane + (n * _OW + m) * 16 + k_local
-                dump_ptr[idx] = frag[k_local]
+                dump_ptr.unsafe_offset(idx)[] = frag[k_local]
 
 
 # --------------------------------------------------------------------------- #

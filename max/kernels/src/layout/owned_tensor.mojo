@@ -24,6 +24,7 @@ and `OwnedGPUTensor` names an `OwnedTensor` that uses it.
 from layout import TensorLayout, TileTensor, row_major
 from layout.tensor_engine import DefaultEngine, TensorEngine
 from layout.tile_tensor import _IndexOrSlice, _IndexOrSliceLike
+from std.builtin.rebind import downcast
 from std.memory import stack_allocation
 from std.sys import align_of
 
@@ -93,9 +94,10 @@ struct OwnedTensor[
     *,
     Engine: OwnedTensorEngine,
 ](
+    Defaultable where conforms_to(LayoutType, Defaultable),
     Movable where conforms_to(
         Engine.StorageType[dtype, address_space, LayoutType], Movable
-    )
+    ),
 ):
     """Owns the storage for a tensor whose layout is known at compile time.
 
@@ -117,7 +119,7 @@ struct OwnedTensor[
     from layout.owned_tensor import OwnedGPUTensor
 
     def kernel():
-        var owned = OwnedGPUTensor[.float32, .SHARED](row_major[4, 8]())
+        var owned = OwnedGPUTensor[.float32, .shared](row_major[4, 8]())
         var tile = TileTensor(owned)
         tile[1, 2] = 7.0
     ```
@@ -131,6 +133,21 @@ struct OwnedTensor[
     var _storage: Self.Storage
     var layout: Self.LayoutType
     """The layout that maps coordinates to offsets in the storage."""
+
+    @inline(.always)
+    def __init__(out self) where conforms_to(Self.LayoutType, Defaultable):
+        """Allocates storage for a tensor whose layout comes from its type.
+
+        The elements are not initialized.
+
+        Constraints:
+            Every dimension of `LayoutType` must be known at compile time.
+        """
+        comptime assert Self.LayoutType.all_dims_known
+        self._storage = {}
+        self.layout = rebind[Self.LayoutType](
+            downcast[Self.LayoutType, Defaultable]()
+        )
 
     @inline(.always)
     def __init__(out self, layout: Self.LayoutType):
@@ -161,7 +178,7 @@ struct OwnedTensor[
         ref self,
         a0: _IndexOrSlice[...],
     ) -> Self._View[origin_of(self)]._SubscriptViewType[
-        TypeList.of[Trait=_IndexOrSliceLike, type_of(a0)]()
+        TypeList.Of[Trait=_IndexOrSliceLike, type_of(a0)]()
     ]:
         """Fixes or narrows each dimension, returning a `TileTensor` view.
 
@@ -184,7 +201,7 @@ struct OwnedTensor[
         from layout.owned_tensor import OwnedGPUTensor
 
         def kernel():
-            var owned = OwnedGPUTensor[.float32, .SHARED](row_major[4, 8]())
+            var owned = OwnedGPUTensor[.float32, .shared](row_major[4, 8]())
             var row = owned[1:2, :]
             row[0, 3] = 7.0
         ```
@@ -197,7 +214,7 @@ struct OwnedTensor[
         a0: _IndexOrSlice[...],
         a1: _IndexOrSlice[...],
     ) -> Self._View[origin_of(self)]._SubscriptViewType[
-        TypeList.of[Trait=_IndexOrSliceLike, type_of(a0), type_of(a1)]()
+        TypeList.Of[Trait=_IndexOrSliceLike, type_of(a0), type_of(a1)]()
     ]:
         """Fixes or narrows each of 2 dimensions, returning a `TileTensor`
         view.
@@ -220,7 +237,7 @@ struct OwnedTensor[
         a1: _IndexOrSlice[...],
         a2: _IndexOrSlice[...],
     ) -> Self._View[origin_of(self)]._SubscriptViewType[
-        TypeList.of[
+        TypeList.Of[
             Trait=_IndexOrSliceLike, type_of(a0), type_of(a1), type_of(a2)
         ]()
     ]:
@@ -247,7 +264,7 @@ struct OwnedTensor[
         a2: _IndexOrSlice[...],
         a3: _IndexOrSlice[...],
     ) -> Self._View[origin_of(self)]._SubscriptViewType[
-        TypeList.of[
+        TypeList.Of[
             Trait=_IndexOrSliceLike,
             type_of(a0),
             type_of(a1),
@@ -280,7 +297,7 @@ struct OwnedTensor[
         a3: _IndexOrSlice[...],
         a4: _IndexOrSlice[...],
     ) -> Self._View[origin_of(self)]._SubscriptViewType[
-        TypeList.of[
+        TypeList.Of[
             Trait=_IndexOrSliceLike,
             type_of(a0),
             type_of(a1),
@@ -316,7 +333,7 @@ struct OwnedTensor[
         a4: _IndexOrSlice[...],
         a5: _IndexOrSlice[...],
     ) -> Self._View[origin_of(self)]._SubscriptViewType[
-        TypeList.of[
+        TypeList.Of[
             Trait=_IndexOrSliceLike,
             type_of(a0),
             type_of(a1),
@@ -367,7 +384,9 @@ struct OwnedGPUStorage[
     """
 
     var _ptr: Pointer[
-        Scalar[Self.dtype], MutUntrackedOrigin, address_space=Self.address_space
+        Scalar[Self.dtype],
+        MutUnsafeUntrackedOrigin,
+        address_space=Self.address_space,
     ]
 
     # Inlined so the allocation lands in the caller's frame rather than this
@@ -480,7 +499,7 @@ comptime OwnedGPUTensor[
 Parameters:
     dtype: The element data type of the tensor.
     address_space: The address space the storage resides in, such as
-        `AddressSpace.SHARED` or `AddressSpace.LOCAL`.
+        `AddressSpace.shared` or `AddressSpace.local`.
     LayoutType: The layout of the tensor.
     alignment: The alignment of the storage, in bytes, such as the width of
         the vector accesses that read it.

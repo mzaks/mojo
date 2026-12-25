@@ -111,7 +111,8 @@ struct MLAConfig[
     comptime rope_mma_dtype_size: Int = size_of[Self.rope_mma_dtype]()
     comptime rope_gmem_dtype_size: Int = size_of[Self.rope_gmem_dtype]()
     comptime sm100_smem_carveout = (
-        B200.shared_memory_per_multiprocessor - SM100_RESERVED_SMEM_BYTES
+        B200.gpu_info().shared_memory_per_multiprocessor
+        - SM100_RESERVED_SMEM_BYTES
     )
     comptime sm100_tmem_cols = 512
     comptime mbar_size = size_of[DType.int64]()
@@ -426,18 +427,18 @@ def select_mla_prefill_config[
 @inline(.always)
 def split_smem[
     first_size: Int, second_size: Int, first_dtype: DType, second_dtype: DType
-](tensor: TileTensor[address_space=.SHARED, ...]) -> Tuple[
+](tensor: TileTensor[address_space=.shared, ...]) -> Tuple[
     TileTensor[
         first_dtype,
         type_of(tt_row_major[first_size]()),
         MutAnyOrigin,
-        address_space=.SHARED,
+        address_space=.shared,
     ],
     TileTensor[
         second_dtype,
         type_of(tt_row_major[second_size]()),
         MutAnyOrigin,
-        address_space=.SHARED,
+        address_space=.shared,
     ],
 ]:
     """Split a shared memory tensor into two TileTensors at the boundary
@@ -447,9 +448,9 @@ def split_smem[
     InternalLayout equivalents of swizzled layouts.
     """
     comptime SmemPtr[dt: DType] = MutPointer[
-        Scalar[dt], MutAnyOrigin, address_space=.SHARED
+        Scalar[dt], MutAnyOrigin, address_space=.shared
     ]
-    var ptr = rebind[SmemPtr[first_dtype]](tensor.ptr)
+    var ptr = rebind[SmemPtr[first_dtype]](tensor.unsafe_ptr())
     comptime first_layout = tt_row_major[first_size]()
     comptime second_layout = tt_row_major[second_size]()
     return {
@@ -457,13 +458,13 @@ def split_smem[
             first_dtype,
             type_of(first_layout),
             MutAnyOrigin,
-            address_space=.SHARED,
+            address_space=.shared,
         ](ptr, first_layout),
         TileTensor[
             second_dtype,
             type_of(second_layout),
             MutAnyOrigin,
-            address_space=.SHARED,
+            address_space=.shared,
         ](
             rebind[SmemPtr[second_dtype]](ptr.unsafe_offset(first_size)),
             second_layout,
@@ -594,8 +595,12 @@ struct TMAtoCvtPipeline[
     @inline(.always)
     def init(self):
         comptime for i in range(Self.num_kv_stages):
-            self.consumer_mbars[i].init(Int32(Self.num_consumer))
-            self.producer_mbars[i].init(Int32(Self.num_producer))
+            self.consumer_mbars.unsafe_offset(i)[].init(
+                Int32(Self.num_consumer)
+            )
+            self.producer_mbars.unsafe_offset(i)[].init(
+                Int32(Self.num_producer)
+            )
 
     @inline(.always)
     def producer_mbar(self) -> MBarType:
@@ -651,8 +656,12 @@ struct CvtToMMAPipeline[
     @inline(.always)
     def init(self):
         comptime for i in range(Self.num_stages):
-            self.producer_mbars[i].init(Int32(Self.num_producer))
-            self.consumer_mbars[i].init(Int32(Self.num_consumer))
+            self.producer_mbars.unsafe_offset(i)[].init(
+                Int32(Self.num_producer)
+            )
+            self.consumer_mbars.unsafe_offset(i)[].init(
+                Int32(Self.num_consumer)
+            )
 
     @inline(.always)
     def producer_mbar(self) -> MBarType:
@@ -696,9 +705,9 @@ def cvt_block_fp8_to_bf16_with_scale[
     swizzle_fp8: Swizzle,
     swizzle_bf16: Swizzle,
 ](
-    input: TileTensor[input_type, _, address_space=.SHARED, ...],
+    input: TileTensor[input_type, _, address_space=.shared, ...],
     mut output: TileTensor[
-        mut=True, output_dtype, _, address_space=.SHARED, ...
+        mut=True, output_dtype, _, address_space=.shared, ...
     ],
     k_rope_lut: KRopeType,
     seq_info: SeqInfo,

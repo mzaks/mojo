@@ -92,24 +92,8 @@ TriBool canDischargeConstraintsInScope(
     ArrayRef<ConstraintAttr> origConstraints,
     llvm::function_ref<MojoInflightDiag &(std::optional<SMLoc> loc)> getDiag,
     SmallVectorImpl<ConstraintAttr> *unprovableConstraints,
-    ParameterEvaluator *evaluator,
-    ArrayRef<ConstraintAttr> additionalAssumptions = {},
+    ParameterEvaluator *evaluator, TypedAttr additionalAssumptions,
     llvm::BitVector *provenConstraints = nullptr);
-
-/// Rewrite cond(a, b, a) patterns to and(a, b) for constraint propositions.
-/// This breaks the "short-circuit" pattern of `and`/`or` operators, so is only
-/// legal during constraint checking.
-TypedAttr deShortCircuitCond(TypedAttr value);
-
-/// Build a branch assumption from a comptime boolean condition `cond`,
-/// canonicalizing short-circuit `and`/`or` into `&`/`|` (via
-/// `deShortCircuitCond`) and optionally inverting it for the `else`/negated
-/// branch. Shared by the `comptime if` statement path and the comptime ternary
-/// `exp1 if cond else exp2` path so that a `conforms_to(T, Trait)` guard
-/// refines `T` inside the corresponding branch. `loc` is attached to the
-/// constraint.
-ConstraintAttr buildBranchAssumption(TypedAttr cond, bool invertCondition,
-                                     Location loc);
 
 //===----------------------------------------------------------------------===//
 // Type Refinement for Where Clauses
@@ -120,7 +104,7 @@ ConstraintAttr buildBranchAssumption(TypedAttr cond, bool invertCondition,
 bool attrConformsToTraitUnderAssumptions(TypedAttr actualAttr,
                                          TraitType expectedTrait,
                                          SharedState &shared,
-                                         ArrayRef<ConstraintAttr> assumptions);
+                                         TypedAttr assumptions);
 
 } // namespace LIT
 } // namespace M::KGEN

@@ -68,7 +68,7 @@ struct Semaphore[origin: MutOrigin, //](TrivialRegisterPassable):
 
     @inline(.always)
     def __init__(out self, lock: Pointer[Int32, Self.origin], thread_id: Int):
-        """Initialize a new Semaphore instance.
+        """Initializes a new Semaphore instance.
 
         Args:
             lock: Pointer to shared lock variable in global memory.
@@ -82,19 +82,17 @@ struct Semaphore[origin: MutOrigin, //](TrivialRegisterPassable):
 
     @inline(.always)
     def fetch(mut self):
-        """Fetch the current state of the semaphore from global memory.
+        """Fetches the current state of the semaphore from global memory.
 
         Only the designated wait thread (thread 0) performs the actual load,
         using an acquire memory ordering to ensure proper synchronization.
         """
         if self._wait_thread:
-            self._state = _device_atomic.load[ordering=Ordering.ACQUIRE](
-                self._lock
-            )
+            self._state = _device_atomic.load[ordering=.acquire](self._lock)
 
     @inline(.always)
     def state(self) -> Int32:
-        """Get the current state of the semaphore.
+        """Gets the current state of the semaphore.
 
         Returns:
             The current state value of the semaphore.
@@ -103,7 +101,7 @@ struct Semaphore[origin: MutOrigin, //](TrivialRegisterPassable):
 
     @inline(.always)
     def wait(mut self, status: Int = 0):
-        """Wait until the semaphore reaches the specified state.
+        """Waits until the semaphore reaches the specified state.
 
         Uses a barrier-based spin loop where all threads participate in checking
         the state. Only proceeds when the state matches the expected status.
@@ -117,7 +115,7 @@ struct Semaphore[origin: MutOrigin, //](TrivialRegisterPassable):
 
     @inline(.always)
     def release(mut self, status: Int32 = 0):
-        """Release the semaphore by setting it to the specified state.
+        """Releases the semaphore by setting it to the specified state.
 
         Ensures all threads have reached this point via a barrier before
         the designated thread updates the semaphore state.
@@ -127,7 +125,7 @@ struct Semaphore[origin: MutOrigin, //](TrivialRegisterPassable):
         """
         barrier()
         if self._wait_thread:
-            _device_atomic.store[ordering=Ordering.RELEASE](self._lock, status)
+            _device_atomic.store[ordering=.release](self._lock, status)
 
 
 struct NamedBarrierSemaphore[
@@ -162,7 +160,7 @@ struct NamedBarrierSemaphore[
 
     @inline(.always)
     def __init__(out self, lock: Pointer[Int32, Self.origin], thread_id: Int):
-        """Initialize a new Semaphore instance.
+        """Initializes a new Semaphore instance.
 
         Args:
             lock: Pointer to shared lock variable in global memory.
@@ -179,7 +177,7 @@ struct NamedBarrierSemaphore[
 
     @inline(.always)
     def state(self) -> Int32:
-        """Get the current state of the semaphore.
+        """Gets the current state of the semaphore.
 
         Returns:
             The current state value of the semaphore.
@@ -196,9 +194,7 @@ struct NamedBarrierSemaphore[
         """
         if self._wait_thread:
             while self._state != status:
-                self._state = _device_atomic.load[ordering=Ordering.ACQUIRE](
-                    self._lock
-                )
+                self._state = _device_atomic.load[ordering=.acquire](self._lock)
 
         named_barrier[Self.thread_count,](Self.id_offset + id)
 
@@ -212,9 +208,7 @@ struct NamedBarrierSemaphore[
         """
         if self._wait_thread:
             while self._state < count:
-                self._state = _device_atomic.load[ordering=Ordering.ACQUIRE](
-                    self._lock
-                )
+                self._state = _device_atomic.load[ordering=.acquire](self._lock)
 
         named_barrier[Self.thread_count,](Self.id_offset + id)
 
@@ -229,4 +223,4 @@ struct NamedBarrierSemaphore[
         named_barrier[Self.thread_count,](Self.id_offset + id)
 
         if self._wait_thread:
-            _device_atomic.store[ordering=Ordering.RELEASE](self._lock, status)
+            _device_atomic.store[ordering=.release](self._lock, status)

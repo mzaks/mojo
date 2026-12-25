@@ -83,6 +83,7 @@ from layout import (
 from layout.layout import RowMajorLayout, row_major
 
 from std.builtin.device_passable import DevicePassable, DeviceTypeEncoder
+from std.memory import MutOpaquePointer
 from std.utils.static_tuple import StaticTuple
 
 
@@ -101,24 +102,24 @@ def _default_desc_shape[
 ](
     out res: Coord[
         *_ReplaceLastDim[
-            tile_shape.element_types,
+            tile_shape.Ts,
             ComptimeInt[swizzle_mode.bytes() // size_of[dtype]()],
         ]
     ],
 ):
     """Compute the default descriptor shape: tile_shape with last dim = swizzle
     granularity."""
-    res = Coord[*res.element_types]()
+    res = Coord[*res.Ts]()
 
 
 def _idx_product[shape: Coord]() -> Int:
     """Compute the total number of elements from a `Coord` shape."""
-    return Int(Coord[*shape.element_types]().product())
+    return Int(Coord[*shape.Ts]().product())
 
 
 def _idx_str[shape: Coord]() -> String:
     """Build a debug string from a `Coord` shape."""
-    return Coord[*shape.element_types].get_type_name()
+    return Coord[*shape.Ts].get_type_name()
 
 
 def _desc_offset[dims: Coord, coords: Coord, is_k_major: Bool]() -> Int:
@@ -189,7 +190,7 @@ struct SharedMemBarrier(TrivialRegisterPassable):
     @inline(.nodebug)
     def init[
         o: MutOrigin
-    ](ref[o, AddressSpace.SHARED] self, num_threads: Int32 = 1):
+    ](ref[o, AddressSpace.shared] self, num_threads: Int32 = 1):
         """Initialize the barrier state with the expected number of threads.
 
         Sets up the barrier to expect arrivals from the specified number of threads
@@ -208,7 +209,7 @@ struct SharedMemBarrier(TrivialRegisterPassable):
     @inline(.nodebug)
     def expect_bytes[
         o: MutOrigin
-    ](ref[o, AddressSpace.SHARED] self, bytes: Int32):
+    ](ref[o, AddressSpace.shared] self, bytes: Int32):
         """Configure the barrier to expect a specific number of bytes to be transferred.
 
         Used with TMA operations to indicate the expected size of data transfer.
@@ -226,7 +227,7 @@ struct SharedMemBarrier(TrivialRegisterPassable):
     @inline(.always)
     def expect_bytes_relaxed[
         o: MutOrigin
-    ](ref[o, AddressSpace.SHARED] self, bytes: Int32) -> UInt64:
+    ](ref[o, AddressSpace.shared] self, bytes: Int32) -> UInt64:
         """Configure the barrier to expect a specific number of bytes to be transferred.
 
         Used with TMA operations to indicate the expected size of data transfer.
@@ -248,7 +249,7 @@ struct SharedMemBarrier(TrivialRegisterPassable):
     def arrive_and_expect_bytes[
         o: MutOrigin
     ](
-        ref[o, AddressSpace.SHARED] self,
+        ref[o, AddressSpace.shared] self,
         bytes: Int32,
         cta_id: UInt32,
         pred: UInt32,
@@ -284,7 +285,7 @@ struct SharedMemBarrier(TrivialRegisterPassable):
     @inline(.nodebug)
     def wait[
         ticks: Optional[UInt32] = None
-    ](ref[AddressSpace.SHARED] self, phase: UInt32 = 0):
+    ](ref[AddressSpace.shared] self, phase: UInt32 = 0):
         """Wait until the barrier is satisfied.
 
         Blocks the calling thread until the barrier is satisfied, either by
@@ -322,7 +323,7 @@ struct SharedMemBarrier(TrivialRegisterPassable):
 
         comptime constraints = "r,r" + (",r" if ticks else "")
 
-        comptime if case .Some(timeout_ticks) = ticks:
+        comptime if case .some(timeout_ticks) = ticks:
             inlined_assembly[asm, NoneType, constraints=constraints](
                 Int32(Int(self.unsafe_ptr())), phase, timeout_ticks
             )
@@ -334,7 +335,7 @@ struct SharedMemBarrier(TrivialRegisterPassable):
     @inline(.nodebug)
     def wait_acquire[
         scope: Scope
-    ](ref[AddressSpace.SHARED] self, phase: UInt32 = 0):
+    ](ref[AddressSpace.shared] self, phase: UInt32 = 0):
         """Acquire and wait until the barrier is satisfied.
 
         Blocks the calling thread until the barrier is satisfied, either by
@@ -376,51 +377,7 @@ struct SharedMemBarrier(TrivialRegisterPassable):
         )
 
     @inline(.nodebug)
-    def wait_relaxed[
-        scope: Scope
-    ](ref[AddressSpace.SHARED] self, phase: UInt32 = 0):
-        """Wait until the barrier is satisfied with relaxed ordering.
-
-        Blocks the calling thread until the barrier is satisfied, either by
-        the expected number of threads arriving or the expected data transfer
-        completing. This method implements an efficient spin-wait mechanism
-        optimized for GPU execution.
-
-        Parameters:
-            scope: The scope of the barrier.
-
-        Args:
-            phase: The phase value to check against. Defaults to 0.
-
-        Note:
-            Minimizes thread divergence during synchronization by using
-            hardware-accelerated barrier instructions.
-        """
-        # Based on cccl
-        # https://github.com/NVIDIA/cccl/blob/ba510b38e01dac5ab9b5faad9b9b1701d60d9980/libcudacxx/include/cuda/__ptx/instructions/generated/mbarrier_try_wait_parity.h#L104
-
-        comptime assert (
-            scope == Scope.CLUSTER or scope == Scope.BLOCK
-        ), "wait_relaxed is only supported for cluster or block/CTA scope."
-
-        comptime asm = (
-            """{
-            .reg .pred P1;
-            LAB_WAIT:
-            mbarrier.try_wait.parity.relaxed."""
-            + scope.mnemonic()
-            + """.shared::cta.b64 P1, [$0], $1;
-            @P1 bra DONE;
-            bra LAB_WAIT;
-            DONE:
-            }"""
-        )
-        inlined_assembly[asm, NoneType, constraints="r,r"](
-            Int32(Int(self.unsafe_ptr())), phase
-        )
-
-    @inline(.nodebug)
-    def try_wait(ref[AddressSpace.SHARED] self, phase: UInt32 = 0) -> Bool:
+    def try_wait(ref[AddressSpace.shared] self, phase: UInt32 = 0) -> Bool:
         """Non-blocking check if barrier phase is complete.
 
         Performs a single non-blocking check to see if the barrier has completed
@@ -457,9 +414,9 @@ struct SharedMemBarrier(TrivialRegisterPassable):
     def unsafe_ptr[
         origin: Origin
     ](
-        ref[origin, AddressSpace.SHARED] self,
+        ref[origin, AddressSpace.shared] self,
     ) -> Pointer[
-        Int64, origin=origin, address_space=.SHARED
+        Int64, origin=origin, address_space=.shared
     ]:
         """Get an unsafe pointer to the barrier's memory location.
 
@@ -478,7 +435,7 @@ struct SharedMemBarrier(TrivialRegisterPassable):
 
     @inline(.always)
     def arrive_cluster(
-        ref[AddressSpace.SHARED] self, cta_id: UInt32, count: UInt32 = 1
+        ref[AddressSpace.shared] self, cta_id: UInt32, count: UInt32 = 1
     ):
         """Signal arrival at the barrier from a specific CTA (Cooperative Thread Array) in a cluster.
 
@@ -500,7 +457,7 @@ struct SharedMemBarrier(TrivialRegisterPassable):
         )
 
     @inline(.nodebug)
-    def arrive[o: MutOrigin](ref[o, AddressSpace.SHARED] self) -> Int:
+    def arrive[o: MutOrigin](ref[o, AddressSpace.shared] self) -> Int:
         """Signal arrival at the barrier and return the arrival count.
 
         This method increments the arrival count at the barrier and returns
@@ -517,7 +474,7 @@ struct SharedMemBarrier(TrivialRegisterPassable):
 
     @inline(.always)
     def complete_transaction(
-        ref[AddressSpace.SHARED] self,
+        ref[AddressSpace.shared] self,
         dst_cta_id: UInt32,
         bytes: Int32,
         pred: UInt32,
@@ -567,7 +524,7 @@ struct PipelineState[num_stages: Int](Defaultable, TrivialRegisterPassable):
                    3 for triple buffering).
     """
 
-    var _index: UInt32
+    var _index: UInt32 = 0
     """The current stage index in the pipeline.
 
     This field tracks which buffer in the circular pipeline is currently active.
@@ -575,7 +532,7 @@ struct PipelineState[num_stages: Int](Defaultable, TrivialRegisterPassable):
     the last stage.
     """
 
-    var _phase: UInt32
+    var _phase: UInt32 = 0
     """The current phase bit of the pipeline.
 
     This field alternates between 0 and 1 each time the index completes a full cycle.
@@ -583,7 +540,7 @@ struct PipelineState[num_stages: Int](Defaultable, TrivialRegisterPassable):
     useful for synchronization in producer-consumer scenarios.
     """
 
-    var _count: UInt32
+    var _count: UInt32 = 0
     """A monotonically increasing counter tracking pipeline iterations.
 
     This counter increments with each pipeline advancement, providing a
@@ -597,9 +554,7 @@ struct PipelineState[num_stages: Int](Defaultable, TrivialRegisterPassable):
 
         Creates a new PipelineState with index 0, phase 0, and count 0.
         """
-        self._index = 0
-        self._phase = 0
-        self._count = 0
+        pass
 
     @inline(.always)
     def __init__(out self, index: Int, phase: Int, count: Int):
@@ -805,8 +760,8 @@ struct TMATensorTile[
         eviction_policy: CacheEviction = CacheEviction.EVICT_NORMAL,
     ](
         self,
-        dst: TileTensor[mut=True, Self.dtype, address_space=.SHARED, ...],
-        ref[AddressSpace.SHARED] mem_barrier: SharedMemBarrier,
+        dst: TileTensor[mut=True, Self.dtype, address_space=.shared, ...],
+        ref[AddressSpace.shared] mem_barrier: SharedMemBarrier,
         coords: Tuple[Int, Int],
     ):
         """TileTensor overload for 2D async copy from global to shared memory.
@@ -821,11 +776,11 @@ struct TMATensorTile[
             mem_barrier: The memory barrier for synchronization.
             coords: The 2D coordinates in the source tensor.
         """
-        comptime copy_dim0 = Self.desc_shape.element_types[0].static_value
-        comptime copy_dim1 = Self.desc_shape.element_types[1].static_value
+        comptime copy_dim0 = Self.desc_shape.Ts[0].static_value
+        comptime copy_dim1 = Self.desc_shape.Ts[1].static_value
         comptime copy_size = _idx_product[Self.desc_shape]()
-        comptime mn_dim: Int = (Self.tile_shape.element_types[0].static_value)
-        comptime k_dim: Int = (Self.tile_shape.element_types[1].static_value)
+        comptime mn_dim: Int = (Self.tile_shape.Ts[0].static_value)
+        comptime k_dim: Int = (Self.tile_shape.Ts[1].static_value)
         comptime num_copies_dim0 = (
             mn_dim // copy_dim0 if Self.is_k_major else k_dim // copy_dim0
         )
@@ -841,7 +796,7 @@ struct TMATensorTile[
                 cp_async_bulk_tensor_shared_cluster_global[
                     cta_group=cta_group, eviction_policy=eviction_policy
                 ](
-                    dst.ptr.unsafe_offset(copy_offset),
+                    dst.unsafe_ptr().unsafe_offset(copy_offset),
                     Pointer(to=self.descriptor).unsafe_bitcast[NoneType](),
                     mem_barrier.unsafe_ptr(),
                     (
@@ -856,8 +811,8 @@ struct TMATensorTile[
         eviction_policy: CacheEviction = CacheEviction.EVICT_NORMAL,
     ](
         self,
-        dst: TileTensor[mut=True, Self.dtype, address_space=.SHARED, ...],
-        ref[AddressSpace.SHARED] mem_barrier: SharedMemBarrier,
+        dst: TileTensor[mut=True, Self.dtype, address_space=.shared, ...],
+        ref[AddressSpace.shared] mem_barrier: SharedMemBarrier,
         coords: Tuple[Int, Int],
         elect: Int32,
     ):
@@ -877,11 +832,11 @@ struct TMATensorTile[
             elect: `0` on non-elected lanes (skip the TMA), non-zero on the
                 single elected lane (issue the TMA).
         """
-        comptime copy_dim0 = Self.desc_shape.element_types[0].static_value
-        comptime copy_dim1 = Self.desc_shape.element_types[1].static_value
+        comptime copy_dim0 = Self.desc_shape.Ts[0].static_value
+        comptime copy_dim1 = Self.desc_shape.Ts[1].static_value
         comptime copy_size = _idx_product[Self.desc_shape]()
-        comptime mn_dim: Int = (Self.tile_shape.element_types[0].static_value)
-        comptime k_dim: Int = (Self.tile_shape.element_types[1].static_value)
+        comptime mn_dim: Int = (Self.tile_shape.Ts[0].static_value)
+        comptime k_dim: Int = (Self.tile_shape.Ts[1].static_value)
         comptime num_copies_dim0 = (
             mn_dim // copy_dim0 if Self.is_k_major else k_dim // copy_dim0
         )
@@ -897,7 +852,7 @@ struct TMATensorTile[
                 cp_async_bulk_tensor_shared_cluster_global_elect[
                     cta_group=cta_group, eviction_policy=eviction_policy
                 ](
-                    dst.ptr.unsafe_offset(copy_offset),
+                    dst.unsafe_ptr().unsafe_offset(copy_offset),
                     Pointer(to=self.descriptor).unsafe_bitcast[NoneType](),
                     mem_barrier.unsafe_ptr(),
                     (
@@ -913,8 +868,8 @@ struct TMATensorTile[
         eviction_policy: CacheEviction = CacheEviction.EVICT_NORMAL,
     ](
         self,
-        dst: TileTensor[mut=True, Self.dtype, address_space=.SHARED, ...],
-        ref[AddressSpace.SHARED] mem_barrier: SharedMemBarrier,
+        dst: TileTensor[mut=True, Self.dtype, address_space=.shared, ...],
+        ref[AddressSpace.shared] mem_barrier: SharedMemBarrier,
         coords: Tuple[Int, Int, Int],
     ):
         """TileTensor overload for 3D async copy from global to shared memory.
@@ -935,18 +890,18 @@ struct TMATensorTile[
             mem_barrier: The memory barrier for synchronization.
             coords: The 3D coordinates in the source tensor.
         """
-        comptime copy_dim0 = Self.desc_shape.element_types[0].static_value
-        comptime copy_dim1 = Self.desc_shape.element_types[1].static_value
-        comptime copy_dim2 = Self.desc_shape.element_types[2].static_value
+        comptime copy_dim0 = Self.desc_shape.Ts[0].static_value
+        comptime copy_dim1 = Self.desc_shape.Ts[1].static_value
+        comptime copy_dim2 = Self.desc_shape.Ts[2].static_value
         comptime copy_size = _idx_product[Self.desc_shape]()
         comptime num_copies_dim0 = ceildiv(
-            Self.tile_shape.element_types[0].static_value, copy_dim0
+            Self.tile_shape.Ts[0].static_value, copy_dim0
         )
         comptime num_copies_dim1 = ceildiv(
-            Self.tile_shape.element_types[1].static_value, copy_dim1
+            Self.tile_shape.Ts[1].static_value, copy_dim1
         )
         comptime num_copies_dim2 = ceildiv(
-            Self.tile_shape.element_types[2].static_value, copy_dim2
+            Self.tile_shape.Ts[2].static_value, copy_dim2
         )
 
         comptime for m in range(num_copies_dim0):
@@ -968,7 +923,7 @@ struct TMATensorTile[
                     cp_async_bulk_tensor_shared_cluster_global[
                         cta_group=cta_group, eviction_policy=eviction_policy
                     ](
-                        dst.ptr.unsafe_offset(copy_offset),
+                        dst.unsafe_ptr().unsafe_offset(copy_offset),
                         Pointer(to=self.descriptor).unsafe_bitcast[NoneType](),
                         mem_barrier.unsafe_ptr(),
                         (
@@ -984,8 +939,8 @@ struct TMATensorTile[
         eviction_policy: CacheEviction = CacheEviction.EVICT_NORMAL,
     ](
         self,
-        dst: TileTensor[mut=True, Self.dtype, address_space=.SHARED, ...],
-        ref[AddressSpace.SHARED] mem_barrier: SharedMemBarrier,
+        dst: TileTensor[mut=True, Self.dtype, address_space=.shared, ...],
+        ref[AddressSpace.shared] mem_barrier: SharedMemBarrier,
         coords: Tuple[Int, Int, Int],
         elect: Int32,
     ):
@@ -1005,18 +960,18 @@ struct TMATensorTile[
             coords: The 3D coordinates in the source tensor.
             elect: `0` on non-elected lanes, non-zero on the elected lane.
         """
-        comptime copy_dim0 = Self.desc_shape.element_types[0].static_value
-        comptime copy_dim1 = Self.desc_shape.element_types[1].static_value
-        comptime copy_dim2 = Self.desc_shape.element_types[2].static_value
+        comptime copy_dim0 = Self.desc_shape.Ts[0].static_value
+        comptime copy_dim1 = Self.desc_shape.Ts[1].static_value
+        comptime copy_dim2 = Self.desc_shape.Ts[2].static_value
         comptime copy_size = _idx_product[Self.desc_shape]()
         comptime num_copies_dim0 = ceildiv(
-            Self.tile_shape.element_types[0].static_value, copy_dim0
+            Self.tile_shape.Ts[0].static_value, copy_dim0
         )
         comptime num_copies_dim1 = ceildiv(
-            Self.tile_shape.element_types[1].static_value, copy_dim1
+            Self.tile_shape.Ts[1].static_value, copy_dim1
         )
         comptime num_copies_dim2 = ceildiv(
-            Self.tile_shape.element_types[2].static_value, copy_dim2
+            Self.tile_shape.Ts[2].static_value, copy_dim2
         )
 
         comptime for m in range(num_copies_dim0):
@@ -1038,7 +993,7 @@ struct TMATensorTile[
                     cp_async_bulk_tensor_shared_cluster_global_elect[
                         cta_group=cta_group, eviction_policy=eviction_policy
                     ](
-                        dst.ptr.unsafe_offset(copy_offset),
+                        dst.unsafe_ptr().unsafe_offset(copy_offset),
                         Pointer(to=self.descriptor).unsafe_bitcast[NoneType](),
                         mem_barrier.unsafe_ptr(),
                         (
@@ -1055,8 +1010,8 @@ struct TMATensorTile[
         eviction_policy: CacheEviction = CacheEviction.EVICT_NORMAL,
     ](
         self,
-        dst: TileTensor[mut=True, Self.dtype, address_space=.SHARED, ...],
-        ref[AddressSpace.SHARED] mem_barrier: SharedMemBarrier,
+        dst: TileTensor[mut=True, Self.dtype, address_space=.shared, ...],
+        ref[AddressSpace.shared] mem_barrier: SharedMemBarrier,
         coords: Tuple[Int, Int, Int, Int],
     ):
         """
@@ -1076,22 +1031,22 @@ struct TMATensorTile[
             mem_barrier: The memory barrier for synchronization.
             coords: The 4D coordinates in the source tensor from which to copy data.
         """
-        comptime copy_dim0 = Self.desc_shape.element_types[0].static_value
-        comptime copy_dim1 = Self.desc_shape.element_types[1].static_value
-        comptime copy_dim2 = Self.desc_shape.element_types[2].static_value
-        comptime copy_dim3 = Self.desc_shape.element_types[3].static_value
+        comptime copy_dim0 = Self.desc_shape.Ts[0].static_value
+        comptime copy_dim1 = Self.desc_shape.Ts[1].static_value
+        comptime copy_dim2 = Self.desc_shape.Ts[2].static_value
+        comptime copy_dim3 = Self.desc_shape.Ts[3].static_value
         comptime copy_size = _idx_product[Self.desc_shape]()
         comptime num_copies_dim0 = ceildiv(
-            Self.tile_shape.element_types[0].static_value, copy_dim0
+            Self.tile_shape.Ts[0].static_value, copy_dim0
         )
         comptime num_copies_dim1 = ceildiv(
-            Self.tile_shape.element_types[1].static_value, copy_dim1
+            Self.tile_shape.Ts[1].static_value, copy_dim1
         )
         comptime num_copies_dim2 = ceildiv(
-            Self.tile_shape.element_types[2].static_value, copy_dim2
+            Self.tile_shape.Ts[2].static_value, copy_dim2
         )
         comptime num_copies_dim3 = ceildiv(
-            Self.tile_shape.element_types[3].static_value, copy_dim3
+            Self.tile_shape.Ts[3].static_value, copy_dim3
         )
         comptime for n in range(num_copies_dim0):
             comptime for m in range(num_copies_dim1):
@@ -1114,7 +1069,7 @@ struct TMATensorTile[
                         cp_async_bulk_tensor_shared_cluster_global[
                             cta_group=cta_group, eviction_policy=eviction_policy
                         ](
-                            dst.ptr.unsafe_offset(copy_offset),
+                            dst.unsafe_ptr().unsafe_offset(copy_offset),
                             Pointer(to=self.descriptor).unsafe_bitcast[
                                 NoneType
                             ](),
@@ -1133,8 +1088,8 @@ struct TMATensorTile[
         eviction_policy: CacheEviction = CacheEviction.EVICT_NORMAL,
     ](
         self,
-        dst: TileTensor[mut=True, Self.dtype, address_space=.SHARED, ...],
-        ref[AddressSpace.SHARED] mem_barrier: SharedMemBarrier,
+        dst: TileTensor[mut=True, Self.dtype, address_space=.shared, ...],
+        ref[AddressSpace.shared] mem_barrier: SharedMemBarrier,
         coords: Tuple[Int, Int, Int, Int],
         elect: Int32,
     ):
@@ -1154,22 +1109,22 @@ struct TMATensorTile[
             coords: The 4D coordinates in the source tensor.
             elect: `0` on non-elected lanes, non-zero on the elected lane.
         """
-        comptime copy_dim0 = Self.desc_shape.element_types[0].static_value
-        comptime copy_dim1 = Self.desc_shape.element_types[1].static_value
-        comptime copy_dim2 = Self.desc_shape.element_types[2].static_value
-        comptime copy_dim3 = Self.desc_shape.element_types[3].static_value
+        comptime copy_dim0 = Self.desc_shape.Ts[0].static_value
+        comptime copy_dim1 = Self.desc_shape.Ts[1].static_value
+        comptime copy_dim2 = Self.desc_shape.Ts[2].static_value
+        comptime copy_dim3 = Self.desc_shape.Ts[3].static_value
         comptime copy_size = _idx_product[Self.desc_shape]()
         comptime num_copies_dim0 = ceildiv(
-            Self.tile_shape.element_types[0].static_value, copy_dim0
+            Self.tile_shape.Ts[0].static_value, copy_dim0
         )
         comptime num_copies_dim1 = ceildiv(
-            Self.tile_shape.element_types[1].static_value, copy_dim1
+            Self.tile_shape.Ts[1].static_value, copy_dim1
         )
         comptime num_copies_dim2 = ceildiv(
-            Self.tile_shape.element_types[2].static_value, copy_dim2
+            Self.tile_shape.Ts[2].static_value, copy_dim2
         )
         comptime num_copies_dim3 = ceildiv(
-            Self.tile_shape.element_types[3].static_value, copy_dim3
+            Self.tile_shape.Ts[3].static_value, copy_dim3
         )
         comptime for n in range(num_copies_dim0):
             comptime for m in range(num_copies_dim1):
@@ -1192,7 +1147,7 @@ struct TMATensorTile[
                         cp_async_bulk_tensor_shared_cluster_global_elect[
                             cta_group=cta_group, eviction_policy=eviction_policy
                         ](
-                            dst.ptr.unsafe_offset(copy_offset),
+                            dst.unsafe_ptr().unsafe_offset(copy_offset),
                             Pointer(to=self.descriptor).unsafe_bitcast[
                                 NoneType
                             ](),
@@ -1212,8 +1167,8 @@ struct TMATensorTile[
         eviction_policy: CacheEviction = CacheEviction.EVICT_NORMAL,
     ](
         self,
-        dst: TileTensor[mut=True, Self.dtype, address_space=.SHARED, ...],
-        ref[AddressSpace.SHARED] mem_barrier: SharedMemBarrier,
+        dst: TileTensor[mut=True, Self.dtype, address_space=.shared, ...],
+        ref[AddressSpace.shared] mem_barrier: SharedMemBarrier,
         coords: Tuple[Int, Int, Int, Int, Int],
     ):
         """
@@ -1233,26 +1188,26 @@ struct TMATensorTile[
             mem_barrier: The memory barrier for synchronization.
             coords: The 5D coordinates in the source tensor from which to copy data.
         """
-        comptime copy_dim0 = Self.desc_shape.element_types[0].static_value
-        comptime copy_dim1 = Self.desc_shape.element_types[1].static_value
-        comptime copy_dim2 = Self.desc_shape.element_types[2].static_value
-        comptime copy_dim3 = Self.desc_shape.element_types[3].static_value
-        comptime copy_dim4 = Self.desc_shape.element_types[4].static_value
+        comptime copy_dim0 = Self.desc_shape.Ts[0].static_value
+        comptime copy_dim1 = Self.desc_shape.Ts[1].static_value
+        comptime copy_dim2 = Self.desc_shape.Ts[2].static_value
+        comptime copy_dim3 = Self.desc_shape.Ts[3].static_value
+        comptime copy_dim4 = Self.desc_shape.Ts[4].static_value
         comptime copy_size = _idx_product[Self.desc_shape]()
         comptime num_copies_dim0 = ceildiv(
-            Self.tile_shape.element_types[0].static_value, copy_dim0
+            Self.tile_shape.Ts[0].static_value, copy_dim0
         )
         comptime num_copies_dim1 = ceildiv(
-            Self.tile_shape.element_types[1].static_value, copy_dim1
+            Self.tile_shape.Ts[1].static_value, copy_dim1
         )
         comptime num_copies_dim2 = ceildiv(
-            Self.tile_shape.element_types[2].static_value, copy_dim2
+            Self.tile_shape.Ts[2].static_value, copy_dim2
         )
         comptime num_copies_dim3 = ceildiv(
-            Self.tile_shape.element_types[3].static_value, copy_dim3
+            Self.tile_shape.Ts[3].static_value, copy_dim3
         )
         comptime num_copies_dim4 = ceildiv(
-            Self.tile_shape.element_types[4].static_value, copy_dim4
+            Self.tile_shape.Ts[4].static_value, copy_dim4
         )
         comptime for o in range(num_copies_dim0):
             comptime for n in range(num_copies_dim1):
@@ -1278,7 +1233,7 @@ struct TMATensorTile[
                                 cta_group=cta_group,
                                 eviction_policy=eviction_policy,
                             ](
-                                dst.ptr.unsafe_offset(copy_offset),
+                                dst.unsafe_ptr().unsafe_offset(copy_offset),
                                 Pointer(to=self.descriptor).unsafe_bitcast[
                                     NoneType
                                 ](),
@@ -1298,8 +1253,8 @@ struct TMATensorTile[
         eviction_policy: CacheEviction = CacheEviction.EVICT_NORMAL,
     ](
         self,
-        dst: TileTensor[mut=True, Self.dtype, address_space=.SHARED, ...],
-        ref[AddressSpace.SHARED] mem_barrier: SharedMemBarrier,
+        dst: TileTensor[mut=True, Self.dtype, address_space=.shared, ...],
+        ref[AddressSpace.shared] mem_barrier: SharedMemBarrier,
         coords: Tuple[Int, Int, Int, Int, Int],
         elect: Int32,
     ):
@@ -1319,26 +1274,26 @@ struct TMATensorTile[
             coords: The 5D coordinates in the source tensor.
             elect: `0` on non-elected lanes, non-zero on the elected lane.
         """
-        comptime copy_dim0 = Self.desc_shape.element_types[0].static_value
-        comptime copy_dim1 = Self.desc_shape.element_types[1].static_value
-        comptime copy_dim2 = Self.desc_shape.element_types[2].static_value
-        comptime copy_dim3 = Self.desc_shape.element_types[3].static_value
-        comptime copy_dim4 = Self.desc_shape.element_types[4].static_value
+        comptime copy_dim0 = Self.desc_shape.Ts[0].static_value
+        comptime copy_dim1 = Self.desc_shape.Ts[1].static_value
+        comptime copy_dim2 = Self.desc_shape.Ts[2].static_value
+        comptime copy_dim3 = Self.desc_shape.Ts[3].static_value
+        comptime copy_dim4 = Self.desc_shape.Ts[4].static_value
         comptime copy_size = _idx_product[Self.desc_shape]()
         comptime num_copies_dim0 = ceildiv(
-            Self.tile_shape.element_types[0].static_value, copy_dim0
+            Self.tile_shape.Ts[0].static_value, copy_dim0
         )
         comptime num_copies_dim1 = ceildiv(
-            Self.tile_shape.element_types[1].static_value, copy_dim1
+            Self.tile_shape.Ts[1].static_value, copy_dim1
         )
         comptime num_copies_dim2 = ceildiv(
-            Self.tile_shape.element_types[2].static_value, copy_dim2
+            Self.tile_shape.Ts[2].static_value, copy_dim2
         )
         comptime num_copies_dim3 = ceildiv(
-            Self.tile_shape.element_types[3].static_value, copy_dim3
+            Self.tile_shape.Ts[3].static_value, copy_dim3
         )
         comptime num_copies_dim4 = ceildiv(
-            Self.tile_shape.element_types[4].static_value, copy_dim4
+            Self.tile_shape.Ts[4].static_value, copy_dim4
         )
         comptime for o in range(num_copies_dim0):
             comptime for n in range(num_copies_dim1):
@@ -1364,7 +1319,7 @@ struct TMATensorTile[
                                 cta_group=cta_group,
                                 eviction_policy=eviction_policy,
                             ](
-                                dst.ptr.unsafe_offset(copy_offset),
+                                dst.unsafe_ptr().unsafe_offset(copy_offset),
                                 Pointer(to=self.descriptor).unsafe_bitcast[
                                     NoneType
                                 ](),
@@ -1387,8 +1342,8 @@ struct TMATensorTile[
         eviction_policy: CacheEviction = CacheEviction.EVICT_NORMAL,
     ](
         self,
-        dst: TileTensor[mut=True, Self.dtype, address_space=.SHARED, ...],
-        ref[AddressSpace.SHARED] mem_barrier: SharedMemBarrier,
+        dst: TileTensor[mut=True, Self.dtype, address_space=.shared, ...],
+        ref[AddressSpace.shared] mem_barrier: SharedMemBarrier,
         coords: StaticTuple[UInt32, coord_rank],
     ):
         """TileTensor overload of the generic rank-dispatched async_copy.
@@ -1455,8 +1410,8 @@ struct TMATensorTile[
         eviction_policy: CacheEviction = CacheEviction.EVICT_NORMAL,
     ](
         self,
-        dst: TileTensor[mut=True, Self.dtype, address_space=.SHARED, ...],
-        ref[AddressSpace.SHARED] mem_barrier: SharedMemBarrier,
+        dst: TileTensor[mut=True, Self.dtype, address_space=.shared, ...],
+        ref[AddressSpace.shared] mem_barrier: SharedMemBarrier,
         coords: StaticTuple[UInt32, coord_rank],
         elect: Int32,
     ):
@@ -1527,8 +1482,8 @@ struct TMATensorTile[
         eviction_policy: CacheEviction = CacheEviction.EVICT_NORMAL,
     ](
         self,
-        dst: TileTensor[mut=True, Self.dtype, address_space=.SHARED, ...],
-        ref[AddressSpace.SHARED] mem_barrier: SharedMemBarrier,
+        dst: TileTensor[mut=True, Self.dtype, address_space=.shared, ...],
+        ref[AddressSpace.shared] mem_barrier: SharedMemBarrier,
         col_idx: Int32,
         row0: Int32,
         row1: Int32,
@@ -1567,7 +1522,7 @@ struct TMATensorTile[
             Self.tile_shape.rank == 2
         ), "gather4 is only supported for 2D tensors (rank == 2)"
         comptime assert (
-            Self.desc_shape.element_types[0].static_value == 1
+            Self.desc_shape.Ts[0].static_value == 1
         ), "gather4 requires desc_shape row dimension == 1 (one row per tile)"
 
         comptime assert (
@@ -1578,7 +1533,7 @@ struct TMATensorTile[
             cta_group=cta_group,
             eviction_policy=eviction_policy,
         ](
-            dst.ptr,
+            dst.unsafe_ptr(),
             Pointer(to=self.descriptor).unsafe_bitcast[NoneType](),
             mem_barrier.unsafe_ptr(),
             col_idx,
@@ -1604,7 +1559,7 @@ struct TMATensorTile[
         Returns:
             The total expected transfer size in bytes as ``Int32``.
         """
-        comptime BN = Self.tile_shape.element_types[0].static_value
+        comptime BN = Self.tile_shape.Ts[0].static_value
         return Int32(BN * tile_width * size_of[Self.dtype]())
 
     @inline(.always)
@@ -1612,11 +1567,11 @@ struct TMATensorTile[
         tile_width: Int,
         cta_group: Int = 1,
         eviction_policy: CacheEviction = CacheEviction.EVICT_NORMAL,
-        d_indices_addr_space: AddressSpace = .GENERIC,
+        d_indices_addr_space: AddressSpace = .generic,
     ](
         self,
-        smem_base: MutPointer[Scalar[Self.dtype], _, address_space=.SHARED],
-        ref[AddressSpace.SHARED] mem_barrier: SharedMemBarrier,
+        smem_base: MutPointer[Scalar[Self.dtype], _, address_space=.shared],
+        ref[AddressSpace.shared] mem_barrier: SharedMemBarrier,
         d_indices: ImmPointer[Int32, _, address_space=d_indices_addr_space],
         start_idx: Int = 0,
     ):
@@ -1650,8 +1605,8 @@ struct TMATensorTile[
             start_idx: Offset into ``d_indices`` for the first row index.
                 Defaults to 0.
         """
-        comptime BN = Self.tile_shape.element_types[0].static_value
-        comptime box_w = Self.tile_shape.element_types[1].static_value
+        comptime BN = Self.tile_shape.Ts[0].static_value
+        comptime box_w = Self.tile_shape.Ts[1].static_value
         comptime num_col_groups = ceildiv(tile_width, box_w)
         comptime num_4row_chunks = BN // 4
 
@@ -1671,10 +1626,10 @@ struct TMATensorTile[
                     desc_ptr,
                     mbar_ptr,
                     Int32(cg * box_w),
-                    d_indices[idx + 0],
-                    d_indices[idx + 1],
-                    d_indices[idx + 2],
-                    d_indices[idx + 3],
+                    d_indices.unsafe_offset(idx + 0)[],
+                    d_indices.unsafe_offset(idx + 1)[],
+                    d_indices.unsafe_offset(idx + 2)[],
+                    d_indices.unsafe_offset(idx + 3)[],
                 )
 
     @inline(.always)
@@ -1682,7 +1637,7 @@ struct TMATensorTile[
         coord_rank: Int, //, cta_group: Int = 1
     ](
         self,
-        dst: TileTensor[Self.dtype, address_space=.SHARED, ...],
+        dst: TileTensor[Self.dtype, address_space=.shared, ...],
         coords: StaticTuple[UInt32, coord_rank],
     ):
         """Schedules an asynchronous store from shared memory to global memory.
@@ -1737,8 +1692,8 @@ struct TMATensorTile[
         cta_group: Int = 1,
     ](
         self,
-        dst: TileTensor[mut=True, Self.dtype, address_space=.SHARED, ...],
-        ref[AddressSpace.SHARED] mem_barrier: SharedMemBarrier,
+        dst: TileTensor[mut=True, Self.dtype, address_space=.shared, ...],
+        ref[AddressSpace.shared] mem_barrier: SharedMemBarrier,
         coords: Tuple[Int, Int],
         multicast_mask: UInt16,
     ):
@@ -1758,13 +1713,13 @@ struct TMATensorTile[
             coords: The 2D coordinates in the source tensor from which to copy.
             multicast_mask: Bit mask specifying which CTAs should receive the data.
         """
-        comptime copy_dim0 = Self.desc_shape.element_types[0].static_value
-        comptime copy_dim1 = Self.desc_shape.element_types[1].static_value
+        comptime copy_dim0 = Self.desc_shape.Ts[0].static_value
+        comptime copy_dim1 = Self.desc_shape.Ts[1].static_value
         comptime copy_size = _idx_product[Self.desc_shape]()
-        comptime num_copies_dim0 = Self.tile_shape.element_types[
+        comptime num_copies_dim0 = Self.tile_shape.Ts[
             0
         ].static_value // copy_dim0
-        comptime num_copies_dim1 = Self.tile_shape.element_types[
+        comptime num_copies_dim1 = Self.tile_shape.Ts[
             1
         ].static_value // copy_dim1
 
@@ -1777,7 +1732,7 @@ struct TMATensorTile[
                 cp_async_bulk_tensor_shared_cluster_global_multicast[
                     cta_group=cta_group
                 ](
-                    dst.ptr.unsafe_offset(copy_offset),
+                    dst.unsafe_ptr().unsafe_offset(copy_offset),
                     Pointer(to=self.descriptor).unsafe_bitcast[NoneType](),
                     mem_barrier.unsafe_ptr(),
                     (
@@ -1797,17 +1752,17 @@ struct TMATensorTile[
         Args:
             coords: The 3D coordinates of the tile, as for the 3D loads.
         """
-        comptime copy_dim0 = Self.desc_shape.element_types[0].static_value
-        comptime copy_dim1 = Self.desc_shape.element_types[1].static_value
-        comptime copy_dim2 = Self.desc_shape.element_types[2].static_value
+        comptime copy_dim0 = Self.desc_shape.Ts[0].static_value
+        comptime copy_dim1 = Self.desc_shape.Ts[1].static_value
+        comptime copy_dim2 = Self.desc_shape.Ts[2].static_value
         comptime num_copies_dim0 = ceildiv(
-            Self.tile_shape.element_types[0].static_value, copy_dim0
+            Self.tile_shape.Ts[0].static_value, copy_dim0
         )
         comptime num_copies_dim1 = ceildiv(
-            Self.tile_shape.element_types[1].static_value, copy_dim1
+            Self.tile_shape.Ts[1].static_value, copy_dim1
         )
         comptime num_copies_dim2 = ceildiv(
-            Self.tile_shape.element_types[2].static_value, copy_dim2
+            Self.tile_shape.Ts[2].static_value, copy_dim2
         )
 
         comptime for m in range(num_copies_dim0):
@@ -1832,21 +1787,21 @@ struct TMATensorTile[
         Args:
             coords: The 4D coordinates of the tile, as for the 4D loads.
         """
-        comptime copy_dim0 = Self.desc_shape.element_types[0].static_value
-        comptime copy_dim1 = Self.desc_shape.element_types[1].static_value
-        comptime copy_dim2 = Self.desc_shape.element_types[2].static_value
-        comptime copy_dim3 = Self.desc_shape.element_types[3].static_value
+        comptime copy_dim0 = Self.desc_shape.Ts[0].static_value
+        comptime copy_dim1 = Self.desc_shape.Ts[1].static_value
+        comptime copy_dim2 = Self.desc_shape.Ts[2].static_value
+        comptime copy_dim3 = Self.desc_shape.Ts[3].static_value
         comptime num_copies_dim0 = ceildiv(
-            Self.tile_shape.element_types[0].static_value, copy_dim0
+            Self.tile_shape.Ts[0].static_value, copy_dim0
         )
         comptime num_copies_dim1 = ceildiv(
-            Self.tile_shape.element_types[1].static_value, copy_dim1
+            Self.tile_shape.Ts[1].static_value, copy_dim1
         )
         comptime num_copies_dim2 = ceildiv(
-            Self.tile_shape.element_types[2].static_value, copy_dim2
+            Self.tile_shape.Ts[2].static_value, copy_dim2
         )
         comptime num_copies_dim3 = ceildiv(
-            Self.tile_shape.element_types[3].static_value, copy_dim3
+            Self.tile_shape.Ts[3].static_value, copy_dim3
         )
         comptime for n in range(num_copies_dim0):
             comptime for m in range(num_copies_dim1):
@@ -1869,8 +1824,8 @@ struct TMATensorTile[
         cta_group: Int = 1,
     ](
         self,
-        dst: TileTensor[mut=True, Self.dtype, address_space=.SHARED, ...],
-        ref[AddressSpace.SHARED] mem_barrier: SharedMemBarrier,
+        dst: TileTensor[mut=True, Self.dtype, address_space=.shared, ...],
+        ref[AddressSpace.shared] mem_barrier: SharedMemBarrier,
         coords: Tuple[Int, Int, Int],
         multicast_mask: UInt16,
     ):
@@ -1890,18 +1845,18 @@ struct TMATensorTile[
             coords: The 3D coordinates in the source tensor from which to copy.
             multicast_mask: Bit mask specifying which CTAs should receive the data.
         """
-        comptime copy_dim0 = Self.desc_shape.element_types[0].static_value
-        comptime copy_dim1 = Self.desc_shape.element_types[1].static_value
-        comptime copy_dim2 = Self.desc_shape.element_types[2].static_value
+        comptime copy_dim0 = Self.desc_shape.Ts[0].static_value
+        comptime copy_dim1 = Self.desc_shape.Ts[1].static_value
+        comptime copy_dim2 = Self.desc_shape.Ts[2].static_value
         comptime copy_size = _idx_product[Self.desc_shape]()
         comptime num_copies_dim0 = ceildiv(
-            Self.tile_shape.element_types[0].static_value, copy_dim0
+            Self.tile_shape.Ts[0].static_value, copy_dim0
         )
         comptime num_copies_dim1 = ceildiv(
-            Self.tile_shape.element_types[1].static_value, copy_dim1
+            Self.tile_shape.Ts[1].static_value, copy_dim1
         )
         comptime num_copies_dim2 = ceildiv(
-            Self.tile_shape.element_types[2].static_value, copy_dim2
+            Self.tile_shape.Ts[2].static_value, copy_dim2
         )
 
         comptime for m in range(num_copies_dim0):
@@ -1923,7 +1878,7 @@ struct TMATensorTile[
                     cp_async_bulk_tensor_shared_cluster_global_multicast[
                         cta_group=cta_group
                     ](
-                        dst.ptr.unsafe_offset(copy_offset),
+                        dst.unsafe_ptr().unsafe_offset(copy_offset),
                         Pointer(to=self.descriptor).unsafe_bitcast[NoneType](),
                         mem_barrier.unsafe_ptr(),
                         (
@@ -1939,8 +1894,8 @@ struct TMATensorTile[
         cta_group: Int = 1,
     ](
         self,
-        dst: TileTensor[mut=True, Self.dtype, address_space=.SHARED, ...],
-        ref[AddressSpace.SHARED] mem_barrier: SharedMemBarrier,
+        dst: TileTensor[mut=True, Self.dtype, address_space=.shared, ...],
+        ref[AddressSpace.shared] mem_barrier: SharedMemBarrier,
         coords: Tuple[Int, Int, Int, Int],
         multicast_mask: UInt16,
     ):
@@ -1960,22 +1915,22 @@ struct TMATensorTile[
             coords: The 4D coordinates in the source tensor from which to copy.
             multicast_mask: Bit mask specifying which CTAs should receive the data.
         """
-        comptime copy_dim0 = Self.desc_shape.element_types[0].static_value
-        comptime copy_dim1 = Self.desc_shape.element_types[1].static_value
-        comptime copy_dim2 = Self.desc_shape.element_types[2].static_value
-        comptime copy_dim3 = Self.desc_shape.element_types[3].static_value
+        comptime copy_dim0 = Self.desc_shape.Ts[0].static_value
+        comptime copy_dim1 = Self.desc_shape.Ts[1].static_value
+        comptime copy_dim2 = Self.desc_shape.Ts[2].static_value
+        comptime copy_dim3 = Self.desc_shape.Ts[3].static_value
         comptime copy_size = _idx_product[Self.desc_shape]()
         comptime num_copies_dim0 = ceildiv(
-            Self.tile_shape.element_types[0].static_value, copy_dim0
+            Self.tile_shape.Ts[0].static_value, copy_dim0
         )
         comptime num_copies_dim1 = ceildiv(
-            Self.tile_shape.element_types[1].static_value, copy_dim1
+            Self.tile_shape.Ts[1].static_value, copy_dim1
         )
         comptime num_copies_dim2 = ceildiv(
-            Self.tile_shape.element_types[2].static_value, copy_dim2
+            Self.tile_shape.Ts[2].static_value, copy_dim2
         )
         comptime num_copies_dim3 = ceildiv(
-            Self.tile_shape.element_types[3].static_value, copy_dim3
+            Self.tile_shape.Ts[3].static_value, copy_dim3
         )
         comptime for n in range(num_copies_dim0):
             comptime for m in range(num_copies_dim1):
@@ -1998,7 +1953,7 @@ struct TMATensorTile[
                         cp_async_bulk_tensor_shared_cluster_global_multicast[
                             cta_group=cta_group
                         ](
-                            dst.ptr.unsafe_offset(copy_offset),
+                            dst.unsafe_ptr().unsafe_offset(copy_offset),
                             Pointer(to=self.descriptor).unsafe_bitcast[
                                 NoneType
                             ](),
@@ -2018,8 +1973,8 @@ struct TMATensorTile[
         tma_load_size: Int,
     ](
         self,
-        dst: TileTensor[mut=True, Self.dtype, address_space=.SHARED, ...],
-        ref[AddressSpace.SHARED] mem_barrier: SharedMemBarrier,
+        dst: TileTensor[mut=True, Self.dtype, address_space=.shared, ...],
+        ref[AddressSpace.shared] mem_barrier: SharedMemBarrier,
         cta_rank: Int,
         coords: Tuple[Int, Int],
         multicast_mask: UInt16,
@@ -2061,16 +2016,16 @@ struct TMATensorTile[
     @inline(.always)
     def _async_store_2d(
         self,
-        src: ImmPointer[Scalar[Self.dtype], _, address_space=.SHARED],
+        src: ImmPointer[Scalar[Self.dtype], _, address_space=.shared],
         coords: Tuple[Int, Int],
     ):
         # TMA addresses descriptor boxes from the shared pointer, independently
         # of the source tensor's logical shape and strides.
-        comptime copy_dim0 = Self.desc_shape.element_types[0].static_value
-        comptime copy_dim1 = Self.desc_shape.element_types[1].static_value
+        comptime copy_dim0 = Self.desc_shape.Ts[0].static_value
+        comptime copy_dim1 = Self.desc_shape.Ts[1].static_value
         comptime copy_size = _idx_product[Self.desc_shape]()
-        comptime mn_dim: Int = (Self.tile_shape.element_types[0].static_value)
-        comptime k_dim: Int = (Self.tile_shape.element_types[1].static_value)
+        comptime mn_dim: Int = (Self.tile_shape.Ts[0].static_value)
+        comptime k_dim: Int = (Self.tile_shape.Ts[1].static_value)
         comptime num_copies_dim0 = (
             mn_dim // copy_dim0 if Self.is_k_major else k_dim // copy_dim0
         )
@@ -2096,7 +2051,7 @@ struct TMATensorTile[
     @inline(.always)
     def async_store(
         self,
-        src: TileTensor[Self.dtype, address_space=.SHARED, ...],
+        src: TileTensor[Self.dtype, address_space=.shared, ...],
         coords: Tuple[Int, Int],
     ):
         """
@@ -2108,28 +2063,28 @@ struct TMATensorTile[
             src: TileTensor in shared memory from which data will be copied.
             coords: The 2D coordinates in the destination tensor where data will be stored.
         """
-        self._async_store_2d(src.ptr, coords)
+        self._async_store_2d(src.unsafe_ptr(), coords)
 
     @inline(.always)
     def _async_store_3d(
         self,
-        src: ImmPointer[Scalar[Self.dtype], _, address_space=.SHARED],
+        src: ImmPointer[Scalar[Self.dtype], _, address_space=.shared],
         coords: Tuple[Int, Int, Int],
     ):
         # TMA addresses descriptor boxes from the shared pointer, independently
         # of the source tensor's logical shape and strides.
-        comptime copy_dim0 = Self.desc_shape.element_types[0].static_value
-        comptime copy_dim1 = Self.desc_shape.element_types[1].static_value
-        comptime copy_dim2 = Self.desc_shape.element_types[2].static_value
+        comptime copy_dim0 = Self.desc_shape.Ts[0].static_value
+        comptime copy_dim1 = Self.desc_shape.Ts[1].static_value
+        comptime copy_dim2 = Self.desc_shape.Ts[2].static_value
         comptime copy_size = _idx_product[Self.desc_shape]()
         comptime num_copies_dim0 = ceildiv(
-            Self.tile_shape.element_types[0].static_value, copy_dim0
+            Self.tile_shape.Ts[0].static_value, copy_dim0
         )
         comptime num_copies_dim1 = ceildiv(
-            Self.tile_shape.element_types[1].static_value, copy_dim1
+            Self.tile_shape.Ts[1].static_value, copy_dim1
         )
         comptime num_copies_dim2 = ceildiv(
-            Self.tile_shape.element_types[2].static_value, copy_dim2
+            Self.tile_shape.Ts[2].static_value, copy_dim2
         )
 
         comptime for m in range(num_copies_dim0):
@@ -2161,7 +2116,7 @@ struct TMATensorTile[
     @inline(.always)
     def async_store_3d(
         self,
-        src: TileTensor[Self.dtype, address_space=.SHARED, ...],
+        src: TileTensor[Self.dtype, address_space=.shared, ...],
         coords: Tuple[Int, Int, Int],
     ):
         """
@@ -2173,32 +2128,32 @@ struct TMATensorTile[
             src: TileTensor in shared memory from which data will be copied.
             coords: The 3D coordinates in the destination tensor.
         """
-        self._async_store_3d(src.ptr, coords)
+        self._async_store_3d(src.unsafe_ptr(), coords)
 
     @inline(.always)
     def _async_store_4d(
         self,
-        src: ImmPointer[Scalar[Self.dtype], _, address_space=.SHARED],
+        src: ImmPointer[Scalar[Self.dtype], _, address_space=.shared],
         coords: Tuple[Int, Int, Int, Int],
     ):
         # TMA addresses descriptor boxes from the shared pointer, independently
         # of the source tensor's logical shape and strides.
-        comptime copy_dim0 = Self.desc_shape.element_types[0].static_value
-        comptime copy_dim1 = Self.desc_shape.element_types[1].static_value
-        comptime copy_dim2 = Self.desc_shape.element_types[2].static_value
-        comptime copy_dim3 = Self.desc_shape.element_types[3].static_value
+        comptime copy_dim0 = Self.desc_shape.Ts[0].static_value
+        comptime copy_dim1 = Self.desc_shape.Ts[1].static_value
+        comptime copy_dim2 = Self.desc_shape.Ts[2].static_value
+        comptime copy_dim3 = Self.desc_shape.Ts[3].static_value
         comptime copy_size = _idx_product[Self.desc_shape]()
         comptime num_copies_dim0 = ceildiv(
-            Self.tile_shape.element_types[0].static_value, copy_dim0
+            Self.tile_shape.Ts[0].static_value, copy_dim0
         )
         comptime num_copies_dim1 = ceildiv(
-            Self.tile_shape.element_types[1].static_value, copy_dim1
+            Self.tile_shape.Ts[1].static_value, copy_dim1
         )
         comptime num_copies_dim2 = ceildiv(
-            Self.tile_shape.element_types[2].static_value, copy_dim2
+            Self.tile_shape.Ts[2].static_value, copy_dim2
         )
         comptime num_copies_dim3 = ceildiv(
-            Self.tile_shape.element_types[3].static_value, copy_dim3
+            Self.tile_shape.Ts[3].static_value, copy_dim3
         )
         comptime for n in range(num_copies_dim0):
             comptime for m in range(num_copies_dim1):
@@ -2234,7 +2189,7 @@ struct TMATensorTile[
     @inline(.always)
     def async_store_4d(
         self,
-        src: TileTensor[Self.dtype, address_space=.SHARED, ...],
+        src: TileTensor[Self.dtype, address_space=.shared, ...],
         coords: Tuple[Int, Int, Int, Int],
     ):
         """
@@ -2246,36 +2201,36 @@ struct TMATensorTile[
             src: TileTensor in shared memory from which data will be copied.
             coords: The 4D coordinates in the destination tensor.
         """
-        self._async_store_4d(src.ptr, coords)
+        self._async_store_4d(src.unsafe_ptr(), coords)
 
     @inline(.always)
     def _async_store_5d(
         self,
-        src: ImmPointer[Scalar[Self.dtype], _, address_space=.SHARED],
+        src: ImmPointer[Scalar[Self.dtype], _, address_space=.shared],
         coords: Tuple[Int, Int, Int, Int, Int],
     ):
         # TMA addresses descriptor boxes from the shared pointer, independently
         # of the source tensor's logical shape and strides.
-        comptime copy_dim0 = Self.desc_shape.element_types[0].static_value
-        comptime copy_dim1 = Self.desc_shape.element_types[1].static_value
-        comptime copy_dim2 = Self.desc_shape.element_types[2].static_value
-        comptime copy_dim3 = Self.desc_shape.element_types[3].static_value
-        comptime copy_dim4 = Self.desc_shape.element_types[4].static_value
+        comptime copy_dim0 = Self.desc_shape.Ts[0].static_value
+        comptime copy_dim1 = Self.desc_shape.Ts[1].static_value
+        comptime copy_dim2 = Self.desc_shape.Ts[2].static_value
+        comptime copy_dim3 = Self.desc_shape.Ts[3].static_value
+        comptime copy_dim4 = Self.desc_shape.Ts[4].static_value
         comptime copy_size = _idx_product[Self.desc_shape]()
         comptime num_copies_dim0 = ceildiv(
-            Self.tile_shape.element_types[0].static_value, copy_dim0
+            Self.tile_shape.Ts[0].static_value, copy_dim0
         )
         comptime num_copies_dim1 = ceildiv(
-            Self.tile_shape.element_types[1].static_value, copy_dim1
+            Self.tile_shape.Ts[1].static_value, copy_dim1
         )
         comptime num_copies_dim2 = ceildiv(
-            Self.tile_shape.element_types[2].static_value, copy_dim2
+            Self.tile_shape.Ts[2].static_value, copy_dim2
         )
         comptime num_copies_dim3 = ceildiv(
-            Self.tile_shape.element_types[3].static_value, copy_dim3
+            Self.tile_shape.Ts[3].static_value, copy_dim3
         )
         comptime num_copies_dim4 = ceildiv(
-            Self.tile_shape.element_types[4].static_value, copy_dim4
+            Self.tile_shape.Ts[4].static_value, copy_dim4
         )
         comptime for o in range(num_copies_dim0):
             comptime for n in range(num_copies_dim1):
@@ -2314,7 +2269,7 @@ struct TMATensorTile[
     @inline(.always)
     def async_store_5d(
         self,
-        src: TileTensor[Self.dtype, address_space=.SHARED, ...],
+        src: TileTensor[Self.dtype, address_space=.shared, ...],
         coords: Tuple[Int, Int, Int, Int, Int],
     ):
         """Schedules an asynchronous store from shared memory at 5D coordinates.
@@ -2323,7 +2278,7 @@ struct TMATensorTile[
             src: The source tensor in shared memory, aligned to 128 bytes.
             coords: The coordinates in the destination global tensor.
         """
-        self._async_store_5d(src.ptr, coords)
+        self._async_store_5d(src.unsafe_ptr(), coords)
 
     @inline(.always)
     def commit_group(self):
@@ -2352,7 +2307,7 @@ struct TMATensorTile[
     def smem_tensormap_init(
         self,
         smem_tma_descriptor_ptr: MutPointer[
-            TMADescriptor, _, address_space=.SHARED
+            TMADescriptor, _, address_space=.shared
         ],
     ):
         """
@@ -2376,7 +2331,7 @@ struct TMATensorTile[
         var src_desc = (
             Pointer(to=self.descriptor)
             .unsafe_bitcast[UInt8]()
-            .unsafe_address_space_cast[.GLOBAL]()
+            .unsafe_address_space_cast[.global]()
         )
         var dst_desc = smem_tma_descriptor_ptr.unsafe_bitcast[UInt8]()
 
@@ -2419,8 +2374,8 @@ struct TMATensorTile[
         """
 
         comptime assert src_ptr.address_space in (
-            AddressSpace.GENERIC,
-            AddressSpace.GLOBAL,
+            AddressSpace.generic,
+            AddressSpace.global,
         ), "src address space must be GENERIC or GLOBAL."
 
         var desc_ptr = Pointer(to=self.descriptor).unsafe_bitcast[NoneType]()
@@ -2487,7 +2442,7 @@ struct TMATensorTile[
     ](
         self,
         smem_tma_descriptor_ptr: MutPointer[
-            TMADescriptor, _, address_space=.SHARED
+            TMADescriptor, _, address_space=.shared
         ],
         src_ptr: ImmPointer[Scalar[_dtype], _],
     ):
@@ -2516,8 +2471,8 @@ struct TMATensorTile[
         """
 
         comptime assert src_ptr.address_space in (
-            AddressSpace.GENERIC,
-            AddressSpace.GLOBAL,
+            AddressSpace.generic,
+            AddressSpace.global,
         ), "src address space must be GENERIC or GLOBAL."
 
         # NOTE: Only one thread should call this
@@ -2538,7 +2493,7 @@ struct TMATensorTile[
     def tensormap_cp_fence_release(
         self,
         smem_tma_descriptor_ptr: ImmPointer[
-            TMADescriptor, _, address_space=.SHARED
+            TMADescriptor, _, address_space=.shared
         ],
     ):
         """
@@ -2590,7 +2545,7 @@ struct TMATensorTile[
     ](
         self,
         smem_tma_descriptor_ptr: MutPointer[
-            TMADescriptor, address_space=.SHARED, ...
+            TMADescriptor, address_space=.shared, ...
         ],
         gmem_dims: Coord[*dim_types],
         gmem_strides: Coord[*dim_types],
@@ -2673,7 +2628,7 @@ struct TMATensorTile[
     ](
         self,
         smem_tma_descriptor_ptr: MutPointer[
-            TMADescriptor, address_space=.SHARED, ...
+            TMADescriptor, address_space=.shared, ...
         ],
         dim_value: UInt32,
         dim_stride: Optional[UInt64] = None,
@@ -2792,9 +2747,9 @@ def create_tma_tile[
     return create_tma_descriptor[tensor.dtype, swizzle_mode=swizzle_mode](
         DeviceBuffer(
             ctx,
-            tensor.ptr.unsafe_mut_cast[True]().unsafe_address_space_cast[
-                .GENERIC
-            ](),
+            tensor.unsafe_ptr()
+            .unsafe_mut_cast[True]()
+            .unsafe_address_space_cast[.generic](),
             1,
             owning=False,
         ),
@@ -3061,7 +3016,7 @@ def create_tensor_tile[
     # tile spans one shared-memory byte per element, so its shape already
     # counts shared-memory bytes and needs no element-size scaling.
     comptime if swizzle_mode != TensorMapSwizzle.SWIZZLE_NONE:
-        comptime tile_smem_bytes = tile_shape.element_types[
+        comptime tile_smem_bytes = tile_shape.Ts[
             tile_shape.rank - 1
         ].static_value * (1 if unpack_fp4 else size_of[dtype]())
         comptime assert tile_smem_bytes % swizzle_mode.bytes() == 0, String(
@@ -3083,7 +3038,7 @@ def create_tensor_tile[
             ](
                 DeviceBuffer(
                     ctx,
-                    tensor.ptr.unsafe_address_space_cast[.GENERIC](),
+                    tensor.unsafe_ptr().unsafe_address_space_cast[.generic](),
                     1,
                     owning=False,
                 ),
@@ -3104,7 +3059,7 @@ def create_tensor_tile[
             ](
                 DeviceBuffer(
                     ctx,
-                    tensor.ptr.unsafe_address_space_cast[.GENERIC](),
+                    tensor.unsafe_ptr().unsafe_address_space_cast[.generic](),
                     1,
                     owning=False,
                 ),
@@ -3125,7 +3080,7 @@ def create_tensor_tile[
             return create_tma_descriptor[dtype, swizzle_mode=swizzle_mode](
                 DeviceBuffer(
                     ctx,
-                    tensor.ptr.unsafe_address_space_cast[.GENERIC](),
+                    tensor.unsafe_ptr().unsafe_address_space_cast[.generic](),
                     1,
                     owning=False,
                 ),
@@ -3148,7 +3103,7 @@ def create_tensor_tile[
             return create_tma_descriptor[dtype, swizzle_mode=swizzle_mode](
                 DeviceBuffer(
                     ctx,
-                    tensor.ptr.unsafe_address_space_cast[.GENERIC](),
+                    tensor.unsafe_ptr().unsafe_address_space_cast[.generic](),
                     1,
                     owning=False,
                 ),
@@ -3177,11 +3132,11 @@ def _padded_shape[
 ](
     out res: Coord[
         *_CoordReplaceAt[
-            tile_shape.element_types,
+            tile_shape.Ts,
             tile_shape.rank - 1,
             ComptimeInt[
                 ceildiv(
-                    tile_shape.element_types[tile_shape.rank - 1].static_value,
+                    tile_shape.Ts[tile_shape.rank - 1].static_value,
                     swizzle_mode.bytes() // size_of[dtype](),
                 )
                 * (swizzle_mode.bytes() // size_of[dtype]()),
@@ -3193,7 +3148,7 @@ def _padded_shape[
 
     Pads the final dim up to a multiple of the swizzle granularity.
     """
-    res = Coord[*res.element_types]()
+    res = Coord[*res.Ts]()
 
 
 def _ragged_shape[
@@ -3203,7 +3158,7 @@ def _ragged_shape[
 ](
     out res: Coord[
         *_CoordReplaceAt[
-            tile_shape.element_types,
+            tile_shape.Ts,
             tile_shape.rank - 1,
             ComptimeInt[swizzle_mode.bytes() // size_of[dtype]()],
         ]
@@ -3214,7 +3169,7 @@ def _ragged_shape[
     Replaces the final dim with the swizzle granularity, keeping the other
     dimensions as-is.
     """
-    res = Coord[*res.element_types]()
+    res = Coord[*res.Ts]()
 
 
 comptime SplitLastDimTMATensorTile[
@@ -3251,15 +3206,13 @@ def _split_tma_gmem_tensor[
     dim0: Int,
     out ret: TileTensor[
         dtype,
-        RowMajorLayout[*_CoordReplaceAt[shape.element_types, 0, Int64]],
+        RowMajorLayout[*_CoordReplaceAt[shape.Ts, 0, Int64]],
         ptr.origin,
     ],
 ):
     comptime assert shape.is_flat, "gmem_shape must be a flat Coord"
     var runtime_shape = Coord[*ret.LayoutType.shape_types]()
-    Pointer(to=runtime_shape[0]).write(
-        rebind[type_of(runtime_shape[0])](Int64(dim0))
-    )
+    runtime_shape[0] = rebind[type_of(runtime_shape[0])](Int64(dim0))
     ret = {ptr, row_major(runtime_shape)}
 
 
@@ -3276,21 +3229,15 @@ def _split_tma_gmem_tensor[
     out ret: TileTensor[
         dtype,
         RowMajorLayout[
-            *_CoordReplaceAt[
-                _CoordReplaceAt[shape.element_types, 0, Int64], 1, Int64
-            ]
+            *_CoordReplaceAt[_CoordReplaceAt[shape.Ts, 0, Int64], 1, Int64]
         ],
         ptr.origin,
     ],
 ):
     comptime assert shape.is_flat, "gmem_shape must be a flat Coord"
     var runtime_shape = Coord[*ret.LayoutType.shape_types]()
-    Pointer(to=runtime_shape[0]).write(
-        rebind[type_of(runtime_shape[0])](Int64(dim0))
-    )
-    Pointer(to=runtime_shape[1]).write(
-        rebind[type_of(runtime_shape[1])](Int64(dim1))
-    )
+    runtime_shape[0] = rebind[type_of(runtime_shape[0])](Int64(dim0))
+    runtime_shape[1] = rebind[type_of(runtime_shape[1])](Int64(dim1))
     ret = {ptr, row_major(runtime_shape)}
 
 
@@ -3340,9 +3287,9 @@ def _create_split_tma_folded[
         smem_shape.rank == 3
     ), "folded builder expects the rank-3 K view"
     comptime gran = swizzle_mode.bytes() // size_of[dtype]()
-    comptime BK = smem_shape.element_types[2].static_value
-    comptime box_rows = smem_shape.element_types[0].static_value
-    comptime head_size = gmem_shape.element_types[2].static_value
+    comptime BK = smem_shape.Ts[2].static_value
+    comptime box_rows = smem_shape.Ts[0].static_value
+    comptime head_size = gmem_shape.Ts[2].static_value
     comptime assert (
         gran * size_of[dtype]() == swizzle_mode.bytes()
     ), "swizzled innermost box must be exactly one swizzle atom"
@@ -3477,7 +3424,7 @@ def create_split_tma[
             ctx,
             ptr,
             runtime_dim0,
-            gmem_shape.element_types[1].static_value,
+            gmem_shape.Ts[1].static_value,
         )
     else:
         var tensor = _split_tma_gmem_tensor[gmem_shape, swizzle_mode](
@@ -3653,7 +3600,7 @@ struct TMATensorTileArray[
             to accommodate hardware requirements like WGMMA.
     """
 
-    var tensormaps_ptr: MutPointer[UInt8, MutUntrackedOrigin]
+    var tensormaps_ptr: MutPointer[UInt8, MutUnsafeUntrackedOrigin]
     """A static tuple of pointers to TMA descriptors.
 
     This field stores an array of pointers to `TMATensorTile` instances, where each pointer
@@ -3714,7 +3661,7 @@ struct TMATensorTileArray[
         """
         # TODO: this type should properly hold origins
         self.tensormaps_ptr = tensormaps_device.unsafe_ptr().unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
 
     @inline(.always)
@@ -3722,7 +3669,7 @@ struct TMATensorTileArray[
         self, index: Int
     ) -> MutPointer[
         TMATensorTile[Self.dtype, Self.cta_tile_shape, Self.desc_shape],
-        MutUntrackedOrigin,
+        MutUnsafeUntrackedOrigin,
     ]:
         """
         Retrieve a TMA descriptor.
@@ -4010,7 +3957,7 @@ struct RaggedTMA3DTile[
         eviction_policy: CacheEviction = CacheEviction.EVICT_FIRST,
     ](
         self,
-        src: ImmPointer[Scalar[Self.dtype], _, address_space=.SHARED],
+        src: ImmPointer[Scalar[Self.dtype], _, address_space=.shared],
         *,
         ragged_idx: UInt32,
         dynamic_dim: UInt32,
@@ -4085,7 +4032,7 @@ struct RaggedTMA3DTile[
         eviction_policy: CacheEviction = CacheEviction.EVICT_FIRST,
     ](
         self,
-        src: ImmPointer[Scalar[Self.dtype], _, address_space=.SHARED],
+        src: ImmPointer[Scalar[Self.dtype], _, address_space=.shared],
         *,
         ragged_idx: UInt32,
         dynamic_dim: UInt32,
@@ -4292,8 +4239,8 @@ struct TMATensorTileIm2col[
         eviction_policy: CacheEviction = CacheEviction.EVICT_NORMAL,
     ](
         self,
-        dst: TileTensor[mut=True, Self.dtype, address_space=.SHARED, ...],
-        ref[AddressSpace.SHARED] mem_barrier: SharedMemBarrier,
+        dst: TileTensor[mut=True, Self.dtype, address_space=.shared, ...],
+        ref[AddressSpace.shared] mem_barrier: SharedMemBarrier,
         coords: Tuple[Int, Int],
     ):
         """Schedules an asynchronous im2col TMA load.
@@ -4321,13 +4268,13 @@ struct TMATensorTileIm2col[
             mem_barrier: Memory barrier for synchronization.
             coords: GEMM coordinates (k_coord, m_coord).
         """
-        comptime copy_dim0 = Self.desc_shape.element_types[0].static_value
-        comptime copy_dim1 = Self.desc_shape.element_types[1].static_value
+        comptime copy_dim0 = Self.desc_shape.Ts[0].static_value
+        comptime copy_dim1 = Self.desc_shape.Ts[1].static_value
         comptime copy_size = _idx_product[Self.desc_shape]()
-        comptime num_copies_dim0 = Self.tile_shape.element_types[
+        comptime num_copies_dim0 = Self.tile_shape.Ts[
             0
         ].static_value // copy_dim0
-        comptime num_copies_dim1 = Self.tile_shape.element_types[
+        comptime num_copies_dim1 = Self.tile_shape.Ts[
             1
         ].static_value // copy_dim1
 
@@ -4375,7 +4322,7 @@ struct TMATensorTileIm2col[
                 cp_async_bulk_tensor_shared_cluster_global_im2col[
                     cta_group=cta_group
                 ](
-                    dst.ptr.unsafe_offset(copy_offset),
+                    dst.unsafe_ptr().unsafe_offset(copy_offset),
                     Pointer(to=self.descriptor).unsafe_bitcast[NoneType](),
                     mem_barrier.unsafe_ptr(),
                     (c, w, h, n),
@@ -4397,8 +4344,8 @@ struct TMATensorTileIm2col[
         eviction_policy: CacheEviction = CacheEviction.EVICT_NORMAL,
     ](
         self,
-        dst: TileTensor[mut=True, Self.dtype, address_space=.SHARED, ...],
-        ref[AddressSpace.SHARED] mem_barrier: SharedMemBarrier,
+        dst: TileTensor[mut=True, Self.dtype, address_space=.shared, ...],
+        ref[AddressSpace.shared] mem_barrier: SharedMemBarrier,
         coords: Tuple[Int, Int],
         multicast_mask: UInt16,
     ):
@@ -4428,13 +4375,13 @@ struct TMATensorTileIm2col[
             coords: GEMM coordinates (k_coord, m_coord).
             multicast_mask: Bitmask specifying target CTAs for multicast.
         """
-        comptime copy_dim0 = Self.desc_shape.element_types[0].static_value
-        comptime copy_dim1 = Self.desc_shape.element_types[1].static_value
+        comptime copy_dim0 = Self.desc_shape.Ts[0].static_value
+        comptime copy_dim1 = Self.desc_shape.Ts[1].static_value
         comptime copy_size = _idx_product[Self.desc_shape]()
-        comptime num_copies_dim0 = Self.tile_shape.element_types[
+        comptime num_copies_dim0 = Self.tile_shape.Ts[
             0
         ].static_value // copy_dim0
-        comptime num_copies_dim1 = Self.tile_shape.element_types[
+        comptime num_copies_dim1 = Self.tile_shape.Ts[
             1
         ].static_value // copy_dim1
 
@@ -4482,7 +4429,7 @@ struct TMATensorTileIm2col[
                 cp_async_bulk_tensor_shared_cluster_global_im2col_multicast[
                     cta_group=cta_group
                 ](
-                    dst.ptr.unsafe_offset(copy_offset),
+                    dst.unsafe_ptr().unsafe_offset(copy_offset),
                     Pointer(to=self.descriptor).unsafe_bitcast[NoneType](),
                     mem_barrier.unsafe_ptr(),
                     (c, w, h, n),
@@ -4528,9 +4475,7 @@ comptime _im2col_channels_per_pixel[
         )
         // size_of[dtype]()
     )
-    < tile_shape.element_types[1]
-    .static_value else tile_shape.element_types[1]
-    .static_value
+    < tile_shape.Ts[1].static_value else tile_shape.Ts[1].static_value
 )
 """Channels (innermost elements) per im2col TMA transaction.
 
@@ -4541,9 +4486,7 @@ comptime _im2col_pixels_per_column[
     tile_shape: Coord,
     swizzle_mode: TensorMapSwizzle,
 ] = (
-    tile_shape.element_types[0]
-    .static_value if tile_shape.element_types[0]
-    .static_value
+    tile_shape.Ts[0].static_value if tile_shape.Ts[0].static_value
     < (
         256 // _im2col_channels_per_pixel[dtype, tile_shape, swizzle_mode]
     ) else (256 // _im2col_channels_per_pixel[dtype, tile_shape, swizzle_mode])
@@ -4566,7 +4509,7 @@ def _im2col_desc_shape[
     ],
 ):
     """Compute the im2col descriptor shape."""
-    res = Coord[*res.element_types]()
+    res = Coord[*res.Ts]()
 
 
 @inline(.always)
@@ -4617,8 +4560,8 @@ def _build_im2col_descriptor[
     var lower_corner = (lower_corner_h, lower_corner_w)
     var upper_corner = (upper_corner_h, upper_corner_w)
 
-    comptime pixels_per_column = __desc_shape.element_types[0].static_value
-    comptime channels_per_pixel = __desc_shape.element_types[1].static_value
+    comptime pixels_per_column = __desc_shape.Ts[0].static_value
+    comptime channels_per_pixel = __desc_shape.Ts[1].static_value
 
     var swizzle = _SwizzleMode(Int32(Int(swizzle_mode)))
 
@@ -4660,7 +4603,7 @@ def create_tensor_tile_im2col[
 ](
     ctx: DeviceContext,
     tensor: TileTensor[
-        mut=True, dtype, address_space=.GENERIC, ...
+        mut=True, dtype, address_space=.generic, ...
     ],  # 4D NHWC tensor
     lower_corner_h: Int,
     lower_corner_w: Int,
@@ -4725,7 +4668,7 @@ def create_tensor_tile_im2col[
         __desc_shape=__desc_shape,
     ](
         ctx,
-        tensor.ptr,
+        tensor.unsafe_ptr(),
         Int(tensor.dim[0]()),
         Int(tensor.dim[1]()),
         Int(tensor.dim[2]()),
