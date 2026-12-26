@@ -8169,6 +8169,33 @@ private:
     walkLoopBody(loop, loop.getBody().front(), /*comptime=*/false, state);
   }
 
+  /// Whether `loop` appends lists to a list. Each such append leaves a
+  /// quantified fact that the earlier elements are unchanged, and every
+  /// later query instantiates the chain of them: unrolling two loops of 10
+  /// such iterations, `test_shuffle` of the standard library took over 8
+  /// minutes instead of half a minute.
+  bool appendsLists(HLCF::LoopOp loop) {
+    return loop
+        .walk([&](LIT::CallOp call) {
+          std::optional<CalleeName> name = calleeName(call.getCallee());
+          if (!name || call.getNumOperands() < 2 ||
+              !StringRef(name->path)
+                   .starts_with("std::collections::list::List::append"))
+            return WalkResult::advance();
+          Type type = call.getOperands()[1].getType();
+          if (auto ref = dyn_cast<LIT::RefType>(type))
+            type = ref.getElementType();
+          LIT::StructType element = structTypeOf(type);
+          return element &&
+                         StringRef(printed(element))
+                             .starts_with("!lit.struct<@std::@collections::"
+                                          "@list::@List<")
+                     ? WalkResult::interrupt()
+                     : WalkResult::advance();
+        })
+        .wasInterrupted();
+  }
+
   /// A loop over `range(n)`, `range(a, b)` or `range(a, b, step)` whose
   /// bounds are known constants (`for i in range(2)`): its body walked once
   /// per iteration, as `unrollComptimeFor` walks a `comptime for`. The
@@ -8176,7 +8203,8 @@ private:
   /// which loses what is known of each element a loop appends (a row built
   /// and appended per iteration: its length) and of each key it inserts.
   /// Only a loop that changes a variable from outside it other than its
-  /// range; at most 16 iterations, and 16 bodies through nested loops.
+  /// range; at most 16 iterations, and 16 bodies through nested loops. At
+  /// most 8 for a loop that appends lists to a list (`appendsLists`).
   bool unrollRangeLoop(HLCF::LoopOp loop, State &state) {
     Block &body = loop.getBody().front();
     // The range the loop advances: `self` of the body's `__next__`.
@@ -8223,6 +8251,8 @@ private:
       return false;
     }
     if (n > 16 || unrolledBodies * std::max<uint64_t>(n, 1) > 16)
+      return false;
+    if (n > 8 && appendsLists(loop))
       return false;
     std::optional<llvm::DenseSet<Value>> written = writtenRoots(loop);
     if (!written || llvm::none_of(*written, [&](Value other) {

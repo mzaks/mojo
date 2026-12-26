@@ -166,6 +166,13 @@ def ok_rows_built_in_loop() -> Int:
 
 
 # --- must stay UNPROVEN ---
+def bad_many_rows_built_in_loop() -> Int:
+    var xs = List[List[Int]]()
+    for i in range(10):  # more than 8 rows: not walked per iteration
+        xs.append([i, i + 1])
+    return xs[9][1]
+
+
 def bad_element_field_rewritten(
     mut ws: List[Window], xs: List[Int], a: Int
 ) -> Int:

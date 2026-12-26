@@ -397,8 +397,10 @@ The output must be exactly the `bad_*` functions (and `Bad*` structs).
   iterations that changes a variable from outside it (`for i in range(2):
   ... xs.append(row^)`) is walked once per iteration instead, like a
   `comptime for` over a constant, so that each appended element, and each
-  key inserted, is known. A loop that only advances its iterator keeps the
-  length the iterator started with.
+  key inserted, is known. A loop that appends lists to a list is walked so
+  only up to 8 iterations (`bad_many_rows_built_in_loop`): every query after
+  it pays for what each append keeps. A loop that only advances its iterator
+  keeps the length the iterator started with.
 - Generic code is verified once, for every value of its parameters.
   `comptime for` is a loop over an arbitrary iteration, `comptime if` joins
   its arms, and parameter expressions are evaluated where they are
@@ -942,7 +944,7 @@ The output must be exactly the `bad_*` functions (and `Bad*` structs).
 - A loop that calls a local closure changes what the closure writes.
 - The index of a `comptime for` is one unknown per loop, in `[0, end)`
   over `range(end)`, also in a written element (`t[1, j] = v`) and in a
-  `Coord`. A loop over a constant range of at most 8 iterations that
+  `Coord`. A loop over a constant range of at most 16 iterations that
   changes an integer variable from outside it (a counter, also in a
   closure it calls) is walked once per iteration instead, so that what
   the iterations do adds up. A `comptime if` arm that is false by
